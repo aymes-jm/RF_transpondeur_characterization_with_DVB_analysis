@@ -73,8 +73,9 @@ PL du projet `détecteur_DVB_S2X`.
 
 Le détecteur DVB-S2/S2X corrèle les 26 symboles du SOF, décode en souple le
 PLS de 64 symboles (Reed-Muller `RM(32,6)` en DVB-S2, `RM(32,7)` en DVB-S2X),
-lève l'ambiguïté de phase `k·π/2` grâce au SOF et vérifie la cohérence de
-la trame suivante. Il ne démodule pas la charge utile.
+lève l'ambiguïté de phase grâce au SOF (grille `k·π/4`, qui couvre le
+résidu plus fin des modulations ≥ 8PSK) et vérifie la cohérence de la trame
+suivante. Il ne démodule pas la charge utile.
 
 **Second recours DVB-S.** Si la détection DVB-S2/S2X échoue sur une porteuse
 classée QPSK, `dvb_detect.py` lance le détecteur du projet `détecteur_DVB-S` :

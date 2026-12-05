@@ -4,11 +4,14 @@ Détecteur DVB-S2 / DVB-S2X sur flux IQ complexe.
 Entrée : bytes float32 entrelacé little-endian, OU tableau complexe.
 Les symboles sont supposés à l'instant de décision (1 échantillon/symbole).
 Le flux peut commencer n'importe où (pas nécessairement sur un SOF) et
-présenter une ambiguïté de phase globale k*π/2. La phase absolue est
-estimée sur le pic de corrélation SOF, puis utilisée pour dé-rotationner
-le PLS ; c'est indispensable car les codes PLS sont invariants par
-complémentation (une rotation de π renvoie un mot de code valide sur un
-autre, seul le SOF lève l'ambiguïté).
+présenter une ambiguïté de phase globale. L'en-tête PL est une modulation
+π/2-BPSK, dont l'ambiguïté propre est k*π/2 ; la phase absolue est estimée
+sur le pic de corrélation SOF puis quantifiée sur une grille k*π/4. Cette
+grille plus fine couvre le résidu de phase laissé par le démodulateur en
+amont pour les modulations d'ordre >= 8PSK. Le PLS est ensuite dé-roté ;
+c'est indispensable car les codes PLS sont invariants par complémentation
+(une rotation de π renvoie un mot de code valide sur un autre, seul le SOF
+lève l'ambiguïté).
 """
 
 import numpy as np
@@ -119,19 +122,24 @@ class DVB_Detector:
         """
         Décode le PLS à partir de sa phase absolue.
 
-        La phase du pic SOF est arrondie au multiple de π/2 le plus proche
-        (l'ambiguïté annoncée vaut k*π/2). On en déduit les deux hypothèses
-        de norme :
+        La phase du pic SOF est quantifiée sur une grille **k*π/4** (8
+        hypothèses).  L'en-tête PL est une modulation π/2-BPSK, dont
+        l'ambiguïté propre est k*π/2, mais le démodulateur en amont peut
+        laisser une ambiguïté plus fine pour les modulations d'ordre >= 8PSK
+        (k*π/4 pour la 8PSK).  Le raffinement k*π/4 couvre ce résidu sans
+        changer la recherche de mot de code PLS.
+
+        On en déduit les deux hypothèses de norme :
           - DVB-S2  : PLS en phase avec le SOF            (rotation = φ)
           - DVB-S2X : PLS tourné de +π/2 par rapport au SOF (rotation = φ+π/2)
 
         Retourne (metric, margin, standard, key, rotation_idx) où `margin`
         est l'écart entre le meilleur et le deuxième meilleur mot de code.
         """
-        # Phase absolue, quantifiée sur les 4 hypothèses k*π/2.
+        # Phase absolue, quantifiée sur les 8 hypothèses k*π/4.
         phase = float(np.angle(sof_corr))
-        rotation_idx = int(np.round(phase / (np.pi / 2.0))) % 4
-        base_rotation = rotation_idx * np.pi / 2.0
+        rotation_idx = int(np.round(phase / (np.pi / 4.0))) % 8
+        base_rotation = rotation_idx * np.pi / 4.0
 
         scored = []  # (metric, standard, key)
         for standard, keys, matrix, extra in (

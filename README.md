@@ -155,8 +155,11 @@ Le détecteur lit uniquement l'en-tête PL de **90 symboles** :
    les mots de code Reed-Muller `RM(32,6)` (DVB-S2) et `RM(32,7)`
    (DVB-S2X), après dé-scrambling.
 3. **Ambiguïté de phase** : la phase absolue du pic SOF est quantifiée sur
-   `k·π/2` puis utilisée pour dé-rotationner le PLS. C'est indispensable car
-   les codes PLS sont invariants par complémentation.
+   une grille `k·π/4` (8 hypothèses) puis utilisée pour dé-rotationner le
+   PLS. L'en-tête π/2-BPSK a une ambiguïté propre `k·π/2`, mais la grille
+   `k·π/4` couvre le résidu plus fin laissé par le démodulateur pour les
+   modulations ≥ 8PSK. C'est indispensable car les codes PLS sont invariants
+   par complémentation.
 4. **Saut de phase S2X** : pour les MODCOD S2X (`b0 = 1`), le PLS est tourné
    de `π/2` par rapport au SOF, conformément à la norme.
 5. **Validation** : un seuil de fausse alarme qualifie le pic SOF et une

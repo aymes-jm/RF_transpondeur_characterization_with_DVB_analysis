@@ -459,7 +459,7 @@ def detect_carriers_dvb(
         "version": VERSION,
         "method": (
             "DVB-S2/S2X : corrélation SOF + décodage souple du PLS "
-            "(Reed-Muller), ambiguïté de phase k*pi/2 levée par le SOF ; "
+            "(Reed-Muller), phase SOF quantifiée sur k*pi/4 ; "
             "DVB-S : chaîne Viterbi/RS/MPEG-TS en second recours QPSK"
         ),
         "parameters": {

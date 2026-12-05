@@ -550,6 +550,7 @@ def allocate_carriers(
                     "standard": str(pick["standard"]),
                     "modcod": int(pick["modcod"]),
                     "modcod_name": str(pick["modcod_name"]),
+                    "modulation": modulation,
                     "bits_per_symbol": int(pick["bits_per_symbol"]),
                     "pilots": pilots,
                     "frame_type": frame_type,

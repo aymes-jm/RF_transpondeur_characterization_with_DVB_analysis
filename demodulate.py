@@ -128,6 +128,12 @@ APSK32_INNER_SIGMA = 0.35       # masque plus étroit pour l'anneau intérieur 3
 APSK_CFO_SEARCH_HZ = 5.0e3      # recherche CFO résiduel pour APSK (après correction grossière)
 MIN_INNER_WEIGHT = 64.0
 
+# La recherche de calage temporel OQPSK évalue des milliers d'hypothèses
+# (rendement x calage).  On borne le nombre de symboles utilisés pour
+# chaque évaluation afin d'éviter un blocage sur les canaux longs.
+SEARCH_MAX_SYMBOLS = 30000      # symboles utilisés par évaluation de timing
+EVM_MAX_SYMBOLS = 4096          # symboles utilisés pour l'EVM de recherche
+
 EPS = 1e-30
 
 # Ordre M de la puissance utilisée pour retirer la modulation.
@@ -529,8 +535,14 @@ def quick_evm_percent(
     """EVM approximatif après correction d'une phase constante.
 
     Utilisé pour la recherche de calage temporel OQPSK ; il ne calcule pas
-    les bits et n'estime que la phase (pas le CFO).
+    les bits et n'estime que la phase (pas le CFO).  Pour rester rapide
+    lorsque des milliers d'hypothèses sont testées, l'EVM est estimé sur un
+    sous-échantillon borné à ``EVM_MAX_SYMBOLS``.
     """
+    if symbols.size > EVM_MAX_SYMBOLS:
+        step = int(np.ceil(symbols.size / float(EVM_MAX_SYMBOLS)))
+        symbols = symbols[::step]
+
     phase, _ = estimate_phase_for_cfo(
         symbols, modulation, 0.0, symbol_rate_hz
     )
@@ -740,8 +752,20 @@ def demodulate_carrier(
 
         def _ev_at(rs: float, t0: float) -> float:
             try:
+                # Borne le nombre de symboles par évaluation : la recherche
+                # de timing teste des milliers d'hypothèses, et un canal de
+                # plusieurs centaines de milliers de symboles rendrait le
+                # balayage complet beaucoup trop long.
+                n_search = z.size
+                if rs > 0.0 and fs_up > 0.0:
+                    n_search = min(
+                        n_search,
+                        int(np.ceil(
+                            (SEARCH_MAX_SYMBOLS + 4) * fs_up / rs
+                        )),
+                    )
                 s_try, _, _ = sample_symbols(
-                    z, fs_up, rs, t0, modulation=modulation
+                    z[:n_search], fs_up, rs, t0, modulation=modulation
                 )
             except ValueError:
                 return np.inf
@@ -776,11 +800,14 @@ def demodulate_carrier(
         ev_ref, _ = _best_timing(symbol_rate_analysis, tau0, coarse_n=21, fine_n=11)
         symbol_rate_refined = False
         if not cfo_corrected:
+            # Balayage grossier du Rs : un calage temporel approximatif
+            # suffit pour comparer les échelles.  Le calage final est
+            # raffiné plus bas avec la grille complète.
             scales = np.linspace(0.99, 1.01, 201)
             scale_evm = np.array([
                 _best_timing(
                     symbol_rate_analysis * float(scale), tau0,
-                    coarse_n=21, fine_n=11,
+                    coarse_n=9, fine_n=1,
                 )[0]
                 for scale in scales
             ])

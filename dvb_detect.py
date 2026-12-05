@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+dvb_detect.py
+=============
+
+Détection DVB-S / DVB-S2 / DVB-S2X sur les porteuses déjà démodulées.
+
+Cette étape s'exécute **après** ``demodulate.py``.  Elle relit, pour chaque
+porteuse, les symboles synchronisés à un échantillon par symbole
+(``symbols/carrier_XX.iq``, complex64 little-endian).
+
+Deux détecteurs sont enchaînés :
+
+  1. détecteur d'en-tête PL (SOF + PLS) DVB-S2/DVB-S2X, sur toutes les
+     porteuses ;
+  2. si le premier échoue et que la porteuse est classée **QPSK**, détecteur
+     DVB-S (chaîne MPEG-TS / Viterbi / RS) issu du projet
+     ``détecteur_DVB-S``.
+
+Lorsqu'une structure DVB valide est trouvée, la caractérisation de la
+porteuse est enrichie avec :
+
+  * ``dvb_standard`` : ``"DVB-S"``, ``"DVB-S2"`` ou ``"DVB-S2X"`` ;
+  * ``dvb_modcod``   : MODCOD DVB-S2/S2X (ex. ``"QPSK 11/20"``) ou
+                       ``"QPSK <rendement>"`` pour DVB-S ;
+  * ``dvb_code_rate``: rendement DVB-S (1/2 à 7/8) ;
+  * ``dvb_pilots``   : présence de pilotes (DVB-S2/S2X, ``None`` en DVB-S) ;
+  * ``is_dvb``       : indicateur booléen de détection ;
+  * ``dvb``          : bloc détaillé (métrique PLS, marge, SOF, type de
+                       FECFRAME, score DVB-S, paquets TS...).
+
+Pour une porteuse qui n'est pas DVB, les champs ``dvb_*`` valent ``None`` et
+``is_dvb`` vaut ``False``.
+
+Exemple
+-------
+    python3 dvb_detect.py
+    python3 dvb_detect.py --carriers carriers.json --pfa 1e-6
+    python3 dvb_detect.py --no-dvbs --quiet
+
+Le module peut aussi être importé :
+
+    from dvb_detect import detect_carriers_dvb
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from detector import DVB_Detector
+
+try:
+    import detecteur_dvbs as dvbs_detector
+    DVBS_AVAILABLE = True
+    DVBS_IMPORT_ERROR = None
+except Exception as exc:  # dépendances commpy/reedsolo éventuellement absentes
+    dvbs_detector = None  # type: ignore
+    DVBS_AVAILABLE = False
+    DVBS_IMPORT_ERROR = str(exc)
+
+# ---------------------------------------------------------------------------
+# Constantes
+# ---------------------------------------------------------------------------
+
+VERSION = "1.1"
+
+DEFAULT_CARRIERS = "carriers.json"
+DEFAULT_PFA = 1e-6
+DEFAULT_RM_METRIC_RATIO = 0.55
+DEFAULT_DVBS_MIN_SYMBOLS = 8000
+
+EPS = 1e-30
+
+
+# ---------------------------------------------------------------------------
+# Lecture / écriture
+# ---------------------------------------------------------------------------
+
+def load_carriers(path: str = DEFAULT_CARRIERS) -> Dict[str, Any]:
+    """Charge ``carriers.json``."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Fichier carriers.json introuvable : {path}")
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data.get("carriers"), list):
+        raise ValueError("Le fichier carriers.json ne contient pas de liste 'carriers'.")
+    return data
+
+
+def _resolve_path(base_dir: str, path: Optional[str]) -> Optional[str]:
+    """Résout un chemin relatif par rapport au répertoire de carriers.json."""
+    if not path:
+        return None
+    if os.path.isabs(path):
+        return path
+    candidate = os.path.join(base_dir, path)
+    if os.path.exists(candidate):
+        return candidate
+    if os.path.exists(path):
+        return os.path.abspath(path)
+    return candidate
+
+
+def _relpath_for_json(path: str, base_dir: str) -> str:
+    """Chemin relatif portable pour le JSON."""
+    try:
+        rel = os.path.relpath(os.path.abspath(path), start=os.path.abspath(base_dir))
+    except ValueError:
+        rel = os.path.abspath(path)
+    return rel.replace(os.sep, "/")
+
+
+def _update_carriers_json(
+    path: str,
+    data: Dict[str, Any],
+    carriers: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+) -> None:
+    """Écrit ``carriers.json`` de façon atomique."""
+    clean = [
+        {k: v for k, v in carrier.items() if not k.startswith("_")}
+        for carrier in carriers
+    ]
+    data = dict(data)
+    data["carriers"] = clean
+    data["dvb_detection"] = metadata
+
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    tmp_path = os.path.join(directory, f".{os.path.basename(path)}.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp_path, path)
+
+
+# ---------------------------------------------------------------------------
+# Lecture des symboles démodulés
+# ---------------------------------------------------------------------------
+
+def _symbols_path_for_carrier(
+    carrier: Dict[str, Any],
+    base_dir: str,
+    symbols_dir: Optional[str] = None,
+) -> Optional[str]:
+    """Retourne le chemin du fichier de symboles d'une porteuse."""
+    if symbols_dir:
+        cid = int(carrier.get("id", 0))
+        candidate = os.path.join(symbols_dir, f"carrier_{cid:02d}.iq")
+        if os.path.isfile(candidate):
+            return candidate
+
+    demod = carrier.get("demodulation", {}) or {}
+    path = demod.get("symbols_file")
+    resolved = _resolve_path(base_dir, path)
+    if resolved and os.path.isfile(resolved):
+        return resolved
+
+    # Repli : convention de nommage de demodulate.py.
+    cid = int(carrier.get("id", 0))
+    candidate = os.path.join(base_dir, "symbols", f"carrier_{cid:02d}.iq")
+    if os.path.isfile(candidate):
+        return candidate
+    return None
+
+
+def read_symbols(path: str) -> np.ndarray:
+    """Lit un fichier complex64 little-endian sans en-tête."""
+    z = np.fromfile(path, dtype="<c8")
+    if z.size == 0:
+        raise ValueError(f"Fichier de symboles vide : {path}")
+    return z.astype(np.complex128, copy=False)
+
+
+# ---------------------------------------------------------------------------
+# Détection sur une porteuse
+# ---------------------------------------------------------------------------
+
+def _empty_result(reason: str) -> Dict[str, Any]:
+    return {
+        "detected": False,
+        "standard": "AUTRE",
+        "modcod": None,
+        "modcod_key": None,
+        "modulation": None,
+        "pilots": None,
+        "fec_type": None,
+        "code_rate": None,
+        "metric": None,
+        "margin": None,
+        "start_symbol": None,
+        "peak": None,
+        "rotation": None,
+        "expected_frame_len": None,
+        "next_sof": None,
+        "n_candidates": 0,
+        "score": None,
+        "bit_shift": None,
+        "total_sync": None,
+        "n_ts_packets": None,
+        "reason": reason,
+    }
+
+
+def detect_one(
+    detector: DVB_Detector,
+    symbols: np.ndarray,
+    max_candidates: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Lance le détecteur DVB sur une suite de symboles synchronisés."""
+    old_max = detector.max_candidates
+    if max_candidates is not None:
+        detector.max_candidates = int(max_candidates)
+    try:
+        standard, modcod, pilots, debug = detector.detect(iq_complex=symbols)
+    finally:
+        detector.max_candidates = old_max
+
+    best = debug.get("best")
+    detected = standard in ("DVB-S2", "DVB-S2X") and best is not None
+    result: Dict[str, Any] = {
+        "detected": bool(detected),
+        "standard": standard,
+        "modcod": modcod if detected else None,
+        "modcod_key": best.get("modcod") if best else None,
+        "modulation": (
+            str(modcod).split()[0] if detected and modcod else None
+        ),
+        "pilots": bool(pilots) if detected and pilots is not None else None,
+        "fec_type": best.get("fec_type") if best else None,
+        "metric": float(best["metric"]) if best else None,
+        "margin": None,
+        "start_symbol": int(best["start"]) if best else None,
+        "peak": float(best["peak"]) if best else None,
+        "rotation": int(best["rotation"]) if best else None,
+        "expected_frame_len": (
+            int(best["expected_frame_len"])
+            if best and best.get("expected_frame_len") is not None else None
+        ),
+        "next_sof": bool(best.get("next_sof")) if best else None,
+        "n_candidates": int(debug.get("n_candidates", 0)),
+        "reason": debug.get("reason"),
+    }
+
+    # La marge est portée par le candidat accepté correspondant au meilleur.
+    if best is not None:
+        for candidate in debug.get("candidates", []):
+            if (
+                candidate.get("accepted")
+                and candidate.get("start") == best.get("start")
+            ):
+                result["margin"] = float(candidate.get("margin", 0.0))
+                break
+    return result
+
+
+def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
+    """Lance le détecteur DVB-S (QPSK + MPEG-TS) sur des symboles synchronisés.
+
+    Ce détecteur est utilisé uniquement lorsque la détection DVB-S2/S2X a
+    échoué et que la porteuse est un QPSK.  Il identifie le rendement de
+    codage et extrait le flux MPEG-TS, mais ne renseigne ni MODCOD ni pilotes
+    (notions propres à DVB-S2/S2X).
+    """
+    result = _empty_result(None)
+    result["detector"] = "DVB-S"
+
+    if not DVBS_AVAILABLE:
+        result["reason"] = (
+            "détecteur DVB-S indisponible : "
+            f"{DVBS_IMPORT_ERROR or 'dépendances manquantes'}"
+        )
+        return result
+
+    dvbs = dvbs_detector.detect_symbols(symbols, verbose=False, screening=True)
+    detected = bool(dvbs.is_dvbs)
+    n_ts_packets = (
+        len(dvbs.ts_bytes) // 188 if dvbs.ts_bytes is not None else 0
+    )
+    code_rate = dvbs.code_rate
+    result.update({
+        "detected": detected,
+        "standard": "DVB-S" if detected else "AUTRE",
+        # Pour DVB-S, le couple modulation/rendement joue le rôle du MODCOD.
+        "modcod": f"QPSK {code_rate}" if detected and code_rate else None,
+        "modcod_key": None,
+        "modulation": "QPSK" if detected else None,
+        "pilots": None,
+        "fec_type": None,
+        "code_rate": code_rate if detected else None,
+        "metric": None,
+        "margin": None,
+        "start_symbol": (
+            int(dvbs.start) if detected and dvbs.start is not None else None
+        ),
+        "peak": None,
+        "rotation": (
+            int(dvbs.phase) if detected and dvbs.phase is not None else None
+        ),
+        "expected_frame_len": None,
+        "next_sof": None,
+        "n_candidates": None,
+        "reason": None if detected else "aucune structure DVB-S valide",
+        "score": int(dvbs.score),
+        "bit_shift": (
+            int(dvbs.bit_shift) if dvbs.bit_shift is not None else None
+        ),
+        "total_sync": int(dvbs.total_sync),
+        "n_ts_packets": int(n_ts_packets),
+    })
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Traitement de toutes les porteuses
+# ---------------------------------------------------------------------------
+
+def detect_carriers_dvb(
+    data: Dict[str, Any],
+    base_dir: str,
+    symbols_dir: Optional[str] = None,
+    pfa: float = DEFAULT_PFA,
+    rm_metric_ratio: float = DEFAULT_RM_METRIC_RATIO,
+    max_candidates: Optional[int] = None,
+    dvbs: bool = True,
+    dvbs_min_symbols: int = DEFAULT_DVBS_MIN_SYMBOLS,
+    progress: bool = True,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Enrichit chaque porteuse avec le résultat de la détection DVB.
+
+    La détection DVB-S2/S2X est tentée sur toutes les porteuses.  Si elle
+    échoue sur une porteuse QPSK, le détecteur DVB-S est lancé en second
+    recours (``dvbs=True``).
+    """
+    detector = DVB_Detector(pfa=pfa, rm_metric_ratio=rm_metric_ratio)
+    if max_candidates is not None:
+        detector.max_candidates = int(max_candidates)
+
+    carriers = data.get("carriers", [])
+    enriched: List[Dict[str, Any]] = []
+    errors: List[Dict[str, Any]] = []
+    n_detected = 0
+    n_s2 = 0
+    n_s2x = 0
+    n_dvbs = 0
+    n_dvbs_attempts = 0
+    n_no_symbols = 0
+
+    for idx, carrier in enumerate(carriers):
+        cid = int(carrier.get("id", idx))
+        carrier_out = dict(carrier)
+        symbols_path = _symbols_path_for_carrier(
+            carrier, base_dir, symbols_dir=symbols_dir
+        )
+        modulation = str(
+            carrier.get("measured_modulation", "")
+        ).upper().replace("-", "")
+
+        if symbols_path is None:
+            result = _empty_result("fichier de symboles introuvable")
+            n_no_symbols += 1
+        else:
+            try:
+                symbols = read_symbols(symbols_path)
+                result = detect_one(
+                    detector, symbols, max_candidates=max_candidates
+                )
+                result["detector"] = "DVB-S2/S2X"
+
+                # Second recours DVB-S pour les QPSK uniquement.
+                if not result.get("detected") and dvbs and modulation == "QPSK":
+                    result["dvbs_attempted"] = True
+                    if not DVBS_AVAILABLE:
+                        result["dvbs_reason"] = (
+                            "détecteur DVB-S indisponible : "
+                            f"{DVBS_IMPORT_ERROR or 'dépendances manquantes'}"
+                        )
+                    elif symbols.size < int(dvbs_min_symbols):
+                        result["dvbs_reason"] = (
+                            "flux trop court pour DVB-S "
+                            f"({symbols.size} < {int(dvbs_min_symbols)} symboles)"
+                        )
+                    else:
+                        n_dvbs_attempts += 1
+                        dvbs_result = detect_dvbs_one(symbols)
+                        if dvbs_result.get("detected"):
+                            result = dvbs_result
+                            result["detector"] = "DVB-S"
+                            result["dvbs_attempted"] = True
+                        else:
+                            result["dvbs_attempted"] = True
+                            result["dvbs_reason"] = dvbs_result.get("reason")
+
+                result["symbols_file"] = _relpath_for_json(
+                    symbols_path, base_dir
+                )
+                result["n_symbols_analyzed"] = int(symbols.size)
+            except Exception as exc:  # porteuse non bloquante
+                result = _empty_result(f"erreur de détection : {exc}")
+                errors.append({"id": cid, "error": str(exc)})
+
+        detected = bool(result.get("detected"))
+        carrier_out["is_dvb"] = detected
+        carrier_out["dvb_standard"] = (
+            result["standard"] if detected else None
+        )
+        carrier_out["dvb_modcod"] = result["modcod"] if detected else None
+        carrier_out["dvb_modulation"] = (
+            result["modulation"] if detected else None
+        )
+        carrier_out["dvb_code_rate"] = (
+            result.get("code_rate") if detected else None
+        )
+        carrier_out["dvb_pilots"] = result["pilots"] if detected else None
+        carrier_out["dvb"] = result
+
+        if detected:
+            n_detected += 1
+            if result["standard"] == "DVB-S":
+                n_dvbs += 1
+            elif result["standard"] == "DVB-S2":
+                n_s2 += 1
+            elif result["standard"] == "DVB-S2X":
+                n_s2x += 1
+
+        enriched.append(carrier_out)
+
+        if progress:
+            if detected and result["standard"] == "DVB-S":
+                print(
+                    f"  [#{cid:02d}] DVB-S    "
+                    f"{str(result['modcod']):14s}  "
+                    f"score={result['score']}  "
+                    f"TS={result['n_ts_packets']} paquets"
+                )
+            elif detected:
+                print(
+                    f"  [#{cid:02d}] {result['standard']:7s}  "
+                    f"{str(result['modcod']):14s}  "
+                    f"pilotes={'oui' if result['pilots'] else 'non':3s}  "
+                    f"metric={result['metric']:.3f}  "
+                    f"SOF@{result['start_symbol']}"
+                )
+            else:
+                reason = result.get("reason") or "pas d'en-tête DVB"
+                dvbs_reason = result.get("dvbs_reason")
+                if dvbs_reason:
+                    reason = f"{reason} ; DVB-S: {dvbs_reason}"
+                print(f"  [#{cid:02d}] AUTRE    ({reason})")
+
+    metadata = {
+        "script": "dvb_detect.py",
+        "version": VERSION,
+        "method": (
+            "DVB-S2/S2X : corrélation SOF + décodage souple du PLS "
+            "(Reed-Muller), ambiguïté de phase k*pi/2 levée par le SOF ; "
+            "DVB-S : chaîne Viterbi/RS/MPEG-TS en second recours QPSK"
+        ),
+        "parameters": {
+            "pfa": float(pfa),
+            "rm_metric_ratio": float(rm_metric_ratio),
+            "max_candidates": (
+                int(max_candidates) if max_candidates is not None else None
+            ),
+            "dvbs_enabled": bool(dvbs),
+            "dvbs_min_symbols": int(dvbs_min_symbols),
+            "dvbs_available": bool(DVBS_AVAILABLE),
+            "dvbs_import_error": DVBS_IMPORT_ERROR,
+        },
+        "n_carriers": len(carriers),
+        "n_symbols_analyzed": int(sum(
+            int(c.get("dvb", {}).get("n_symbols_analyzed") or 0)
+            for c in enriched
+        )),
+        "n_detected": int(n_detected),
+        "n_dvb_s": int(n_dvbs),
+        "n_dvb_s2": int(n_s2),
+        "n_dvb_s2x": int(n_s2x),
+        "n_dvbs_attempts": int(n_dvbs_attempts),
+        "n_no_symbols": int(n_no_symbols),
+        "n_errors": len(errors),
+        "errors": errors,
+    }
+    return enriched, metadata
+
+
+# ---------------------------------------------------------------------------
+# Résumé terminal
+# ---------------------------------------------------------------------------
+
+def print_summary(
+    carriers: List[Dict[str, Any]],
+    metadata: Dict[str, Any],
+    carriers_path: str,
+) -> None:
+    print()
+    print("Détection DVB-S / DVB-S2 / DVB-S2X terminée")
+    print(f"  Porteuses traitées   : {metadata['n_carriers']:10d}")
+    print(f"  En-têtes DVB trouvés : {metadata['n_detected']:10d}")
+    print(f"    dont DVB-S         : {metadata['n_dvb_s']:10d}")
+    print(f"    dont DVB-S2        : {metadata['n_dvb_s2']:10d}")
+    print(f"    dont DVB-S2X       : {metadata['n_dvb_s2x']:10d}")
+    print(f"  Essais DVB-S         : {metadata['n_dvbs_attempts']:10d}")
+    print(f"  Sans symboles        : {metadata['n_no_symbols']:10d}")
+    print(f"  Erreurs              : {metadata['n_errors']:10d}")
+    print()
+    if carriers:
+        print("  #    Modulation   Nsym      Norme     MODCOD              Pilotes   Métrique")
+        print("-" * 96)
+        for carrier in carriers:
+            cid = int(carrier.get("id", 0))
+            mod = str(carrier.get("measured_modulation", "?"))
+            demod = carrier.get("demodulation", {}) or {}
+            nsym = int(demod.get("n_symbols", 0) or 0)
+            dvb = carrier.get("dvb", {}) or {}
+            if dvb.get("detected"):
+                if dvb.get("standard") == "DVB-S":
+                    metric = f"score={dvb.get('score', 0)}"
+                    pilots = "n/a"
+                else:
+                    metric = f"{dvb.get('metric', 0.0):8.3f}"
+                    pilots = "oui" if dvb.get("pilots") else "non"
+                print(
+                    f"{cid:3d}  {mod:>10s}  {nsym:8d}  "
+                    f"{dvb.get('standard', '?'):9s} "
+                    f"{str(dvb.get('modcod', '?')):19s} "
+                    f"{pilots:7s} {metric}"
+                )
+            else:
+                reason = str(dvb.get("reason") or "pas d'en-tête")
+                dvbs_reason = dvb.get("dvbs_reason")
+                if dvbs_reason:
+                    reason += f" ; DVB-S: {dvbs_reason}"
+                print(
+                    f"{cid:3d}  {mod:>10s}  {nsym:8d}  "
+                    f"{'AUTRE':9s} {reason}"
+                )
+    else:
+        print("  Aucune porteuse à analyser.")
+    print()
+    print(f"  JSON mis à jour      : {carriers_path}")
+
+
+# ---------------------------------------------------------------------------
+# Interface en ligne de commande
+# ---------------------------------------------------------------------------
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Détection DVB-S2/DVB-S2X puis DVB-S en second recours QPSK "
+            "sur les symboles démodulés des porteuses."
+        )
+    )
+    parser.add_argument("--carriers", default=DEFAULT_CARRIERS,
+                        help=f"Fichier carriers.json (défaut : {DEFAULT_CARRIERS})")
+    parser.add_argument("--symbols-dir", default=None,
+                        help="Répertoire des fichiers carrier_XX.iq "
+                             "(défaut : chemins de carriers.json)")
+    parser.add_argument("--pfa", type=float, default=DEFAULT_PFA,
+                        help=f"Probabilité de fausse alarme SOF (défaut : {DEFAULT_PFA:g})")
+    parser.add_argument("--rm-metric-ratio", type=float,
+                        default=DEFAULT_RM_METRIC_RATIO,
+                        help=("Corrélation PLS minimale (défaut : "
+                              f"{DEFAULT_RM_METRIC_RATIO:g})"))
+    parser.add_argument("--max-candidates", type=int, default=None,
+                        help="Nombre de pics SOF examinés (défaut : détecteur)")
+    parser.add_argument("--no-dvbs", action="store_true",
+                        help="Désactive le second recours DVB-S sur les QPSK")
+    parser.add_argument("--dvbs-min-symbols", type=int,
+                        default=DEFAULT_DVBS_MIN_SYMBOLS,
+                        help=("Nombre minimal de symboles pour tenter DVB-S "
+                              f"(défaut : {DEFAULT_DVBS_MIN_SYMBOLS})"))
+    parser.add_argument("--quiet", action="store_true",
+                        help="Réduit les messages de progression")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        carriers_path = os.path.abspath(args.carriers)
+        base_dir = os.path.dirname(carriers_path)
+        data = load_carriers(carriers_path)
+
+        if not (0.0 < args.pfa < 1.0):
+            raise ValueError("--pfa doit être dans ]0, 1[.")
+        if not (0.0 <= args.rm_metric_ratio <= 1.0):
+            raise ValueError("--rm-metric-ratio doit être dans [0, 1].")
+        if args.dvbs_min_symbols < 0:
+            raise ValueError("--dvbs-min-symbols doit être positif ou nul.")
+
+        symbols_dir = args.symbols_dir
+        if symbols_dir is not None and not os.path.isabs(symbols_dir):
+            symbols_dir = os.path.join(base_dir, symbols_dir)
+
+        if not args.quiet:
+            print(f"[dvb_detect] {len(data['carriers'])} porteuse(s) à analyser")
+
+        carriers, metadata = detect_carriers_dvb(
+            data=data,
+            base_dir=base_dir,
+            symbols_dir=symbols_dir,
+            pfa=args.pfa,
+            rm_metric_ratio=args.rm_metric_ratio,
+            max_candidates=args.max_candidates,
+            dvbs=not args.no_dvbs,
+            dvbs_min_symbols=args.dvbs_min_symbols,
+            progress=not args.quiet,
+        )
+
+        _update_carriers_json(carriers_path, data, carriers, metadata)
+        print_summary(carriers, metadata, carriers_path)
+    except Exception as exc:
+        print(f"[erreur] {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

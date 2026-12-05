@@ -1,0 +1,333 @@
+"""
+Détecteur DVB-S2 / DVB-S2X sur flux IQ complexe.
+
+Entrée : bytes float32 entrelacé little-endian, OU tableau complexe.
+Les symboles sont supposés à l'instant de décision (1 échantillon/symbole).
+Le flux peut commencer n'importe où (pas nécessairement sur un SOF) et
+présenter une ambiguïté de phase globale k*π/2. La phase absolue est
+estimée sur le pic de corrélation SOF, puis utilisée pour dé-rotationner
+le PLS ; c'est indispensable car les codes PLS sont invariants par
+complémentation (une rotation de π renvoie un mot de code valide sur un
+autre, seul le SOF lève l'ambiguïté).
+"""
+
+import numpy as np
+from scipy import signal
+
+from dvb_tables import (
+    SOF_LEN, SOF_BITS, HEADER_LEN,
+    S2_CODES, S2X_CODES,
+    S2_MODCOD_TABLE, S2X_MODCOD_TABLE,
+    frame_length, pi2_bpsk_modulate, pi2_bpsk_soft,
+)
+
+
+class DVB_Detector:
+    def __init__(self, pfa=1e-6, rm_metric_ratio=0.55,
+                 coherence_tol=2, max_candidates=256):
+        """
+        pfa              : probabilité de fausse alarme par fenêtre SOF
+                           (sert à qualifier la confiance du pic SOF)
+        rm_metric_ratio  : corrélation normalisée minimale du PLS
+        coherence_tol    : tolérance (symboles) pour le SOF suivant
+        max_candidates   : nombre de pics SOF examinés
+        """
+        if not 0.0 < pfa < 1.0:
+            raise ValueError("pfa doit être dans ]0, 1[")
+        self.pfa = float(pfa)
+        self.rm_metric_ratio = float(rm_metric_ratio)
+        self.coherence_tol = int(coherence_tol)
+        self.max_candidates = int(max_candidates)
+
+        # Référence SOF modulée π/2-BPSK (mapping officiel).
+        self.sof_ref = pi2_bpsk_modulate(SOF_BITS)
+
+        # Codebooks PLS en ±1, sous forme de matrices (n_codes, 64).
+        self.s2_keys, self.s2_matrix = self._prepare_codebook(S2_CODES)
+        self.s2x_keys, self.s2x_matrix = self._prepare_codebook(S2X_CODES)
+
+    @staticmethod
+    def _prepare_codebook(codes):
+        keys = list(codes.keys())
+        matrix = np.array(
+            [1.0 - 2.0 * codes[k].astype(np.float64) for k in keys]
+        )
+        return keys, matrix
+
+    # ------------------------------------------------------------
+    # Estimation de puissance et seuil
+    # ------------------------------------------------------------
+    def _estimate_noise_power(self, iq, exclude_center,
+                              exclude_halfwidth=10):
+        """
+        Puissance moyenne hors en-tête.
+
+        Sous l'hypothèse nulle (pas de SOF), le flux reste un signal
+        modulé de puissance ~1 ; cette puissance sert à normaliser le
+        seuil de corrélation.
+        """
+        n = len(iq)
+        mask = np.ones(n, dtype=bool)
+        lo = max(0, exclude_center - exclude_halfwidth)
+        hi = min(n, exclude_center + HEADER_LEN + exclude_halfwidth)
+        mask[lo:hi] = False
+        if mask.sum() < 100:
+            mask[:] = True
+        return float(np.mean(np.abs(iq[mask]) ** 2)) + 1e-12
+
+    def _threshold(self, n_symbols, pn):
+        """Seuil de |corrélation| pour une Pfa donnée (hypothèse de Rayleigh)."""
+        return float(np.sqrt(n_symbols * pn * np.log(1.0 / self.pfa)))
+
+    # ------------------------------------------------------------
+    # Corrélation SOF
+    # ------------------------------------------------------------
+    def _find_sof_candidates(self, iq):
+        """
+        Corrélation glissante avec la référence SOF.
+
+        scipy.signal.correlate(x, h) calcule déjà sum(x * conj(h)) :
+        il faut donc passer self.sof_ref (surtout pas son conjugué).
+
+        Retourne une liste de (index, corrélation complexe). L'argument
+        complexe de la corrélation donne la phase absolue du signal, que
+        l'on réutilise pour dé-rotationner le PLS.
+        """
+        corr = signal.correlate(iq, self.sof_ref, mode="valid")
+        mag = np.abs(corr).astype(np.float64, copy=True)
+        candidates = []
+
+        for _ in range(self.max_candidates):
+            if mag.size == 0:
+                break
+            idx = int(np.argmax(mag))
+            peak = float(mag[idx])
+            if peak <= 0.0:
+                break
+            candidates.append((idx, corr[idx]))
+            # Masque le voisinage pour éviter les doublons du même pic.
+            lo = max(0, idx - SOF_LEN // 2)
+            hi = min(mag.size, idx + SOF_LEN // 2 + 1)
+            mag[lo:hi] = 0.0
+
+        return candidates
+
+    # ------------------------------------------------------------
+    # Décodage du PLS
+    # ------------------------------------------------------------
+    def _decode_pls(self, pls_symbols, sof_corr):
+        """
+        Décode le PLS à partir de sa phase absolue.
+
+        La phase du pic SOF est arrondie au multiple de π/2 le plus proche
+        (l'ambiguïté annoncée vaut k*π/2). On en déduit les deux hypothèses
+        de norme :
+          - DVB-S2  : PLS en phase avec le SOF            (rotation = φ)
+          - DVB-S2X : PLS tourné de +π/2 par rapport au SOF (rotation = φ+π/2)
+
+        Retourne (metric, margin, standard, key, rotation_idx) où `margin`
+        est l'écart entre le meilleur et le deuxième meilleur mot de code.
+        """
+        # Phase absolue, quantifiée sur les 4 hypothèses k*π/2.
+        phase = float(np.angle(sof_corr))
+        rotation_idx = int(np.round(phase / (np.pi / 2.0))) % 4
+        base_rotation = rotation_idx * np.pi / 2.0
+
+        scored = []  # (metric, standard, key)
+        for standard, keys, matrix, extra in (
+            ("S2", self.s2_keys, self.s2_matrix, 0.0),
+            ("S2X", self.s2x_keys, self.s2x_matrix, np.pi / 2.0),
+        ):
+            soft = pi2_bpsk_soft(pls_symbols, base_rotation + extra)
+            norm = float(np.linalg.norm(soft))
+            if norm < 1e-12:
+                continue
+            # Les mots de code valent ±1 : leur norme vaut sqrt(64) = 8.
+            scores = (matrix @ soft) / (8.0 * norm)
+            order = np.argsort(scores)[::-1]
+            for j in order[:2]:
+                scored.append(
+                    (float(scores[j]), standard, keys[int(j)])
+                )
+
+        if not scored:
+            return -np.inf, 0.0, None, None, rotation_idx
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        best_metric, best_standard, best_key = scored[0]
+        second_metric = scored[1][0] if len(scored) > 1 else -1.0
+        margin = best_metric - second_metric
+        return (
+            best_metric, margin, best_standard, best_key, rotation_idx
+        )
+
+    # ------------------------------------------------------------
+    # Vérification du SOF suivant
+    # ------------------------------------------------------------
+    def _verify_next_sof(self, iq, start, expected_length, pn):
+        """Cherche un SOF à start + expected_length (± tolérance)."""
+        if expected_length is None:
+            return False
+        target = start + expected_length
+        if target + SOF_LEN >= len(iq):
+            return False
+
+        lo = max(0, target - self.coherence_tol)
+        hi = min(len(iq) - SOF_LEN, target + self.coherence_tol)
+        if hi <= lo:
+            return False
+
+        window = iq[lo:hi + SOF_LEN]
+        corr = signal.correlate(window, self.sof_ref, mode="valid")
+        if corr.size == 0:
+            return False
+
+        threshold = 0.5 * SOF_LEN * np.sqrt(pn)
+        return bool(np.max(np.abs(corr)) > threshold)
+
+    # ------------------------------------------------------------
+    # Détection principale
+    # ------------------------------------------------------------
+    def detect(self, iq_float32_bytes=None, iq_complex=None):
+        """
+        Entrée : bytes (float32 entrelacé) OU ndarray complexe.
+
+        Sortie : (standard, modcod_info, pilots_flag, debug_dict)
+            standard    : 'DVB-S2', 'DVB-S2X' ou 'AUTRE'
+            modcod_info : nom du MODCOD ou None
+            pilots_flag : True si des pilotes sont présents, False sinon,
+                          None si aucun en-tête DVB valide n'a été trouvé
+            debug       : dict avec métriques et candidats
+        """
+        if iq_complex is None:
+            if iq_float32_bytes is None:
+                raise ValueError("fournir iq_float32_bytes ou iq_complex")
+            raw = bytes(iq_float32_bytes)
+            # Un tampon de taille non multiple de 4 octets doit être tronqué
+            # avant l'interprétation en float32 (sinon numpy lève ValueError).
+            n_bytes = len(raw) - (len(raw) % 4)
+            floats = np.frombuffer(raw[:n_bytes], dtype="<f4")
+            if floats.size % 2:
+                floats = floats[:-1]
+            iq = (
+                floats[0::2].astype(np.float64)
+                + 1j * floats[1::2].astype(np.float64)
+            )
+        else:
+            iq = np.asarray(iq_complex, dtype=np.complex128).ravel()
+
+        debug = {
+            "reason": None,
+            "n_candidates": 0,
+            "best": None,
+            "candidates": [],
+        }
+
+        if len(iq) < HEADER_LEN:
+            debug["reason"] = "flux trop court"
+            return "AUTRE", None, None, debug
+
+        candidates = self._find_sof_candidates(iq)
+        debug["n_candidates"] = len(candidates)
+        if not candidates:
+            debug["reason"] = "aucun pic de corrélation SOF"
+            return "AUTRE", None, None, debug
+
+        best = None  # (score, standard, key, metric, start, peak, next_ok)
+
+        for start, sof_corr in candidates:
+            if start + HEADER_LEN > len(iq):
+                continue
+
+            peak = float(np.abs(sof_corr))
+            pn = self._estimate_noise_power(iq, start)
+            threshold_sof = self._threshold(SOF_LEN, pn)
+
+            pls_symbols = iq[start + SOF_LEN:start + HEADER_LEN]
+            (metric, margin, std_key, key,
+             rotation) = self._decode_pls(pls_symbols, sof_corr)
+
+            # Exigence adaptative : un pic SOF faible doit être compensé
+            # par un PLS plus net. Le PLS reste le juge final.
+            required = self.rm_metric_ratio
+            if peak < threshold_sof:
+                required = min(0.90, self.rm_metric_ratio + 0.10)
+            if metric < required:
+                debug["candidates"].append({
+                    "start": start, "peak": peak,
+                    "threshold_sof": threshold_sof,
+                    "metric": metric, "margin": margin,
+                    "standard": std_key,
+                    "key": key, "rotation": rotation,
+                    "accepted": False,
+                })
+                continue
+
+            standard, modcod_key, pilots, fec_type = self._describe(
+                std_key, key
+            )
+            expected_len = frame_length(
+                std_key, modcod_key, pilots, fec_type
+            )
+            next_ok = self._verify_next_sof(iq, start, expected_len, pn)
+
+            score = metric + (0.01 if next_ok else 0.0)
+            debug["candidates"].append({
+                "start": start, "peak": peak,
+                "threshold_sof": threshold_sof,
+                "metric": metric, "margin": margin,
+                "standard": std_key,
+                "key": key, "rotation": rotation,
+                "expected_frame_len": expected_len,
+                "next_sof": next_ok, "accepted": True,
+            })
+
+            if best is None or score > best[0]:
+                best = (
+                    score, standard, modcod_key, pilots, fec_type,
+                    metric, start, peak, rotation, next_ok,
+                )
+
+        if best is None:
+            debug["reason"] = "aucun PLS valide"
+            return "AUTRE", None, None, debug
+
+        (_score, standard, modcod_key, pilots, fec_type,
+         metric, start, peak, rotation, next_ok) = best
+        name = self._modcod_name(standard, modcod_key)
+        debug["best"] = {
+            "standard": standard,
+            "modcod": modcod_key,
+            "name": name,
+            "pilots": pilots,
+            "fec_type": fec_type,
+            "metric": metric,
+            "start": start,
+            "peak": peak,
+            "rotation": rotation,
+            "next_sof": next_ok,
+        }
+        return standard, name, bool(pilots), debug
+
+    @staticmethod
+    def _describe(std_key, key):
+        """Décompose la clé de codebook en paramètres exploitables."""
+        if std_key == "S2":
+            modcod, short, pilots = key
+            fec_type = "SHORT" if short else "NORMAL"
+            return "DVB-S2", modcod, pilots, fec_type
+        pls_no_pilots, pilots = key
+        fec_type = S2X_MODCOD_TABLE.get(
+            pls_no_pilots, (None, None, "NORMAL")
+        )[2]
+        return "DVB-S2X", pls_no_pilots, pilots, fec_type
+
+    @staticmethod
+    def _modcod_name(standard, modcod_key):
+        if standard == "DVB-S2":
+            return S2_MODCOD_TABLE.get(
+                modcod_key, (f"MODCOD {modcod_key}", 0)
+            )[0]
+        return S2X_MODCOD_TABLE.get(
+            modcod_key, (f"PLS {modcod_key}", 0, "NORMAL")
+        )[0]

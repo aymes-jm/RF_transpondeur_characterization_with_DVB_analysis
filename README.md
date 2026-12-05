@@ -1,0 +1,530 @@
+# RF Transpondeur Characterization with DVB Analysis
+
+Simulation et caractérisation automatique d'un **transpondeur satellite
+multi-porteuses**, avec identification **DVB-S / DVB-S2 / DVB-S2X** des
+porteuses.
+
+Le projet reprend la chaîne de traitement de
+`detect_and_analyze_carriers` (simulation, détection CFAR, canalisation,
+analyse, démodulation, synthèse) et y ajoute :
+
+- le détecteur d'en-tête PL du projet `détecteur_DVB_S2X`, pour DVB-S2 et
+  DVB-S2X ;
+- le détecteur de flux MPEG-TS du projet `détecteur_DVB-S`, utilisé en
+  **second recours sur les porteuses QPSK** lorsque la détection DVB-S2/S2X
+  échoue.
+
+Après la démodulation/synchronisation des symboles de chaque porteuse, une
+étape dédiée lance le détecteur DVB. Lorsqu'une structure valide est trouvée,
+la caractérisation de la porteuse est enrichie avec :
+
+- la norme : **DVB-S**, **DVB-S2** ou **DVB-S2X** ;
+- le **MODCOD** DVB-S2/S2X (ex. `QPSK 11/20`, `16APSK 3/5`) ; pour DVB-S, le
+  couple modulation/rendement (ex. `QPSK 2/3`) ;
+- la **présence de pilotes** (DVB-S2/S2X) ; DVB-S n'utilise pas de pilotes ;
+- le rendement de codage DVB-S (`dvb_code_rate`) ;
+- des indicateurs de confiance (métrique PLS, position du SOF, type de
+  FECFRAME, longueur de trame attendue, score DVB-S).
+
+Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
+`false`, et les champs `dvb_standard`, `dvb_modcod`, `dvb_modulation`,
+`dvb_code_rate`, `dvb_pilots` valent `null`.
+
+---
+
+## Sommaire
+
+- [Chaîne de traitement](#chaîne-de-traitement)
+- [Prérequis](#prérequis)
+- [Installation](#installation)
+- [Démarrage rapide](#démarrage-rapide)
+- [Détection DVB-S / DVB-S2 / DVB-S2X](#détection-dvb-s--dvb-s2--dvb-s2x)
+- [Utilisation détaillée](#utilisation-détaillée)
+- [Fichiers et formats](#fichiers-et-formats)
+- [Modulations et démodulation](#modulations-et-démodulation)
+- [Banc de test DVB](#banc-de-test-dvb)
+- [Reproductibilité](#reproductibilité)
+- [Structure du dépôt](#structure-du-dépôt)
+- [Limites](#limites)
+
+---
+
+## Chaîne de traitement
+
+| Étape | Script | Rôle | Sorties principales |
+|:---:|---|---|---|
+| 1 | `transponder.py` | Simule un transpondeur de 40 MHz avec 10 à 30 porteuses, éventuellement DVB-S/S2/S2X | `signal.bin`, `signal_params.json`, `spectrum.png` |
+| 2 | `detect.py` | Détecte les supports fréquentiels par PSD de Welch + **CFAR** (OS-CFAR) | `carriers.json`, `detection.png` |
+| 3 | `channelize.py` | Filtre passe-bande chaque porteuse, la ramène en bande de base et la décime | `channels/carrier_XX.bin`, `channels.png` |
+| 4 | `analyze.py` | Mesure le rythme symbole, le roll-off et la modulation | `analysis.png`, `cyclospectrum.png` |
+| 5 | `demodulate.py` | Corrige fréquence/phase, échantillonne les symboles et produit les bits | `symbols/carrier_XX.{iq,bits.txt,bitstream.txt}`, `constellations.png` |
+| 6 | `dvb_detect.py` | Détecte DVB-S2/S2X (SOF+PLS) puis DVB-S en second recours QPSK | champs DVB dans `carriers.json` |
+| 7 | `summarize.py` | Figure de synthèse : spectre coloré par porteuse + vignettes | `summary.png` |
+| — | `orchestrator.py` | Enchaîne les sept étapes avec une graine et un manifeste rejouable | `orchestrator.log`, `orchestrator_run.json` |
+
+```
+transponder.py → detect.py → channelize.py → analyze.py → demodulate.py
+                                                     ↓
+                                              dvb_detect.py → summarize.py
+```
+
+---
+
+## Prérequis
+
+- **Python 3.9+**
+- **NumPy**, **SciPy**, **Matplotlib**
+- **CommPy**, **reedsolo** pour la chaîne DVB-S ; `commpy[fast]` installe
+  aussi **Numba** (Viterbi accéléré, repli Python pur sans Numba)
+
+Le projet a été testé avec Python 3.10/3.14, NumPy 2.x, SciPy 1.16 et
+Matplotlib 3.10. Aucun matériel radio n'est nécessaire : tout le signal est
+simulé.
+
+---
+
+## Installation
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+En environnement sans écran, les scripts basculent automatiquement sur le
+backend Matplotlib `Agg`, ou acceptent `--no-show` / `--no-plot`.
+
+---
+
+## Démarrage rapide
+
+Lancer le pipeline complet avec une graine aléatoire :
+
+```bash
+python3 orchestrator.py
+```
+
+Chaque exécution crée un répertoire isolé :
+
+```
+runs/run_<date>_seed<graine>/
+```
+
+Rejouer exactement une simulation :
+
+```bash
+python3 orchestrator.py --seed 123456789
+```
+
+Simuler 12 porteuses QPSK avec la répartition demandée (1/3 DVB-S,
+1/3 DVB-S2/S2X, 1/3 QPSK non structuré) :
+
+```bash
+python3 orchestrator.py --carriers 12 --modulations QPSK --qpsk-mode auto --seed 42
+```
+
+Forcer toutes les porteuses QPSK en DVB-S (utile pour tester le second
+recours) :
+
+```bash
+python3 orchestrator.py --carriers 10 --modulations QPSK --qpsk-mode dvbs
+```
+
+Désactiver la simulation DVB-S et le second recours DVB-S :
+
+```bash
+python3 orchestrator.py --qpsk-mode plain --dvb-share 0
+python3 dvb_detect.py --no-dvbs
+```
+
+À la fin du run, ouvrir `summary.png` : chaque vignette indique, le cas
+échéant, la norme DVB, le MODCOD ou le rendement DVB-S, et la présence de
+pilotes.
+
+---
+
+## Détection DVB-S / DVB-S2 / DVB-S2X
+
+### Principe
+
+Le détecteur lit uniquement l'en-tête PL de **90 symboles** :
+
+1. **SOF** : corrélation glissante avec la séquence officielle
+   `0x18D2E82` (26 symboles π/2-BPSK). Le flux peut commencer n'importe où.
+2. **PLS** : décodage souple des 64 symboles suivants par corrélation avec
+   les mots de code Reed-Muller `RM(32,6)` (DVB-S2) et `RM(32,7)`
+   (DVB-S2X), après dé-scrambling.
+3. **Ambiguïté de phase** : la phase absolue du pic SOF est quantifiée sur
+   `k·π/2` puis utilisée pour dé-rotationner le PLS. C'est indispensable car
+   les codes PLS sont invariants par complémentation.
+4. **Saut de phase S2X** : pour les MODCOD S2X (`b0 = 1`), le PLS est tourné
+   de `π/2` par rapport au SOF, conformément à la norme.
+5. **Validation** : un seuil de fausse alarme qualifie le pic SOF et une
+   métrique de corrélation normalisée valide le PLS. Le détecteur vérifie
+   aussi la présence du SOF suivant à la longueur de trame attendue.
+
+Le détecteur DVB-S2/S2X ne démodule pas la charge utile : il identifie la
+norme, le MODCOD et les pilotes.
+
+### Second recours DVB-S sur les QPSK
+
+Si aucune en-tête DVB-S2/S2X n'est trouvé sur une porteuse dont la modulation
+mesurée est **QPSK**, `dvb_detect.py` lance le détecteur DVB-S du projet
+`détecteur_DVB-S` :
+
+1. démodulation QPSK souple avec recherche de phase (0/90/180/270°) et de
+   décalage de bits (0 à 7) ;
+2. dépoinçonnage et Viterbi souple avec effacements ;
+3. désentrelacement convolutif, décodage Reed-Solomon RS(204,188) ;
+4. recherche d'une chaîne de sync bytes MPEG-TS `0x47`/`0xB8` espacés de
+   188 octets, puis désembrouillage.
+
+DVB-S n'ayant ni MODCOD ni pilotes, le résultat renseigne
+`dvb_standard="DVB-S"`, `dvb_code_rate` (1/2 à 7/8) et
+`dvb_modcod="QPSK <rendement>"` à titre de libellé. Le second recours peut
+être désactivé par `--no-dvbs` et n'est tenté que si le flux contient au
+moins `--dvbs-min-symbols` symboles (8 000 par défaut).
+
+### Champs ajoutés à `carriers.json`
+
+```json
+{
+  "id": 2,
+  "is_dvb": true,
+  "dvb_standard": "DVB-S2X",
+  "dvb_modcod": "QPSK 11/20",
+  "dvb_modulation": "QPSK",
+  "dvb_pilots": true,
+  "dvb": {
+    "detected": true,
+    "standard": "DVB-S2X",
+    "modcod": "QPSK 11/20",
+    "modcod_key": 136,
+    "modulation": "QPSK",
+    "pilots": true,
+    "fec_type": "NORMAL",
+    "metric": 0.974,
+    "margin": 0.31,
+    "start_symbol": 166410,
+    "peak": 27.03,
+    "rotation": 0,
+    "expected_frame_len": 64890,
+    "next_sof": true,
+    "n_candidates": 12,
+    "reason": null,
+    "symbols_file": "symbols/carrier_02.iq",
+    "n_symbols_analyzed": 250000
+  }
+}
+```
+
+Exemple de résultat DVB-S :
+
+```json
+{
+  "id": 5,
+  "is_dvb": true,
+  "dvb_standard": "DVB-S",
+  "dvb_modcod": "QPSK 2/3",
+  "dvb_modulation": "QPSK",
+  "dvb_code_rate": "2/3",
+  "dvb_pilots": null,
+  "dvb": {
+    "detected": true,
+    "standard": "DVB-S",
+    "modcod": "QPSK 2/3",
+    "modulation": "QPSK",
+    "code_rate": "2/3",
+    "pilots": null,
+    "score": 86,
+    "bit_shift": 5,
+    "total_sync": 92,
+    "n_ts_packets": 86,
+    "reason": null,
+    "detector": "DVB-S"
+  }
+}
+```
+
+Les champs `dvb_standard`, `dvb_modcod` et `dvb_pilots` sont les trois
+informations demandées ; `dvb_modulation` donne l'ordre de modulation déduit
+du MODCOD, et `dvb_code_rate` le rendement DVB-S. Le bloc `dvb` contient les
+diagnostics utiles pour comprendre une détection ou une non-détection.
+
+### Entrée attendue
+
+`dvb_detect.py` lit les fichiers `symbols/carrier_XX.iq` produits par
+`demodulate.py` : **complex64 little-endian, sans en-tête, 8 octets par
+symbole**, un échantillon par symbole. C'est exactement le format attendu par
+le détecteur DVB d'origine.
+
+---
+
+## Utilisation détaillée
+
+Les scripts s'exécutent depuis le répertoire contenant les données. Chaque
+étape lit les sorties de la précédente et enrichit `carriers.json`.
+
+### 1. Simulation — `transponder.py`
+
+```bash
+python3 transponder.py --duration 0.1 --seed 1973
+python3 transponder.py --carriers 12 --modulations QPSK --qpsk-mode auto --no-show
+python3 transponder.py --modulations QPSK --qpsk-mode dvbs
+python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
+```
+
+| Option | Défaut | Description |
+|---|---|---|
+| `--duration` | `0.1` | Durée du signal (s) |
+| `--fs` | `50e6` | Fréquence d'échantillonnage (Hz) |
+| `--bandwidth` | `40e6` | Bande du transpondeur (Hz) |
+| `--carriers` | aléatoire | Nombre de porteuses (10 à 30) |
+| `--modulations` | toutes | Liste séparée par des virgules |
+| `--seed` | `1973` | Graine du générateur aléatoire |
+| `--dvb-share` | `0.5` | Fraction DVB-S2/S2X des porteuses **non QPSK** |
+| `--dvb-standards` | `S2,S2X` | Normes DVB-S2/S2X simulées |
+| `--qpsk-mode` | `auto` | `auto` = 1/3 DVB-S, 1/3 DVB-S2/S2X, 1/3 QPSK nu ; `dvbs`, `dvbs2` ou `plain` forcent une classe |
+| `--no-show` | — | Ne pas afficher le spectre |
+
+Pour les porteuses **QPSK**, la répartition est fixée à 1/3 DVB-S,
+1/3 DVB-S2/S2X, 1/3 QPSK non structuré. Les porteuses DVB-S utilisent un
+rendement de codage tiré parmi 1/2, 2/3, 3/4, 5/6 et 7/8 et un décalage de
+bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20 ou
+0,25 et un MODCOD dont la modulation est démodulable par la chaîne (QPSK,
+8PSK, 16APSK, 32APSK). Les MODCOD DVB-S2X en 8APSK, 64APSK, 128APSK et
+256APSK ne sont pas simulés, mais restent détectables sur un signal réel.
+
+### 2. Détection — `detect.py`
+
+```bash
+python3 detect.py
+python3 detect.py --no-show --threshold-db 1.0
+```
+
+La PSD est estimée par Welch, le plancher de bruit par un OS-CFAR, puis les
+maxima significatifs sont associés à un support fréquentiel. `carriers.json`
+reçoit `center_freq_hz`, `bandwidth_hz`, `occupied_band_hz`, `snr_db`,
+`peak_psd_db`, `noise_psd_db`, `cfar_margin_db`, etc.
+
+### 3. Canalisation — `channelize.py`
+
+```bash
+python3 channelize.py
+python3 channelize.py --oversampling 2.5 --no-plot
+```
+
+Chaque porteuse est filtrée dans le domaine fréquentiel puis décimée. Le
+suréchantillonnage par défaut de **2,5×** la bande occupée évite le repliement
+des statistiques `Re(y)²` / `Im(y)²` utilisées pour distinguer QPSK et OQPSK.
+
+### 4. Analyse — `analyze.py`
+
+```bash
+python3 analyze.py
+python3 analyze.py --no-plot
+```
+
+Mesure du rythme symbole (largeur à -3 dB puis cyclospectre), du roll-off
+(ajustement SRRC) et de la modulation (moments d'ordre 4/8, raie `4f`,
+comparaison des cyclospectres I/Q).
+
+### 5. Démodulation — `demodulate.py`
+
+```bash
+python3 demodulate.py
+python3 demodulate.py --sps 8 --no-plot
+```
+
+Correction du CFO grossier puis fin (puissance M-ième), filtre adapté SRRC,
+prélèvement des symboles aux instants fournis par la phase du pic
+cyclospectral. Le cas OQPSK est traité spécifiquement. Écrit les symboles
+complex64 et les bits.
+
+### 6. Détection DVB — `dvb_detect.py`
+
+```bash
+python3 dvb_detect.py
+python3 dvb_detect.py --carriers carriers.json --pfa 1e-6
+python3 dvb_detect.py --symbols-dir symbols --max-candidates 64
+python3 dvb_detect.py --no-dvbs
+```
+
+| Option | Défaut | Description |
+|---|---|---|
+| `--carriers` | `carriers.json` | Fichier à enrichir |
+| `--symbols-dir` | chemins du JSON | Répertoire des `carrier_XX.iq` |
+| `--pfa` | `1e-6` | Probabilité de fausse alarme SOF |
+| `--rm-metric-ratio` | `0.55` | Corrélation PLS minimale |
+| `--max-candidates` | détecteur | Nombre de pics SOF examinés |
+| `--no-dvbs` | — | Désactive le second recours DVB-S |
+| `--dvbs-min-symbols` | `8000` | Seuil minimal pour tenter DVB-S |
+| `--quiet` | — | Réduit les messages |
+
+Le script met à jour `carriers.json` de façon atomique et ajoute un bloc
+`dvb_detection` au niveau supérieur (nombre de détections, répartition
+DVB-S/S2/S2X, erreurs, disponibilité des dépendances DVB-S).
+
+### 7. Synthèse — `summarize.py`
+
+```bash
+python3 summarize.py --no-show
+```
+
+Produit `summary.png` : spectre du transpondeur avec bandes colorées par
+porteuse, plancher de bruit en pointillés, et une vignette par porteuse
+(Fc, Rs, roll-off, modulation, constellation, et informations DVB).
+
+---
+
+## Fichiers et formats
+
+### Signal global
+
+| Fichier | Format |
+|---|---|
+| `signal.bin` | I/Q entrelacés, entiers signés **int16 little-endian** (`I0, Q0, I1, Q1, …`) |
+| `signal_params.json` | Paramètres complets : `sample_rate_hz`, `duration_s`, porteuses simulées, échelle, plancher de bruit, bloc `dvb` |
+
+### Canaux par porteuse
+
+| Fichier | Format |
+|---|---|
+| `channels/carrier_XX.bin` | I/Q entrelacés **int16 little-endian**, centrés en bande de base |
+| `carriers.json` | Détection + canalisation + analyse + démodulation + DVB, par porteuse |
+
+### Symboles démodulés
+
+| Fichier | Format |
+|---|---|
+| `symbols/carrier_XX.iq` | Brut sans en-tête, **complex64** : `float32 I` puis `float32 Q` par symbole (8 octets/symbole), puissance moyenne unitaire |
+| `symbols/carrier_XX.bits.txt` | Une chaîne de bits par symbole, avec en-tête de codage |
+| `symbols/carrier_XX.bitstream.txt` | Flux de bits concaténé (les retours à la ligne ne font pas partie des données) |
+
+### Arborescence d'un run
+
+```
+runs/run_YYYYMMDD_HHMMSS_seed<graine>/
+├── signal.bin
+├── signal_params.json
+├── spectrum.png
+├── carriers.json
+├── detection.png
+├── channels/
+│   ├── carrier_00.bin
+│   └── ...
+├── channels.png
+├── analysis.png
+├── cyclospectrum.png
+├── symbols/
+│   ├── carrier_00.iq
+│   ├── carrier_00.bits.txt
+│   ├── carrier_00.bitstream.txt
+│   └── ...
+├── constellations.png
+├── summary.png
+├── orchestrator.log
+└── orchestrator_run.json
+```
+
+`orchestrator_run.json` est le manifeste du run : graine, commandes exécutées,
+durées, statuts et sorties attendues. Il permet de rejouer une exécution à
+l'identique.
+
+---
+
+## Modulations et démodulation
+
+| Modulation | Bits/symbole | Codage |
+|---|:---:|---|
+| QPSK | 2 | Gray sur les signes I/Q |
+| OQPSK | 2 | Même table que QPSK, voie Q retardée d'un demi-symbole |
+| 8PSK | 3 | Gray autour du cercle |
+| 16QAM | 4 | Gray sur chaque voie I et Q |
+| 16APSK | 4 | Index binaire naturel (non Gray), anneaux 4 + 12 |
+| 32APSK | 5 | Index binaire naturel (non Gray), anneaux 4 + 12 + 16 |
+
+L'ordre des bits est **MSB d'abord**. La phase absolue est résolue à une
+symétrie près (π/2 pour QPSK/OQPSK/16QAM/16APSK/32APSK, π/4 pour 8PSK), car le
+signal ne contient pas de préambule connu.
+
+---
+
+## Banc de test DVB
+
+Le banc de test d'origine est conservé dans `dvb_test_bench.py` :
+
+```bash
+python3 dvb_test_bench.py
+python3 dvb_test_bench.py resultats.csv
+```
+
+Il couvre 28 MODCOD DVB-S2, 55 valeurs PLS DVB-S2X (normales ou courtes) et la
+classe `AUTRE`, soit 84 classes et 252 cas, avec matrice de confusion
+complète, rotations `k·π/2`, départs hors SOF et export CSV.
+
+Le détecteur DVB-S (`detecteur_dvbs.py`) et sa chaîne d'émission
+(`simulateur_dvbs.py`) sont repris du projet `détecteur_DVB-S`. Leur banc de
+test d'origine (`test_detection_dvbs.py`) reste exécutable depuis ce projet
+source avec les dépendances `commpy`/`reedsolo`.
+
+---
+
+## Reproductibilité
+
+- `transponder.py` utilise une graine explicite (`--seed`, défaut `1973`).
+- `orchestrator.py` tire une graine aléatoire au démarrage et l'écrit dans le
+  nom du run, le journal et le manifeste. Utiliser `--seed` pour la réimposer.
+- Chaque run est isolé dans `runs/`, ce qui évite d'écraser les résultats
+  précédents.
+- Les étapes peuvent être relancées indépendamment tant que `carriers.json`
+  et les fichiers associés sont présents.
+
+---
+
+## Structure du dépôt
+
+```
+.
+├── transponder.py                # Étape 1 — simulation du transpondeur + DVB
+├── detect.py                     # Étape 2 — détection CFAR des porteuses
+├── channelize.py                 # Étape 3 — filtrage et décimation
+├── analyze.py                    # Étape 4 — Rs, roll-off, modulation
+├── demodulate.py                 # Étape 5 — symboles et bits
+├── dvb_detect.py                 # Étape 6 — détection DVB-S/S2/S2X
+├── summarize.py                  # Étape 7 — figure de synthèse
+├── orchestrator.py               # Pipeline complet
+├── detector.py                   # Détecteur SOF + PLS (DVB-S2/S2X)
+├── dvb_tables.py                 # Tables ETSI EN 302 307-1/-2
+├── simulator.py                  # Simulateur de trames DVB-S2/S2X
+├── detecteur_dvbs.py             # Détecteur MPEG-TS DVB-S
+├── simulateur_dvbs.py            # Chaîne d'émission DVB-S
+├── dvb_test_bench.py             # Banc de test du détecteur DVB-S2/S2X
+├── detect_and_analyze_carriers.md  # Spécification d'origine
+└── README.md
+```
+
+Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
+`*.log`, `*.json` de résultats) ne sont pas versionnées : voir `.gitignore`.
+
+---
+
+## Limites
+
+- Le détecteur DVB-S2/S2X ne démodule pas la charge utile : il ne lit que
+  l'en-tête PL de 90 symboles.
+- Les trames VL-SNR DVB-S2X (PLS 129/131) ne sont pas couvertes.
+- La simulation DVB-S2/S2X du transpondeur se limite aux MODCOD dont la
+  modulation est démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK).
+- Le second recours DVB-S ne s'applique qu'aux porteuses classées QPSK après
+  `analyze.py`. Une confusion QPSK/OQPSK en amont peut donc empêcher le
+  déclenchement du détecteur DVB-S.
+- La détection DVB-S est plus exigeante que DVB-S2/S2X : elle nécessite
+  plusieurs paquets MPEG-TS consécutifs. Aux SNR faibles et aux rendements
+  élevés (5/6, 7/8), ou sur les porteuses très courtes, elle peut échouer
+  même si le signal est bien DVB-S. La probabilité de détection augmente avec
+  la durée du signal et avec les rendements 1/2 à 3/4.
+- Les détecteurs supposent des symboles à l'instant de décision, à un
+  échantillon par symbole : c'est le format produit par `demodulate.py`.
+- Une erreur importante de rythme symbole ou de calage temporel en amont
+  dégrade l'EVM et peut empêcher la détection DVB.

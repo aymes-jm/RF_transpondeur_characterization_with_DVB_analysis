@@ -24,7 +24,7 @@ présenter de 1 à 4 ondulations d'amplitude totale comprise entre 0,5 et 3 dB
 crête-à-crête.
 
 Pour les porteuses **QPSK**, la répartition est imposée :
-1/3 DVB-S, 1/3 DVB-S2/S2X et 1/3 QPSK non structuré.  Les porteuses DVB-S2/S2X
+1/2 DVB-S, 1/4 DVB-S2/S2X et 1/4 QPSK non structuré.  Les porteuses DVB-S2/S2X
 embarquent une PLFRAME (SOF + PLS, payload, pilotes) ; les porteuses DVB-S
 utilisent la chaîne MPEG-TS / RS / entrelacement / codage convolutif / QPSK.
 Cela permet de valider de bout en bout l'étape ``dvb_detect.py``.
@@ -107,9 +107,14 @@ DVB_STANDARDS = ("S2", "S2X")
 DVB_SUPPORTED_MODULATIONS = ("QPSK", "8PSK", "16APSK", "32APSK")
 
 # Répartition imposée pour les porteuses QPSK :
-#   1/3 DVB-S, 1/3 DVB-S2/S2X, 1/3 QPSK non structuré.
+#   1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK non structuré.
 QPSK_MODES = ("auto", "dvbs", "dvbs2", "plain")
 DEFAULT_QPSK_MODE = "auto"
+QPSK_PROBABILITIES = {
+    "dvbs": 0.50,
+    "dvbs2": 0.25,
+    "plain": 0.25,
+}
 DVBS_CODE_RATES = ("1/2", "2/3", "3/4", "5/6", "7/8")
 
 _DVBS_SIM_AVAILABLE: Optional[bool] = None
@@ -450,7 +455,8 @@ def allocate_carriers(
         )
 
     # Candidats DVB-S2/S2X pour les porteuses non QPSK et pour la classe
-    # QPSK « DVB-S2/S2X ».  Le mode QPSK impose la répartition 1/3-1/3-1/3.
+    # QPSK « DVB-S2/S2X ».  Le mode QPSK impose la répartition
+    # 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK nu.
     dvb_candidates = dvb_modcod_candidates(allowed_modulations, dvb_standards)
     dvb_candidates_by_mod: Dict[str, List[Dict[str, Any]]] = {}
     for candidate in dvb_candidates:
@@ -508,9 +514,16 @@ def allocate_carriers(
 
         if modulation == "QPSK":
             # Répartition imposée des porteuses QPSK :
-            #   1/3 DVB-S, 1/3 DVB-S2/S2X, 1/3 QPSK non structuré.
+            #   1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK non structuré.
             if qpsk_mode == "auto":
-                qpsk_class = str(rng.choice(("dvbs", "dvbs2", "plain")))
+                qpsk_class = str(rng.choice(
+                    ("dvbs", "dvbs2", "plain"),
+                    p=(
+                        QPSK_PROBABILITIES["dvbs"],
+                        QPSK_PROBABILITIES["dvbs2"],
+                        QPSK_PROBABILITIES["plain"],
+                    ),
+                ))
             else:
                 qpsk_class = qpsk_mode
         else:
@@ -987,11 +1000,7 @@ def simulate_transponder(
             "share_non_qpsk": float(dvb_share),
             "standards": [str(s).upper() for s in dvb_standards],
             "qpsk_mode": str(qpsk_mode),
-            "qpsk_probabilities": {
-                "dvbs": 1.0 / 3.0,
-                "dvbs2": 1.0 / 3.0,
-                "plain": 1.0 / 3.0,
-            },
+            "qpsk_probabilities": dict(QPSK_PROBABILITIES),
             "n_carriers_dvb": sum(
                 1 for c in carriers if c.get("dvb") is not None
             ),
@@ -1231,8 +1240,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--qpsk-mode", type=str, default=DEFAULT_QPSK_MODE,
         choices=QPSK_MODES,
         help=(
-            "Répartition des porteuses QPSK : auto = 1/3 DVB-S, "
-            "1/3 DVB-S2/S2X, 1/3 QPSK non structuré (défaut) ; "
+            "Répartition des porteuses QPSK : auto = 1/2 DVB-S, "
+            "1/4 DVB-S2/S2X, 1/4 QPSK non structuré (défaut) ; "
             "dvbs, dvbs2 ou plain forcent une classe."
         )
     )

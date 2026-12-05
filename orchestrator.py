@@ -458,8 +458,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=(
                             "Fraction des porteuses NON QPSK portant un "
                             "MODCOD DVB-S2/S2X (défaut : 0.5). Les QPSK "
-                            "suivent la répartition 1/3 DVB-S, 1/3 DVB-S2/S2X, "
-                            "1/3 non structuré."
+                            "suivent la répartition 1/2 DVB-S, 1/4 DVB-S2/S2X, "
+                            "1/4 non structuré."
                         ))
     parser.add_argument("--dvb-standards", type=str, default=None,
                         help=(
@@ -469,8 +469,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--qpsk-mode", type=str, default=None,
                         choices=("auto", "dvbs", "dvbs2", "plain"),
                         help=(
-                            "Classe des porteuses QPSK : auto = 1/3 DVB-S, "
-                            "1/3 DVB-S2/S2X, 1/3 non structuré (défaut) ; "
+                            "Classe des porteuses QPSK : auto = 1/2 DVB-S, "
+                            "1/4 DVB-S2/S2X, 1/4 non structuré (défaut) ; "
                             "dvbs, dvbs2 ou plain forcent une classe."
                         ))
     parser.add_argument("--seed", type=int, default=None,
@@ -630,7 +630,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.dvb_standards:
         log_line(f"Normes DVB-S2/S2X : {args.dvb_standards}")
     log_line(
-        "Porteuses QPSK    : 1/3 DVB-S, 1/3 DVB-S2/S2X, 1/3 non structuré"
+        "Porteuses QPSK    : 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 non structuré"
         + (f" (mode {args.qpsk_mode})" if args.qpsk_mode else "")
     )
     log_line("=" * 78)

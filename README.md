@@ -116,8 +116,8 @@ Rejouer exactement une simulation :
 python3 orchestrator.py --seed 123456789
 ```
 
-Simuler 12 porteuses QPSK avec la répartition demandée (1/3 DVB-S,
-1/3 DVB-S2/S2X, 1/3 QPSK non structuré) :
+Simuler 12 porteuses QPSK avec la répartition demandée (1/2 DVB-S,
+1/4 DVB-S2/S2X, 1/4 QPSK non structuré) :
 
 ```bash
 python3 orchestrator.py --carriers 12 --modulations QPSK --qpsk-mode auto --seed 42
@@ -287,11 +287,11 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | `--seed` | `1973` | Graine du générateur aléatoire |
 | `--dvb-share` | `0.5` | Fraction DVB-S2/S2X des porteuses **non QPSK** |
 | `--dvb-standards` | `S2,S2X` | Normes DVB-S2/S2X simulées |
-| `--qpsk-mode` | `auto` | `auto` = 1/3 DVB-S, 1/3 DVB-S2/S2X, 1/3 QPSK nu ; `dvbs`, `dvbs2` ou `plain` forcent une classe |
+| `--qpsk-mode` | `auto` | `auto` = 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK nu ; `dvbs`, `dvbs2` ou `plain` forcent une classe |
 | `--no-show` | — | Ne pas afficher le spectre |
 
-Pour les porteuses **QPSK**, la répartition est fixée à 1/3 DVB-S,
-1/3 DVB-S2/S2X, 1/3 QPSK non structuré. Les porteuses DVB-S utilisent un
+Pour les porteuses **QPSK**, la répartition est fixée à 1/2 DVB-S,
+1/4 DVB-S2/S2X, 1/4 QPSK non structuré. Les porteuses DVB-S utilisent un
 rendement de codage tiré parmi 1/2, 2/3, 3/4, 5/6 et 7/8 et un décalage de
 bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20 ou
 0,25 et un MODCOD dont la modulation est démodulable par la chaîne (QPSK,

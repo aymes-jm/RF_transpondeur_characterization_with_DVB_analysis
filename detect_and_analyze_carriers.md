@@ -92,7 +92,7 @@ Lorsqu'une structure est valide, `carriers.json` est enrichi avec :
 bloc `dvb` de diagnostics.
 
 Le simulateur `transponder.py` génère 10 à 30 porteuses. Pour les porteuses
-QPSK, la répartition est imposée : 1/3 DVB-S, 1/3 DVB-S2/S2X, 1/3 QPSK non
+QPSK, la répartition est imposée : 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK non
 structuré (`--qpsk-mode auto`). Pour les autres modulations,
 `--dvb-share` règle la fraction DVB-S2/S2X. Les fichiers `detector.py`,
 `dvb_tables.py`, `simulator.py`, `detecteur_dvbs.py` et `simulateur_dvbs.py`

@@ -239,18 +239,25 @@ Le spectre se met à jour au fil des étapes : PSD seule au chargement, puis
 supports colorés et plancher de bruit après la détection. La vue finale
 reprend le panneau spectre de `summary.png`, sans les vignettes. Le tableau
 sous le spectre liste les porteuses et s'enrichit progressivement : `Fc`,
-bande, SNR, modulation, `Rs`, roll-off, EVM, norme DVB, MODCOD ou rendement
-DVB-S, pilotes et état de traitement.
+bande, SNR, modulation, `Rs`, roll-off, EVM, type de trame DVB, norme DVB,
+MODCOD ou rendement DVB-S, pilotes et état de traitement.
 
 La sélection est croisée : cliquer une ligne du tableau encadre la bande
 correspondante sur le spectre ; inversement, cliquer une bande du spectre
 sélectionne et fait défiler la ligne correspondante dans le tableau.
 Cliquer hors des bandes désélectionne la porteuse.
 
+L'onglet **IQ Constellation** affiche les constellations après
+synchronisation, à partir des fichiers `symbols/carrier_XX.iq` produits par
+`demodulate.py`. Un sélecteur permet de choisir la porteuse ; la vue se met
+à jour automatiquement après la démodulation et suit également la sélection
+du tableau/spectre.
+
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
-`F0`, `Fs`, bande, porteuses, modulations, graine, DVB, format I/Q,
-headroom), détection CFAR, canalisation, analyse, démodulation, détection
-DVB et espace de travail. Les runs sont créés sous `runs/gui_*/`.
+`F0`, `Fs`, bande, débits symboles min/max en kBd, porteuses, modulations,
+graine, DVB, format I/Q, headroom), détection CFAR, canalisation, analyse,
+démodulation, détection DVB et espace de travail. Les runs sont créés sous
+`runs/gui_*/`.
 
 Le traitement s'exécute dans un thread séparé ; l'interface reste réactive
 et le bouton **Arrêter** interrompt le sous-processus en cours.
@@ -415,6 +422,8 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | `--f0` | `0` | Fréquence centrale RF de l'acquisition (Hz) |
 | `--fs` | `40e6` | Fréquence d'échantillonnage (Hz), soit 40 Msps |
 | `--bandwidth` | `40e6` | Bande du transpondeur (Hz) |
+| `--min-symbol-rate-kbaud` | `80.0` | Débit symbole minimal des porteuses (kBd) |
+| `--max-symbol-rate-kbaud` | `4761.9` | Débit symbole maximal des porteuses (kBd) |
 | `--format` | `int16_le` | Format I/Q : `int16_le` ou `float32_le` |
 | `--peak-fraction` | `0.5` | Pic visé en fraction de la pleine échelle (6 dB de recul) |
 | `--descriptor` | `acquisition.json` | Descripteur d'acquisition (F0, Fs, fichier, format) |

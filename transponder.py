@@ -107,6 +107,16 @@ MIN_CARRIERS = 10
 MAX_CARRIERS = 30
 MIN_CARRIER_BW = 0.1e6          # Hz
 MAX_CARRIER_BW = 5.0e6          # Hz
+# Bornes de roll-off utilisées pour traduire une plage de débits symboles
+# en plage de bandes occupées : B = Rs * (1 + alpha).
+MIN_ROLLOFF_FOR_BW = 0.05
+MAX_ROLLOFF_FOR_BW = 0.25
+DEFAULT_MIN_SYMBOL_RATE_KBDAUD = round(
+    MIN_CARRIER_BW / (1.0 + MAX_ROLLOFF_FOR_BW) / 1e3, 1
+)
+DEFAULT_MAX_SYMBOL_RATE_KBDAUD = round(
+    MAX_CARRIER_BW / (1.0 + MIN_ROLLOFF_FOR_BW) / 1e3, 1
+)
 # SNR minimal dépendant de la modulation : les constellations d'ordre
 # élevé ne sont pas exploitables aux mêmes niveaux de bruit que QPSK.
 MIN_SNR_DB_BY_MODULATION = {
@@ -927,6 +937,8 @@ def simulate_transponder(
     f0: float = DEFAULT_F0,
     iq_format: str = DEFAULT_IQ_FORMAT,
     peak_fraction: float = DEFAULT_PEAK_FRACTION,
+    min_symbol_rate_kbaud: float = DEFAULT_MIN_SYMBOL_RATE_KBDAUD,
+    max_symbol_rate_kbaud: float = DEFAULT_MAX_SYMBOL_RATE_KBDAUD,
 ) -> Tuple[np.ndarray, Dict[str, Any], np.ndarray]:
     """Simule le signal complexe du transpondeur.
 
@@ -938,7 +950,8 @@ def simulate_transponder(
     ``float32_le`` (flottants 32 bits), toujours entrelacés I/Q et
     little-endian.  Pour l'int16, ``peak_fraction`` fixe le pic en fraction
     de la pleine échelle : ``0.5`` laisse 6 dB de recul et évite la
-    saturation.
+    saturation.  ``min_symbol_rate_kbaud`` et ``max_symbol_rate_kbaud``
+    bornent les débits symboles tirés pour les porteuses simulées.
 
     Retourne ``(signal, parametres, iq)`` où ``signal`` est le signal
     complexe en virgule flottante, ``parametres`` un dictionnaire
@@ -950,6 +963,23 @@ def simulate_transponder(
     fmt = normalize_format(iq_format)
     if not (0.0 < float(peak_fraction) <= 1.0):
         raise ValueError("peak_fraction doit être dans ]0, 1].")
+
+    min_rs_hz = float(min_symbol_rate_kbaud) * 1e3
+    max_rs_hz = float(max_symbol_rate_kbaud) * 1e3
+    if min_rs_hz <= 0.0 or max_rs_hz <= 0.0:
+        raise ValueError("Les débits symboles doivent être positifs.")
+    if min_rs_hz > max_rs_hz:
+        raise ValueError(
+            "Le débit symbole minimal doit être inférieur ou égal au maximal."
+        )
+    min_bw = min_rs_hz * (1.0 + MAX_ROLLOFF_FOR_BW)
+    max_bw = max_rs_hz * (1.0 + MIN_ROLLOFF_FOR_BW)
+    if min_bw > max_bw:
+        raise ValueError(
+            "La plage de débits symboles est incompatible avec les roll-off "
+            "du simulateur."
+        )
+
     if fs < band_bw:
         raise ValueError(
             "La fréquence d'échantillonnage doit être au moins égale à la "
@@ -988,7 +1018,7 @@ def simulate_transponder(
     carriers = allocate_carriers(
         rng, n_carriers, band_bw=band_bw, modulations=modulations,
         dvb_share=dvb_share, dvb_standards=dvb_standards,
-        qpsk_mode=qpsk_mode,
+        qpsk_mode=qpsk_mode, min_bw=min_bw, max_bw=max_bw,
     )
 
     # 2) Plancher de bruit ondulé.
@@ -1078,6 +1108,10 @@ def simulate_transponder(
         "f0_hz": float(f0),
         "sample_rate_hz": fs,
         "n_samples": n_samples,
+        "symbol_rate_bounds_kbaud": {
+            "min": float(min_symbol_rate_kbaud),
+            "max": float(max_symbol_rate_kbaud),
+        },
         "warnings": dvbs_warnings,
         "transponder": {
             "bandwidth_hz": band_bw,
@@ -1261,6 +1295,12 @@ def print_summary(params: Dict[str, Any]) -> None:
     print(f"  Fs               : {params['sample_rate_hz'] / 1e6:.3f} MHz")
     print(f"  Bande            : "
           f"{params['transponder']['bandwidth_hz'] / 1e6:.3f} MHz")
+    bounds = params.get("symbol_rate_bounds_kbaud", {})
+    if bounds:
+        print(
+            f"  Débits symboles  : {bounds.get('min', 0.0):.1f} – "
+            f"{bounds.get('max', 0.0):.1f} kBd"
+        )
     print(f"  Format I/Q       : {params.get('output', {}).get('format', '?')}")
     print(f"  Échantillons     : {params['n_samples']}")
     print(f"  Nombre de porteuses : {params['n_carriers']}")
@@ -1337,6 +1377,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bandwidth", type=float, default=DEFAULT_BANDWIDTH,
         help=f"Bande du transpondeur en Hz (défaut : {DEFAULT_BANDWIDTH:.0f})."
+    )
+    parser.add_argument(
+        "--min-symbol-rate-kbaud", type=float,
+        default=DEFAULT_MIN_SYMBOL_RATE_KBDAUD,
+        help=(
+            "Débit symbole minimal des porteuses en kBd "
+            f"(défaut : {DEFAULT_MIN_SYMBOL_RATE_KBDAUD:.1f})."
+        )
+    )
+    parser.add_argument(
+        "--max-symbol-rate-kbaud", type=float,
+        default=DEFAULT_MAX_SYMBOL_RATE_KBDAUD,
+        help=(
+            "Débit symbole maximal des porteuses en kBd "
+            f"(défaut : {DEFAULT_MAX_SYMBOL_RATE_KBDAUD:.1f})."
+        )
     )
     parser.add_argument(
         "--carriers", type=int, default=None,
@@ -1456,6 +1512,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         f0=args.f0,
         iq_format=args.iq_format,
         peak_fraction=args.peak_fraction,
+        min_symbol_rate_kbaud=args.min_symbol_rate_kbaud,
+        max_symbol_rate_kbaud=args.max_symbol_rate_kbaud,
     )
 
     print(f"[2/3] Écriture de {args.output}, {args.json} et {args.descriptor}...")

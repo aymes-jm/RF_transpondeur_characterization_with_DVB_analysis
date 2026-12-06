@@ -5,6 +5,11 @@ Produit directement des symboles synchronisés à un échantillon par symbole,
 déjà filtrés en émission et en réception (Tx/Rx). Aucun sur-échantillonnage
 ni filtrage SRRC n'est appliqué : le flux est fourni à l'instant de décision,
 tel que l'attend le détecteur.
+
+La représentativité est limitée au SOF, au PLS, à la modulation de payload
+et à la longueur de trame.  Les pilotes DVB-S2/S2X subissant le scrambling
+de la séquence, leurs symboles sont remplacés par des symboles aléatoires
+de la même constellation que le payload.
 """
 
 import numpy as np
@@ -14,9 +19,6 @@ from dvb_tables import (
     S2_MODCOD_TABLE, S2X_MODCOD_TABLE,
     frame_length, modulate_plheader,
 )
-
-PILOT_SYMBOL = (1.0 + 1.0j) / np.sqrt(2.0)
-
 
 class DVB_Simulator:
     def __init__(self, snr_db=5.0, seed=None):
@@ -69,7 +71,16 @@ class DVB_Simulator:
 
     def _build_payload(self, n_slots, bits_per_symbol, pilots,
                        constellation=None):
-        """Construit les slots de données et insère les blocs de pilotes."""
+        """Construit les slots de données et insère les blocs de pilotes.
+
+        La représentativité du simulateur est volontairement limitée au SOF,
+        au PLS, à la modulation de payload et à la longueur de trame.  En
+        DVB-S2(X), les pilotes subissent le scrambling de la séquence : leurs
+        symboles ne sont donc pas modélisés par une constante.  On les
+        remplace par des symboles aléatoires de la même constellation que le
+        payload, ce qui conserve la longueur de trame et le flag pilotes du
+        PLS sans créer de raie artificielle.
+        """
         parts = []
         for slot in range(n_slots):
             parts.append(self._random_symbols(
@@ -78,7 +89,9 @@ class DVB_Simulator:
             # Pilote après chaque groupe de 16 slots, sauf s'il coïncide
             # avec le SOF suivant (fin de trame).
             if pilots and (slot + 1) % 16 == 0 and (slot + 1) < n_slots:
-                parts.append(np.full(PILOT_BLOCK, PILOT_SYMBOL, dtype=complex))
+                parts.append(self._random_symbols(
+                    PILOT_BLOCK, bits_per_symbol, constellation=constellation
+                ))
         return np.concatenate(parts)
 
     # ------------------------------------------------------------

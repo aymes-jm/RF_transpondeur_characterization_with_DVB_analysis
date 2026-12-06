@@ -1553,9 +1553,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dvb-pilots", type=str, default="auto", choices=("auto", "0", "1"),
         help=(
             "Pilotes DVB-S2/S2X : 'auto' (tirage aléatoire, défaut), "
-            "'0' (aucun) ou '1' (toujours). Les pilotes sont une séquence "
-            "constante et produisent une raie réelle au centre de la "
-            "porteuse ; '0' permet de l'éviter pour un test spectral."
+            "'0' (aucun) ou '1' (toujours). Dans le simulateur, les "
+            "symboles de pilote sont aléatoires comme le payload : seuls "
+            "le SOF, le PLS, la modulation de payload et la longueur de "
+            "trame sont représentatifs."
         )
     )
     parser.add_argument(

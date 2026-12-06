@@ -580,8 +580,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         choices=("auto", "0", "1"),
                         help=(
                             "Pilotes DVB-S2/S2X : auto, 0 (aucun) ou 1. "
-                            "Les pilotes produisent une raie réelle au "
-                            "centre de la porteuse."
+                            "Dans le simulateur, les symboles de pilote "
+                            "sont aléatoires comme le payload."
                         ))
     parser.add_argument("--qpsk-mode", type=str, default=None,
                         choices=("auto", "dvbs", "dvbs2", "plain"),

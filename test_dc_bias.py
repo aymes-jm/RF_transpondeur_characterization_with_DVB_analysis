@@ -10,12 +10,12 @@ Objectifs
 ---------
 1. Vérifier que l'entrelaceur DVB-S ne génère plus la longue suite de
    symboles identiques (raie DC) due aux FIFO vides au démarrage.
-2. Vérifier que le SOF/PLS DVB-S2/S2X sans pilotes ne produit pas de raie
-   significative.
-3. Documenter la raie réelle des pilotes DVB-S2/S2X (séquence constante
-   ``(1+j)/sqrt(2)``) : elle ne doit pas être confondue avec un défaut.
-4. Vérifier que le prélèvement SRRC intervient après stimulation du FIR.
-5. Vérifier que le détecteur DVB-S reste capable de retrouver l'alignement
+2. Vérifier que le SOF/PLS DVB-S2/S2X ne produit pas de raie significative,
+   avec ou sans pilotes.  Les symboles de pilote sont aléatoires (comme le
+   payload) : la représentativité du simulateur se limite au SOF, au PLS, à
+   la modulation de payload et à la longueur de trame.
+3. Vérifier que le prélèvement SRRC intervient après stimulation du FIR.
+4. Vérifier que le détecteur DVB-S reste capable de retrouver l'alignement
    bits/octets lorsque le flux démodulé commence sur un symbole arbitraire.
 
 Exécution :
@@ -129,32 +129,22 @@ def _dvb2_carrier(modulation: str, standard: str, pilots: int) -> np.ndarray:
 
 
 def check_dvb2_dc() -> bool:
-    print("\n=== DVB-S2/S2X : SOF/PLS sans pilotes ===")
+    print("\n=== DVB-S2/S2X : SOF/PLS, avec et sans pilotes ===")
     ok = True
     for modulation, standard in (
         ("QPSK", "S2"), ("8PSK", "S2"), ("16APSK", "S2X"), ("32APSK", "S2X"),
     ):
-        y = _dvb2_carrier(modulation, standard, pilots=0)
-        mean = float(abs(np.mean(y)))
-        line = _line_to_plateau(y)
-        state = "OK" if mean < 3e-3 and line < 1.0 else "ÉCHEC"
-        if state != "OK":
-            ok = False
-        print(
-            f"  {state:5s} {standard} {modulation:7s} P0 : "
-            f"|moyenne|={mean:.5f}, raie/plateau={line:+.2f} dB"
-        )
-
-    print("\n=== DVB-S2/S2X : raie réelle des pilotes (documentation) ===")
-    for modulation, standard in (("8PSK", "S2"), ("16APSK", "S2X")):
-        y = _dvb2_carrier(modulation, standard, pilots=1)
-        mean = float(abs(np.mean(y)))
-        line = _line_to_plateau(y)
-        print(
-            f"  info  {standard} {modulation:7s} P1 : "
-            f"|moyenne|={mean:.5f}, raie/plateau={line:+.2f} dB "
-            "(séquence pilote constante, raie réelle)"
-        )
+        for pilots in (0, 1):
+            y = _dvb2_carrier(modulation, standard, pilots=pilots)
+            mean = float(abs(np.mean(y)))
+            line = _line_to_plateau(y)
+            state = "OK" if mean < 3e-3 and line < 1.0 else "ÉCHEC"
+            if state != "OK":
+                ok = False
+            print(
+                f"  {state:5s} {standard} {modulation:7s} P{pilots} : "
+                f"|moyenne|={mean:.5f}, raie/plateau={line:+.2f} dB"
+            )
     return ok
 
 

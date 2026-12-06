@@ -485,15 +485,17 @@ portion livrée est prélevée **après le transitoire du FIR SRRC** (marge de
 bits/octets, il n'exige plus que le flux commence sur le premier symbole de
 la chaîne d'émission.
 
-Le SOF/PLS DVB-S2/S2X sans pilotes ne produit pas de raie significative.
-En revanche, les **pilotes DVB-S2/S2X sont une séquence constante**
-`(1+j)/√2` : ils créent une raie réelle au centre de la porteuse
-(≈ +2,5 dB au-dessus du plateau dans les tests). Elle n'est pas retirée.
-`--dvb-pilots 0` permet de simuler un flux sans pilotes lorsque l'on veut
-un spectre sans cette raie ; `auto` conserve le tirage aléatoire.
-`test_dc_bias.py` vérifie ces propriétés (DVB-S tous rendements, DVB-S2/S2X
-sans pilotes, transitoire SRRC et détection DVB-S avec décalage de
-symboles).
+La représentativité DVB-S2/S2X du simulateur est volontairement limitée au
+**SOF, au PLS, à la modulation de payload et à la longueur de trame**. En
+particulier, les pilotes subissent le scrambling de la séquence : leurs
+symboles ne sont pas modélisés par une constante. Ils sont remplacés par des
+**symboles aléatoires de la même constellation que le payload**, ce qui
+conserve la longueur de trame et le flag pilotes du PLS sans créer de raie
+artificielle. Avec ou sans pilotes, le SOF/PLS ne produit pas de raie
+significative. `--dvb-pilots 0` permet de simuler un flux sans pilotes ;
+`auto` conserve le tirage aléatoire. `test_dc_bias.py` vérifie ces
+propriétés (DVB-S tous rendements, DVB-S2/S2X avec et sans pilotes,
+transitoire SRRC et détection DVB-S avec décalage de symboles).
 
 ### 2. Détection — `detect.py`
 
@@ -800,10 +802,12 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   après ce transitoire. Le remède recommandé est d'augmenter `--duration`
   (0,3 s ou plus), sans filtrer ni altérer le signal simulé.
 - Les signaux DVB-S/S2/S2X peuvent présenter des raies spectrales réelles au
-  voisinage de la porteuse, dues aux en-têtes de trame et aux pilotes. Elles
-  ne sont pas retirées : le traitement doit rester applicable à des signaux
-  réels. La raie artificielle du démarrage de l'entrelaceur DVB-S a été
-  supprimée à la source (pré-remplissage aléatoire des FIFO), pas filtrée.
+  voisinage de la porteuse, dues aux en-têtes de trame et à la structure de
+  trame. Elles ne sont pas retirées : le traitement doit rester applicable à
+  des signaux réels. La raie artificielle du démarrage de l'entrelaceur DVB-S
+  a été supprimée à la source (pré-remplissage aléatoire des FIFO), pas
+  filtrée. Les symboles de pilote du simulateur sont aléatoires : ils ne
+  créent pas de raie artificielle.
 - Une raie à 0 Hz peut également apparaître dans le spectre global : elle
   correspond à l'offset DC de la fenêtre simulée, dont la moyenne n'est pas
   exactement nulle sur une durée finie. Ce n'est pas une porteuse et elle

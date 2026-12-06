@@ -26,6 +26,9 @@ la caractérisation de la porteuse est enrichie avec :
 - des indicateurs de confiance (métrique PLS, position du SOF, type de
   FECFRAME, longueur de trame attendue, score DVB-S).
 
+Pour les porteuses DVB-S, les trames MPEG-TS décodées sont enregistrées dans
+le répertoire de run, sous `dvb_s_ts/carrier_XX/carrier_XX.ts`.
+
 Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 `false`, et les champs `dvb_standard`, `dvb_modcod`, `dvb_modulation`,
 `dvb_code_rate`, `dvb_pilots` valent `null`.
@@ -58,7 +61,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 | 3 | `channelize.py` | Filtre passe-bande chaque porteuse, la ramène en bande de base et la décime | `channels/carrier_XX.bin`, `channels.png` |
 | 4 | `analyze.py` | Mesure le rythme symbole, le roll-off et la modulation | `analysis.png`, `cyclospectrum.png` |
 | 5 | `demodulate.py` | Corrige fréquence/phase, échantillonne les symboles et produit les bits | `symbols/carrier_XX.{iq,bits.txt,bitstream.txt}`, `constellations.png` |
-| 6 | `dvb_detect.py` | Détecte DVB-S2/S2X (SOF+PLS) puis DVB-S en second recours QPSK | champs DVB dans `carriers.json` |
+| 6 | `dvb_detect.py` | Détecte DVB-S2/S2X (SOF+PLS) puis DVB-S en second recours QPSK | champs DVB dans `carriers.json`, trames DVB-S dans `dvb_s_ts/` |
 | 7 | `summarize.py` | Figure de synthèse : spectre coloré par porteuse + vignettes | `summary.png` |
 | — | `orchestrator.py` | Enchaîne les sept étapes avec une graine et un manifeste rejouable | `orchestrator.log`, `orchestrator_run.json` |
 
@@ -138,8 +141,8 @@ python3 dvb_detect.py --no-dvbs
 ```
 
 À la fin du run, ouvrir `summary.png` : chaque vignette indique, le cas
-échéant, la norme DVB, le MODCOD ou le rendement DVB-S, et la présence de
-pilotes.
+échéant et sur une seule ligne, la norme DVB, le MODCOD ou le rendement
+DVB-S, et la présence de pilotes.
 
 ---
 
@@ -188,6 +191,18 @@ DVB-S n'ayant ni MODCOD ni pilotes, le résultat renseigne
 être désactivé par `--no-dvbs` et n'est tenté que si le flux contient au
 moins `--dvbs-min-symbols` symboles (8 000 par défaut).
 
+Lorsqu'une porteuse DVB-S est détectée, les trames MPEG-TS décodées sont
+écrites dans le répertoire de run :
+
+```
+dvb_s_ts/
+└── carrier_05/
+    └── carrier_05.ts
+```
+
+Le sous-répertoire `carrier_XX` identifie la porteuse ; le chemin relatif est
+reporté dans `dvb.ts_file`. Le répertoire est configurable avec `--ts-dir`.
+
 ### Champs ajoutés à `carriers.json`
 
 ```json
@@ -216,7 +231,9 @@ moins `--dvbs-min-symbols` symboles (8 000 par défaut).
     "n_candidates": 12,
     "reason": null,
     "symbols_file": "symbols/carrier_02.iq",
-    "n_symbols_analyzed": 250000
+    "n_symbols_analyzed": 250000,
+    "ts_file": null,
+    "n_ts_bytes": null
   }
 }
 ```
@@ -243,6 +260,8 @@ Exemple de résultat DVB-S :
     "bit_shift": 5,
     "total_sync": 92,
     "n_ts_packets": 86,
+    "ts_file": "dvb_s_ts/carrier_05/carrier_05.ts",
+    "n_ts_bytes": 16168,
     "reason": null,
     "detector": "DVB-S"
   }
@@ -362,11 +381,13 @@ python3 dvb_detect.py --no-dvbs
 | `--max-candidates` | détecteur | Nombre de pics SOF examinés |
 | `--no-dvbs` | — | Désactive le second recours DVB-S |
 | `--dvbs-min-symbols` | `8000` | Seuil minimal pour tenter DVB-S |
+| `--ts-dir` | `dvb_s_ts` | Répertoire des trames MPEG-TS DVB-S (relatif au run) |
 | `--quiet` | — | Réduit les messages |
 
 Le script met à jour `carriers.json` de façon atomique et ajoute un bloc
 `dvb_detection` au niveau supérieur (nombre de détections, répartition
-DVB-S/S2/S2X, erreurs, disponibilité des dépendances DVB-S).
+DVB-S/S2/S2X, trames TS écrites, erreurs, disponibilité des dépendances
+DVB-S).
 
 ### 7. Synthèse — `summarize.py`
 
@@ -376,7 +397,8 @@ python3 summarize.py --no-show
 
 Produit `summary.png` : spectre du transpondeur avec bandes colorées par
 porteuse, plancher de bruit en pointillés, et une vignette par porteuse
-(Fc, Rs, roll-off, modulation, constellation, et informations DVB).
+(Fc, Rs, roll-off, modulation, constellation, et informations DVB regroupées
+sur une seule ligne).
 
 ---
 
@@ -404,6 +426,15 @@ porteuse, plancher de bruit en pointillés, et une vignette par porteuse
 | `symbols/carrier_XX.bits.txt` | Une chaîne de bits par symbole, avec en-tête de codage |
 | `symbols/carrier_XX.bitstream.txt` | Flux de bits concaténé (les retours à la ligne ne font pas partie des données) |
 
+### Trames MPEG-TS DVB-S
+
+| Fichier | Format |
+|---|---|
+| `dvb_s_ts/carrier_XX/carrier_XX.ts` | Trames MPEG-TS désembrouillées (paquets de 188 octets), une par porteuse DVB-S détectée |
+
+Le sous-répertoire `carrier_XX` permet d'identifier la porteuse d'origine.
+Seules les porteuses effectivement décodées en DVB-S produisent un fichier.
+
 ### Arborescence d'un run
 
 ```
@@ -425,6 +456,9 @@ runs/run_YYYYMMDD_HHMMSS_seed<graine>/
 │   ├── carrier_00.bitstream.txt
 │   └── ...
 ├── constellations.png
+├── dvb_s_ts/
+│   └── carrier_05/
+│       └── carrier_05.ts
 ├── summary.png
 ├── orchestrator.log
 └── orchestrator_run.json

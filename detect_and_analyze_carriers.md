@@ -82,14 +82,17 @@ classée QPSK, `dvb_detect.py` lance le détecteur du projet `détecteur_DVB-S` 
 démodulation QPSK souple, dépoinçonnage, Viterbi, désentrelacement
 convolutif, Reed-Solomon RS(204,188), recherche des sync bytes MPEG-TS
 `0x47`/`0xB8` et désembrouillage. Il identifie le rendement de codage DVB-S
-(1/2 à 7/8) et le nombre de paquets TS décodés. Le second recours est
+(1/2 à 7/8) et le nombre de paquets TS décodés. Les trames MPEG-TS décodées
+sont écrites dans le répertoire de run sous
+`dvb_s_ts/carrier_XX/carrier_XX.ts`, le sous-répertoire identifiant la
+porteuse ; le chemin est reporté dans `dvb.ts_file`. Le second recours est
 désactivable par `--no-dvbs` et exige un minimum de symboles
 (`--dvbs-min-symbols`, 8000 par défaut).
 
 Lorsqu'une structure est valide, `carriers.json` est enrichi avec :
 `is_dvb`, `dvb_standard` (`DVB-S`, `DVB-S2` ou `DVB-S2X`), `dvb_modcod`,
 `dvb_modulation`, `dvb_code_rate` (DVB-S), `dvb_pilots` (DVB-S2/S2X) et un
-bloc `dvb` de diagnostics.
+bloc `dvb` de diagnostics (dont `ts_file` pour DVB-S).
 
 Le simulateur `transponder.py` génère 10 à 30 porteuses. Pour les porteuses
 QPSK, la répartition est imposée : 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK non
@@ -102,7 +105,8 @@ sont repris des projets détecteurs.
 Génère le script "summarize.py" qui produit une figure de synthèse :
 spectre du transpondeur avec bandes colorées par porteuse, puis vignettes
 reliées par couleur donnant Fc, Rs, rolloff, modulation, constellation et,
-le cas échéant, norme DVB, MODCOD ou rendement DVB-S, et pilotes.
+le cas échéant, toutes les caractéristiques DVB (norme, MODCOD ou rendement
+DVB-S, pilotes) regroupées sur une seule ligne.
 
 ## Etape 8 : orchestrateur
 Génère le script "orchestrator.py" qui enchaîne les sept étapes, tire une

@@ -88,6 +88,7 @@ GENERATED_PATHS = [
     "cyclospectrum.png",
     "symbols",
     "constellations.png",
+    "dvb_s_ts",
     "summary.png",
     LOG_NAME,
     MANIFEST_NAME,
@@ -110,6 +111,7 @@ OPTIONAL_OUTPUTS = [
     "analysis.png",
     "cyclospectrum.png",
     "constellations.png",
+    "dvb_s_ts",
 ]
 
 
@@ -274,6 +276,7 @@ def build_commands(
 
     dvb_detect_args = [
         "--carriers", "carriers.json",
+        "--ts-dir", "dvb_s_ts",
         "--quiet",
     ]
 
@@ -723,6 +726,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     manifest["parameters"]["n_dvb_s"] = dvb.get("n_dvb_s")
                     manifest["parameters"]["n_dvb_s2"] = dvb.get("n_dvb_s2")
                     manifest["parameters"]["n_dvb_s2x"] = dvb.get("n_dvb_s2x")
+                    manifest["parameters"]["n_ts_written"] = dvb.get(
+                        "n_ts_written"
+                    )
 
             _write_manifest(manifest_path, manifest)
 
@@ -786,6 +792,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     n_dvbs = manifest["parameters"].get("n_dvb_s")
     n_s2 = manifest["parameters"].get("n_dvb_s2")
     n_s2x = manifest["parameters"].get("n_dvb_s2x")
+    n_ts = manifest["parameters"].get("n_ts_written")
 
     log_line("")
     log_line("=" * 78)
@@ -803,6 +810,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
              f"  (S: {n_dvbs if n_dvbs is not None else '?'}, "
              f"S2: {n_s2 if n_s2 is not None else '?'}, "
              f"S2X: {n_s2x if n_s2x is not None else '?'})")
+    if n_ts is not None:
+        log_line(f"  Trames TS DVB-S     : {n_ts}  ({os.path.join(workdir, 'dvb_s_ts')})")
     log_line(f"  Répertoire          : {workdir}")
     log_line(f"  Journal             : {log_path}")
     log_line(f"  Manifeste           : {manifest_path}")

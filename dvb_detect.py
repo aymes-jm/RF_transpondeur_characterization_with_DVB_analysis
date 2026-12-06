@@ -30,6 +30,10 @@ porteuse est enrichie avec :
   * ``dvb``          : bloc détaillé (métrique PLS, marge, SOF, type de
                        FECFRAME, score DVB-S, paquets TS...).
 
+Pour une porteuse DVB-S, les trames MPEG-TS décodées sont écrites dans le
+répertoire de run sous ``dvb_s_ts/carrier_XX/carrier_XX.ts`` ; le chemin
+relatif est reporté dans ``dvb.ts_file``.
+
 Pour une porteuse qui n'est pas DVB, les champs ``dvb_*`` valent ``None`` et
 ``is_dvb`` vaut ``False``.
 
@@ -75,6 +79,7 @@ DEFAULT_CARRIERS = "carriers.json"
 DEFAULT_PFA = 1e-6
 DEFAULT_RM_METRIC_RATIO = 0.55
 DEFAULT_DVBS_MIN_SYMBOLS = 8000
+DEFAULT_TS_DIR = "dvb_s_ts"
 
 EPS = 1e-30
 
@@ -138,6 +143,25 @@ def _update_carriers_json(
         json.dump(data, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
     os.replace(tmp_path, path)
+
+
+def _write_ts_frames(
+    ts_bytes: bytes,
+    carrier_id: int,
+    ts_dir: str,
+) -> str:
+    """Écrit les trames MPEG-TS décodées d'une porteuse DVB-S.
+
+    Le répertoire de run contient un sous-répertoire par porteuse
+    (``carrier_XX``) afin d'identifier immédiatement la porteuse d'origine.
+    Retourne le chemin absolu du fichier ``.ts`` écrit.
+    """
+    carrier_dir = os.path.join(ts_dir, f"carrier_{carrier_id:02d}")
+    os.makedirs(carrier_dir, exist_ok=True)
+    ts_path = os.path.join(carrier_dir, f"carrier_{carrier_id:02d}.ts")
+    with open(ts_path, "wb") as fh:
+        fh.write(ts_bytes)
+    return ts_path
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +228,8 @@ def _empty_result(reason: str) -> Dict[str, Any]:
         "bit_shift": None,
         "total_sync": None,
         "n_ts_packets": None,
+        "ts_file": None,
+        "n_ts_bytes": None,
         "reason": reason,
     }
 
@@ -245,6 +271,8 @@ def detect_one(
         ),
         "next_sof": bool(best.get("next_sof")) if best else None,
         "n_candidates": int(debug.get("n_candidates", 0)),
+        "ts_file": None,
+        "n_ts_bytes": None,
         "reason": debug.get("reason"),
     }
 
@@ -313,6 +341,8 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
         ),
         "total_sync": int(dvbs.total_sync),
         "n_ts_packets": int(n_ts_packets),
+        # Octets bruts conservés pour l'écriture disque, retirés avant JSON.
+        "_ts_bytes": dvbs.ts_bytes if detected else None,
     })
     return result
 
@@ -330,14 +360,22 @@ def detect_carriers_dvb(
     max_candidates: Optional[int] = None,
     dvbs: bool = True,
     dvbs_min_symbols: int = DEFAULT_DVBS_MIN_SYMBOLS,
+    ts_dir: Optional[str] = None,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Enrichit chaque porteuse avec le résultat de la détection DVB.
 
     La détection DVB-S2/S2X est tentée sur toutes les porteuses.  Si elle
     échoue sur une porteuse QPSK, le détecteur DVB-S est lancé en second
-    recours (``dvbs=True``).
+    recours (``dvbs=True``).  Les trames MPEG-TS d'une porteuse DVB-S sont
+    écrites dans ``ts_dir/carrier_XX/carrier_XX.ts`` (par défaut
+    ``dvb_s_ts`` sous le répertoire de run).
     """
+    if ts_dir is None:
+        ts_dir = os.path.join(base_dir, DEFAULT_TS_DIR)
+    elif ts_dir and not os.path.isabs(ts_dir):
+        ts_dir = os.path.join(base_dir, ts_dir)
+
     detector = DVB_Detector(pfa=pfa, rm_metric_ratio=rm_metric_ratio)
     if max_candidates is not None:
         detector.max_candidates = int(max_candidates)
@@ -351,6 +389,7 @@ def detect_carriers_dvb(
     n_dvbs = 0
     n_dvbs_attempts = 0
     n_no_symbols = 0
+    n_ts_written = 0
 
     for idx, carrier in enumerate(carriers):
         cid = int(carrier.get("id", idx))
@@ -389,10 +428,20 @@ def detect_carriers_dvb(
                     else:
                         n_dvbs_attempts += 1
                         dvbs_result = detect_dvbs_one(symbols)
+                        ts_bytes = dvbs_result.pop("_ts_bytes", None)
                         if dvbs_result.get("detected"):
                             result = dvbs_result
                             result["detector"] = "DVB-S"
                             result["dvbs_attempted"] = True
+                            if ts_bytes and ts_dir:
+                                ts_path = _write_ts_frames(
+                                    ts_bytes, cid, ts_dir
+                                )
+                                result["ts_file"] = _relpath_for_json(
+                                    ts_path, base_dir
+                                )
+                                result["n_ts_bytes"] = len(ts_bytes)
+                                n_ts_written += 1
                         else:
                             result["dvbs_attempted"] = True
                             result["dvbs_reason"] = dvbs_result.get("reason")
@@ -472,6 +521,7 @@ def detect_carriers_dvb(
             "dvbs_min_symbols": int(dvbs_min_symbols),
             "dvbs_available": bool(DVBS_AVAILABLE),
             "dvbs_import_error": DVBS_IMPORT_ERROR,
+            "ts_dir": _relpath_for_json(ts_dir, base_dir) if ts_dir else None,
         },
         "n_carriers": len(carriers),
         "n_symbols_analyzed": int(sum(
@@ -483,6 +533,7 @@ def detect_carriers_dvb(
         "n_dvb_s2": int(n_s2),
         "n_dvb_s2x": int(n_s2x),
         "n_dvbs_attempts": int(n_dvbs_attempts),
+        "n_ts_written": int(n_ts_written),
         "n_no_symbols": int(n_no_symbols),
         "n_errors": len(errors),
         "errors": errors,
@@ -507,6 +558,10 @@ def print_summary(
     print(f"    dont DVB-S2        : {metadata['n_dvb_s2']:10d}")
     print(f"    dont DVB-S2X       : {metadata['n_dvb_s2x']:10d}")
     print(f"  Essais DVB-S         : {metadata['n_dvbs_attempts']:10d}")
+    print(f"  Trames TS écrites    : {metadata.get('n_ts_written', 0):10d}")
+    ts_dir = (metadata.get("parameters") or {}).get("ts_dir")
+    if ts_dir:
+        print(f"  Répertoire TS        : {ts_dir}")
     print(f"  Sans symboles        : {metadata['n_no_symbols']:10d}")
     print(f"  Erreurs              : {metadata['n_errors']:10d}")
     print()
@@ -577,6 +632,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         default=DEFAULT_DVBS_MIN_SYMBOLS,
                         help=("Nombre minimal de symboles pour tenter DVB-S "
                               f"(défaut : {DEFAULT_DVBS_MIN_SYMBOLS})"))
+    parser.add_argument("--ts-dir", default=DEFAULT_TS_DIR,
+                        help=("Répertoire des trames MPEG-TS DVB-S, relatif "
+                              "au répertoire de run "
+                              f"(défaut : {DEFAULT_TS_DIR})"))
     parser.add_argument("--quiet", action="store_true",
                         help="Réduit les messages de progression")
     return parser
@@ -602,6 +661,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if symbols_dir is not None and not os.path.isabs(symbols_dir):
             symbols_dir = os.path.join(base_dir, symbols_dir)
 
+        ts_dir = args.ts_dir
+        if ts_dir and not os.path.isabs(ts_dir):
+            ts_dir = os.path.join(base_dir, ts_dir)
+
         if not args.quiet:
             print(f"[dvb_detect] {len(data['carriers'])} porteuse(s) à analyser")
 
@@ -614,6 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_candidates=args.max_candidates,
             dvbs=not args.no_dvbs,
             dvbs_min_symbols=args.dvbs_min_symbols,
+            ts_dir=ts_dir,
             progress=not args.quiet,
         )
 

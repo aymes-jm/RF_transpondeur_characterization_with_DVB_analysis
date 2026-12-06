@@ -21,8 +21,9 @@ Le script :
         - le rythme symbole ;
         - le roll-off ;
         - la modulation ;
-        - la norme DVB-S2/DVB-S2X, le MODCOD et la présence de pilotes
-          lorsque ``dvb_detect.py`` a identifié un en-tête PL ;
+        - sur une seule ligne, la norme DVB (S/S2/S2X), le MODCOD ou le
+          rendement et la présence de pilotes lorsque ``dvb_detect.py`` a
+          identifié une structure DVB ;
      et, si les symboles démodulés sont disponibles, une mini-constellation
      I/Q avec les points idéaux ;
   5. affiche la figure et l'enregistre dans ``summary.png``.
@@ -598,22 +599,24 @@ def build_summary_figure(
             )
 
         if is_dvb and dvb_standard:
-            pilot_text = "pilotes" if dvb_pilots else "sans pilote"
+            # Toutes les caractéristiques DVB tiennent sur une seule ligne :
+            # norme, modulation/rendement (MODCOD) et pilotes.  Les pilotes
+            # n'ont pas de sens en DVB-S.
+            modcod_text = dvb_modcod or "?"
+            if dvb_standard == "DVB-S":
+                dvb_text = f"{dvb_standard} {modcod_text}"
+            else:
+                pilot_text = "pilotes" if dvb_pilots else "sans pilotes"
+                dvb_text = f"{dvb_standard} {modcod_text} · {pilot_text}"
             ax.text(
-                text_x, 0.27,
-                f"DVB  = {dvb_standard}",
+                text_x, 0.265,
+                dvb_text,
                 transform=ax.transAxes,
                 ha="left", va="top",
-                fontsize=7.0, fontweight="bold",
-                family="monospace",
-                color="#0f766e", zorder=3,
-            )
-            ax.text(
-                text_x, 0.19,
-                f"{dvb_modcod} · {pilot_text}",
-                transform=ax.transAxes,
-                ha="left", va="top",
-                fontsize=7.0, fontweight="bold",
+                # La ligne DVB occupe l'espace libre entre α et SNR/EVM :
+                # une police légèrement réduite évite tout chevauchement.
+                fontsize=6.0,
+                fontweight="bold",
                 family="monospace",
                 color="#0f766e", zorder=3,
             )

@@ -19,12 +19,17 @@ Canalisation des porteuses détectées dans un signal de transpondeur.
      statistiques réelles ``Re(y)^2`` et ``Im(y)^2`` utilisées par
      ``analyze.py`` pour estimer ``Rs`` en OQPSK ;
   4. écrit les échantillons I/Q de chaque porteuse dans un fichier
-     ``carrier_XX.bin`` (entiers signés 16 bits little-endian, I/Q
-     entrelacés) ;
+     ``carrier_XX.bin`` **float32 little-endian entrelacé I/Q**
+     (``complex64``).  Le signal d'entrée est converti une seule fois en
+     flottants, puis reste en flottants dans toutes les étapes suivantes :
+     aucune requantification int16 n'est effectuée ;
   5. enrichit ``carriers.json`` avec, pour chaque porteuse, le nom du
      fichier IQ et la fréquence d'échantillonnage de ces IQ, ainsi que
-     quelques métadonnées utiles (facteur de décimation, échelle, nombre
+     quelques métadonnées utiles (facteur de décimation, format, nombre
      d'échantillons, etc.).
+
+Le signal global d'entrée peut être en ``int16_le`` ou en ``float32_le``
+(format lu dans le descripteur d'acquisition).
 
 Exemple
 -------
@@ -48,7 +53,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.fft import fft, fftfreq, fftshift, ifft
 
-from acquisition import load_acquisition
+from acquisition import (
+    DEFAULT_FORMAT,
+    DEFAULT_FULL_SCALE,
+    FORMAT_FLOAT32,
+    load_acquisition,
+    read_iq_file,
+    write_iq_file,
+)
 
 try:  # scipy >= 1.4
     from scipy.fft import next_fast_len
@@ -65,8 +77,7 @@ DEFAULT_CARRIERS = "carriers.json"
 DEFAULT_OUTDIR = "channels"
 DEFAULT_PLOT = "channels.png"
 DEFAULT_OVERSAMPLING = 2.50
-DEFAULT_FULL_SCALE = 32767.0
-PEAK_FRACTION = 0.99
+DEFAULT_OUTPUT_FORMAT = FORMAT_FLOAT32
 MIN_OUTPUT_SAMPLES = 16
 
 EPS = 1e-30
@@ -115,26 +126,21 @@ def _relpath_for_json(path: str, base_dir: str) -> str:
 # Lecture du signal global
 # ---------------------------------------------------------------------------
 
-def load_signal_int16(path: str) -> np.ndarray:
-    """Lit ``signal.bin`` et retourne le signal complexe en unités int16.
+def load_signal(
+    path: str,
+    format: Optional[str] = None,
+    *,
+    scale: Optional[float] = None,
+    full_scale: Optional[float] = None,
+) -> np.ndarray:
+    """Lit le signal global et le retourne en valeurs complexes flottantes.
 
-    Le facteur d'échelle n'est pas appliqué ici : le filtrage FFT est
-    linéaire et travailler directement en unités de quantification évite
-    une conversion inutile.  L'échelle est appliquée lors de l'écriture
-    des canaux.
+    ``format`` vaut ``int16_le`` ou ``float32_le`` ; ``scale`` est le
+    facteur de normalisation associé (pleine échelle int16 ou ``1.0`` pour
+    les flottants).  La conversion en flottants est faite **une seule
+    fois** ici : les canaux sont ensuite écrits en float32.
     """
-    if not os.path.isfile(path):
-        raise FileNotFoundError(f"Fichier signal introuvable : {path}")
-    iq = np.fromfile(path, dtype="<i2")
-    if iq.size == 0:
-        raise ValueError(f"Fichier signal vide : {path}")
-    if iq.size % 2 != 0:
-        raise ValueError(
-            "Le fichier signal contient un nombre impair de valeurs int16 ; "
-            "les échantillons I/Q doivent être entrelacés par paires."
-        )
-    x = iq[0::2].astype(np.float64) + 1j * iq[1::2].astype(np.float64)
-    return x.astype(np.complex128, copy=False)
+    return read_iq_file(path, format, scale=scale, full_scale=full_scale)
 
 
 def _next_fast_len(n: int) -> int:
@@ -254,51 +260,19 @@ def channelize_one(
 
 
 # ---------------------------------------------------------------------------
-# Quantification et écriture des IQ
+# Écriture des IQ de canal
 # ---------------------------------------------------------------------------
 
-def quantize_iq(
-    y: np.ndarray,
-    input_scale: float,
-) -> Tuple[np.ndarray, float, float, float]:
-    """Quantifie un canal en int16 entrelacé I/Q.
+def write_channel_iq(path: str, y: np.ndarray) -> float:
+    """Écrit un canal en float32 entrelacé I/Q little-endian.
 
-    ``input_scale`` est le facteur tel que ``iq_int = signal_float *
-    input_scale`` pour le signal global.  Si le filtrage produit un pic
-    supérieur à la pleine échelle, une atténuation ``g`` est appliquée et
-    l'échelle de sortie devient ``input_scale / g``.
-
-    Retourne ``(iq_int16, output_scale, peak, rms)``.
+    Le canal est déjà en unités flottantes normalisées ; aucune
+    requantification n'est faite.  Retourne le facteur d'échelle associé
+    (toujours ``1.0``).
     """
     if y.size == 0:
-        raise ValueError("Canal vide : impossible de quantifier.")
-
-    peak = float(np.max(np.abs(y)))
-    max_code = PEAK_FRACTION * DEFAULT_FULL_SCALE
-    g = 1.0
-    if peak > max_code > 0.0:
-        g = max_code / peak
-
-    output_scale = float(input_scale) / g
-
-    re = np.rint(y.real * g)
-    im = np.rint(y.imag * g)
-    re = np.clip(re, -32768.0, 32767.0)
-    im = np.clip(im, -32768.0, 32767.0)
-
-    iq = np.empty(2 * y.size, dtype="<i2")
-    iq[0::2] = re.astype("<i2")
-    iq[1::2] = im.astype("<i2")
-
-    rms = float(np.sqrt(np.mean(np.abs(y * g) ** 2)))
-    return iq, output_scale, peak * g, rms
-
-
-def write_iq(path: str, iq: np.ndarray) -> None:
-    """Écrit un tableau int16 entrelacé I/Q au format little-endian."""
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "wb") as fh:
-        iq.astype("<i2", copy=False).tofile(fh)
+        raise ValueError("Canal vide : impossible d'écrire les IQ.")
+    return write_iq_file(path, y, FORMAT_FLOAT32)
 
 
 # ---------------------------------------------------------------------------
@@ -311,10 +285,16 @@ def channelize_carriers(
     input_scale: float,
     outdir: str,
     base_dir: str,
+    input_format: Optional[str] = None,
+    input_full_scale: Optional[float] = None,
     oversampling: float = DEFAULT_OVERSAMPLING,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Canalaise toutes les porteuses de ``data`` et enrichit leurs entrées.
+
+    Le signal global est lu dans ``input_format`` (``int16_le`` ou
+    ``float32_le``) puis converti en flottants.  Les canaux sont écrits en
+    ``float32_le`` : aucune conversion inverse vers int16 n'est faite.
 
     Retourne ``(carriers, channelization_info)``.  Les fichiers IQ sont
     écrits dans ``outdir`` et les dictionnaires de porteuses sont enrichis
@@ -336,7 +316,12 @@ def channelize_carriers(
 
     os.makedirs(outdir, exist_ok=True)
 
-    x = load_signal_int16(signal_path)
+    x = load_signal(
+        signal_path,
+        input_format,
+        scale=input_scale,
+        full_scale=input_full_scale,
+    )
     n_samples = int(x.size)
     fs = float(data["source"]["sample_rate_hz"])
 
@@ -383,13 +368,14 @@ def channelize_carriers(
             oversampling=oversampling,
         )
 
-        iq, output_scale, peak, rms = quantize_iq(y, input_scale)
-
         filename = f"carrier_{cid:02d}.bin"
         filepath = os.path.join(outdir, filename)
-        write_iq(filepath, iq)
+        output_scale = write_channel_iq(filepath, y)
 
-        n_bytes = int(iq.nbytes)
+        peak = float(np.max(np.abs(y))) if y.size else 0.0
+        rms = float(np.sqrt(np.mean(np.abs(y) ** 2))) if y.size else 0.0
+        n_bytes = int(2 * y.size * 4)  # 2 voies float32
+
         total_bytes += n_bytes
 
         carrier = dict(carrier)
@@ -398,8 +384,9 @@ def channelize_carriers(
             "iq_filename": filename,
             "iq_sample_rate_hz": meta["iq_sample_rate_hz"],
             "iq_center_freq_hz": 0.0,
-            "iq_format": "int16_le_interleaved_iq",
+            "iq_format": DEFAULT_OUTPUT_FORMAT,
             "iq_scale": output_scale,
+            "iq_full_scale": 1.0,
             "iq_n_samples": meta["iq_n_samples"],
             "iq_n_bytes": n_bytes,
             "iq_peak_abs": peak,
@@ -426,11 +413,12 @@ def channelize_carriers(
         "n_channels": len(enriched),
         "total_iq_bytes": int(total_bytes),
         "input_signal": os.path.basename(signal_path),
+        "input_format": input_format or DEFAULT_FORMAT,
         "input_sample_rate_hz": fs,
         "input_n_samples": n_samples,
         "fft_length": int(n_fft),
         "output_directory": _relpath_for_json(outdir, base_dir),
-        "iq_format": "int16_le_interleaved_iq",
+        "iq_format": DEFAULT_OUTPUT_FORMAT,
         "iq_center_freq_hz": 0.0,
     }
     return enriched, info
@@ -499,13 +487,21 @@ def plot_channels(
             ax.set_axis_off()
             continue
 
-        iq = np.fromfile(iq_path, dtype="<i2")
-        if iq.size < 4:
+        try:
+            y = read_iq_file(
+                iq_path,
+                carrier.get("iq_format", DEFAULT_FORMAT),
+                scale=carrier.get("iq_scale"),
+                full_scale=carrier.get("iq_full_scale"),
+            )
+        except Exception as exc:
+            ax.text(0.5, 0.5, f"IQ illisible : {exc}", ha="center", va="center")
+            ax.set_axis_off()
+            continue
+        if y.size < 2:
             ax.text(0.5, 0.5, "canal vide", ha="center", va="center")
             ax.set_axis_off()
             continue
-        scale = float(carrier.get("iq_scale", DEFAULT_FULL_SCALE))
-        y = (iq[0::2].astype(np.float64) + 1j * iq[1::2].astype(np.float64)) / scale
         fs_ch = float(carrier["iq_sample_rate_hz"])
 
         nperseg = min(4096, max(256, y.size // 8))
@@ -652,30 +648,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         data = load_carriers(carriers_path)
 
         source = data.get("source", {})
-        signal_path = _resolve_path(
-            base_dir, args.signal if args.signal else source.get("signal_file")
-        )
-        if signal_path is None:
-            signal_path = _resolve_path(base_dir, "signal.bin")
-        if signal_path is None or not os.path.isfile(signal_path):
-            raise FileNotFoundError(
-                f"Fichier signal introuvable : {signal_path or 'signal.bin'}"
-            )
-
-        # Échelle d'entrée : source.scale, puis signal_params.json, puis pleine échelle.
-        input_scale = source.get("scale")
         params_path = _resolve_path(
             base_dir, args.params if args.params else source.get("params_file")
         )
-        if input_scale is None and params_path and os.path.isfile(params_path):
+        params = None
+        if params_path and os.path.isfile(params_path):
             params = load_acquisition(params_path)
-            output = params.get("output", {})
+        output = (params or {}).get("output", {})
+
+        signal_name = (
+            args.signal
+            or source.get("signal_file")
+            or (params or {}).get("signal_file")
+            or "signal.bin"
+        )
+        signal_path = _resolve_path(base_dir, signal_name)
+        if signal_path is None or not os.path.isfile(signal_path):
+            raise FileNotFoundError(
+                f"Fichier signal introuvable : {signal_path or signal_name}"
+            )
+
+        # Format et échelle d'entrée : source de carriers.json, puis
+        # descripteur d'acquisition, puis valeur par défaut.
+        input_format = (
+            source.get("format")
+            or output.get("format")
+            or (params or {}).get("format")
+            or DEFAULT_FORMAT
+        )
+        input_scale = source.get("scale")
+        if input_scale is None:
             input_scale = output.get("scale", output.get("full_scale"))
         if input_scale is None:
             input_scale = source.get("full_scale", DEFAULT_FULL_SCALE)
         input_scale = float(input_scale)
         if input_scale <= 0.0:
             raise ValueError("Facteur d'échelle d'entrée invalide.")
+
+        input_full_scale = source.get("full_scale") or output.get("full_scale")
 
         outdir = args.outdir
         if outdir is None:
@@ -689,6 +699,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_scale=input_scale,
             outdir=outdir,
             base_dir=base_dir,
+            input_format=input_format,
+            input_full_scale=input_full_scale,
             oversampling=args.oversampling,
             progress=not args.quiet,
         )

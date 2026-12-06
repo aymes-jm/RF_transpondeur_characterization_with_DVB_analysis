@@ -26,21 +26,26 @@ Génére le script python "transponder.py" qui crée un signal complexe simulant
   - 32APSK : 15 à 20 dB.
 - Le plancher de bruit du transpondeur peut présenter de 1 à 4 ondulations comprises entre 0.5 et 3 dB.
 
-Génère le fichier "signal.bin" contenant les données IQ du signal codées en entiers signés 16 bits little endian.
+Génère le fichier "signal.bin" contenant les données IQ entrelacées du signal, au format "int16_le" (entiers signés 16 bits little endian) ou "float32_le" (flottants 32 bits little endian), au choix.
+Pour le format int16, le pic du signal est placé à 50 % de la pleine échelle (6 dB de recul) afin d'éviter toute saturation lors des traitements ultérieurs.
 Génère le fichier "acquisition.json" décrivant les conditions d'acquisition, indépendamment du simulateur :
 - "f0_hz" : fréquence centrale RF, fixée à 0 pour le simulateur (signal en bande de base) ;
-- "sample_rate_hz" : fréquence d'échantillonnage Fs, fixée à 40 Msps par défaut.
+- "sample_rate_hz" : fréquence d'échantillonnage Fs, fixée à 40 Msps par défaut ;
+- "signal_file" : nom du fichier des IQ ;
+- "format" : "int16_le" ou "float32_le" ;
+- "scale" et "full_scale" : facteur de normalisation associé.
 
-Ce descripteur est le format commun avec un enregistrement réel issu d'un numériseur RF (USRP, par exemple). Pour un signal réel, il suffit de fournir "signal.bin" et "acquisition.json".
+Ce descripteur est le format commun avec un enregistrement réel issu d'un numériseur RF (USRP, par exemple). Pour un signal réel, il suffit de fournir le fichier IQ et "acquisition.json".
 Génère aussi le fichier "signal_params.json" contenant les paramètres complets de la simulation.
 Affiche un spectre moyenné du signal généré.
 
 ## Etape 2 : détection des porteuses présentes dans le spectre
 Génère le script python "detect.py" qui détecte où, fréquentiellement, se trouvent les porteuses présentes dans le signal.
 
-- Le signal bruit IQ est récupéré dans le fichier "signal.bin".
-- La fréquence centrale F0 et la fréquence d'échantillonnage Fs sont récupérées dans le descripteur "acquisition.json" (l'ancien "signal_params.json" reste accepté).
+- Le signal bruit IQ est récupéré dans le fichier indiqué par "signal_file" du descripteur.
+- Le format ("int16_le" ou "float32_le"), le facteur d'échelle, la fréquence centrale F0 et la fréquence d'échantillonnage Fs sont récupérés dans le descripteur "acquisition.json" (l'ancien "signal_params.json" reste accepté).
 - Fs dimensionne la PSD et la bande d'analyse ; F0 permet d'exprimer les fréquences en RF absolu (champ "center_freq_rf_hz", axes des figures, vignettes). Pour le simulateur, F0 = 0 et Fs = 40 Msps.
+- Les I/Q sont convertis une seule fois en flottants à la lecture ; les formats int16 et float32 sont traités de façon équivalente.
 
 Reconstruis le spectre du signal et utilise la méthode CFAR pour identifier le support fréquentiel des porteuses.
 Les paramètres à identifier sont :
@@ -55,9 +60,10 @@ Enregistre les caractéristiques des porteuses trouvées dans le fichier "carrie
 ## Etape 3 : canalisation des porteuses par filtrage et décimation
 Génère le script python "channelize.py" qui, à partir des données de détection contenues dans le fichier "carriers.json" réalise pour chaque porteuse le filtrage passe-bande de son support fréquentiel et la décimation appropriée pour réduire la cadence d'échantillonnage au strict nécessaire.
 Pour chaque porteuse, enrichis le fichier "carriers.json" du nom du fichier des IQ de la porteuse et de la fréquence d'échantillonnage de ses IQ.
+Les IQ de canal sont écrits en "float32_le" entrelacés (complex64). Le signal d'entrée est converti une seule fois en flottants ; aucune requantification int16 n'est effectuée dans les étapes suivantes.
 
 ## Etape 4 : caractérisation des porteuses isolées après canalisation
-Génère le script python "analyze.py" qui, pour chaque fichier IQ associé à une porteuse et prenant en compte les informations du fichier "carriers.json", mesure le rythme symbole de la porteuse, estime la modulation utilisée et le rolloff de mise en forme. Ces paramètres mesurés enrichissent le fichier "carriers.json".
+Génère le script python "analyze.py" qui, pour chaque fichier IQ associé à une porteuse et prenant en compte les informations du fichier "carriers.json" (dont "iq_format" et "iq_scale"), mesure le rythme symbole de la porteuse, estime la modulation utilisée et le rolloff de mise en forme. Ces paramètres mesurés enrichissent le fichier "carriers.json".
 La mesure du rythme symbole est réalisée à l'aide d'un cyclospectre: son pic donne la valeur de Rs.
 Son sommet est interpolé paraboliquement pour trouver la fréquence précise du Rs.
 La phase du pic est aussi mémorisée dans "carriers.json" en vue d'une démodulation ultérieure : en effet, la phase du pic permet de retrouver le calage temporel des instants symboles.

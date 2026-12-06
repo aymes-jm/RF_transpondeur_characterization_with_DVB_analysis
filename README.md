@@ -110,18 +110,33 @@ qui décrit les conditions d'acquisition, indépendamment du simulateur :
 - `f0_hz` : fréquence centrale RF de l'acquisition ; `0` pour le
   simulateur (signal en bande de base) ;
 - `sample_rate_hz` : fréquence d'échantillonnage `Fs` ; `40 Msps` par
-  défaut pour le simulateur.
+  défaut pour le simulateur ;
+- `signal_file` : nom du fichier I/Q à lire ;
+- `format` : format des I/Q, **`int16_le`** (entiers signés 16 bits) ou
+  **`float32_le`** (flottants 32 bits), toujours entrelacés `I0, Q0, I1,
+  Q1, …` et little-endian ;
+- `scale` / `full_scale` : facteur de normalisation. Pour `int16_le`,
+  `scale` convertit les codes en unités flottantes (`x = iq / scale`) ;
+  pour `float32_le`, `scale` vaut `1.0` et `full_scale` vaut `1.0`.
 
-Les étapes `detect.py`, `channelize.py` et `summarize.py` lisent ce
-descripteur en priorité ; l'ancien `signal_params.json` reste accepté pour
-la compatibilité. La détection utilise `Fs` pour la PSD et `F0` pour
-exprimer les fréquences en RF absolu (`center_freq_rf_hz`, axes des
-figures, vignettes). Pour un signal réel, il suffit donc de fournir
-`signal.bin` et `acquisition.json`.
+Les étapes `detect.py`, `channelize.py`, `analyze.py`, `demodulate.py` et
+`summarize.py` lisent ce descripteur en priorité ; l'ancien
+`signal_params.json` reste accepté pour la compatibilité. La détection
+utilise `Fs` pour la PSD, le format et l'échelle pour lire les I/Q, et `F0`
+pour exprimer les fréquences en RF absolu (`center_freq_rf_hz`, axes des
+figures, vignettes). Pour un signal réel, il suffit donc de fournir le
+fichier I/Q et `acquisition.json`.
 
 Pour un numériseur RF, les champs `f0_hz` et `sample_rate_hz` peuvent aussi
-être nommés `center_frequency_hz` et `fs_hz` ; `bandwidth_hz` est optionnel
-et vaut `Fs` par défaut.
+être nommés `center_frequency_hz` et `fs_hz`, et le format
+`complex64`/`float32` est accepté comme alias de `float32_le`.
+`bandwidth_hz` est optionnel et vaut `Fs` par défaut.
+
+Pour le simulateur en `int16_le`, le pic du signal est placé à **50 % de la
+pleine échelle** (6 dB de recul, option `--peak-fraction`), ce qui évite
+toute saturation pendant le filtrage et la démodulation. En `float32_le`,
+le signal est normalisé au même niveau (`0.5`), sans contrainte de
+quantification.
 
 ---
 
@@ -356,7 +371,9 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | `--f0` | `0` | Fréquence centrale RF de l'acquisition (Hz) |
 | `--fs` | `40e6` | Fréquence d'échantillonnage (Hz), soit 40 Msps |
 | `--bandwidth` | `40e6` | Bande du transpondeur (Hz) |
-| `--descriptor` | `acquisition.json` | Descripteur d'acquisition (F0, Fs) |
+| `--format` | `int16_le` | Format I/Q : `int16_le` ou `float32_le` |
+| `--peak-fraction` | `0.5` | Pic visé en fraction de la pleine échelle (6 dB de recul) |
+| `--descriptor` | `acquisition.json` | Descripteur d'acquisition (F0, Fs, fichier, format) |
 | `--carriers` | aléatoire | Nombre de porteuses (10 à 30) |
 | `--modulations` | toutes | Liste séparée par des virgules |
 | `--seed` | `1973` | Graine du générateur aléatoire |
@@ -381,13 +398,15 @@ python3 detect.py --descriptor acquisition.json
 python3 detect.py --no-show --threshold-db 1.0
 ```
 
-La PSD est estimée par Welch à partir de `Fs`, le plancher de bruit par un
-OS-CFAR, puis les maxima significatifs sont associés à un support
-fréquentiel. `carriers.json` reçoit `center_freq_hz`,
-`center_freq_rf_hz` (`F0 + center_freq_hz`), `bandwidth_hz`,
-`occupied_band_hz`, `snr_db`, `peak_psd_db`, `noise_psd_db`,
-`cfar_margin_db`, etc. Pour un signal réel, `--descriptor` remplace
-`--params` : seuls `F0` et `Fs` sont nécessaires.
+Le fichier I/Q est lu selon `signal_file`, `format` et `scale` du
+descripteur : `int16_le` ou `float32_le`. La PSD est estimée par Welch à
+partir de `Fs`, le plancher de bruit par un OS-CFAR, puis les maxima
+significatifs sont associés à un support fréquentiel. `carriers.json`
+reçoit `center_freq_hz`, `center_freq_rf_hz` (`F0 + center_freq_hz`),
+`bandwidth_hz`, `occupied_band_hz`, `snr_db`, `peak_psd_db`,
+`noise_psd_db`, `cfar_margin_db`, etc. Pour un signal réel,
+`--descriptor` remplace `--params` : le format, le nom du fichier I/Q,
+`F0` et `Fs` suffisent.
 
 ### 3. Canalisation — `channelize.py`
 
@@ -399,6 +418,9 @@ python3 channelize.py --oversampling 2.5 --no-plot
 Chaque porteuse est filtrée dans le domaine fréquentiel puis décimée. Le
 suréchantillonnage par défaut de **2,5×** la bande occupée évite le repliement
 des statistiques `Re(y)²` / `Im(y)²` utilisées pour distinguer QPSK et OQPSK.
+Le signal d'entrée (`int16_le` ou `float32_le`) est converti une seule fois
+en flottants ; les canaux sont écrits en **float32_le** et les étapes
+suivantes les lisent directement, sans requantification int16.
 
 ### 4. Analyse — `analyze.py`
 
@@ -468,15 +490,15 @@ sur une seule ligne).
 
 | Fichier | Format |
 |---|---|
-| `signal.bin` | I/Q entrelacés, entiers signés **int16 little-endian** (`I0, Q0, I1, Q1, …`) |
-| `acquisition.json` | Descripteur d'acquisition : `f0_hz`, `sample_rate_hz`, format, échelle, nombre d'échantillons |
-| `signal_params.json` | Paramètres complets de la simulation : `sample_rate_hz`, `duration_s`, porteuses simulées, échelle, plancher de bruit, bloc `dvb` |
+| `signal.bin` | I/Q entrelacés little-endian, soit **int16** signés (`int16_le`), soit **float32** (`float32_le`) : `I0, Q0, I1, Q1, …` |
+| `acquisition.json` | Descripteur d'acquisition : `f0_hz`, `sample_rate_hz`, `signal_file`, `format`, `bandwidth_hz`, échelle, nombre d'échantillons |
+| `signal_params.json` | Paramètres complets de la simulation : `sample_rate_hz`, `duration_s`, porteuses simulées, format, échelle, plancher de bruit, bloc `dvb` |
 
 ### Canaux par porteuse
 
 | Fichier | Format |
 |---|---|
-| `channels/carrier_XX.bin` | I/Q entrelacés **int16 little-endian**, centrés en bande de base |
+| `channels/carrier_XX.bin` | I/Q entrelacés **float32 little-endian** (`complex64`), centrés en bande de base |
 | `carriers.json` | Détection + canalisation + analyse + démodulation + DVB, par porteuse |
 
 ### Symboles démodulés
@@ -619,10 +641,10 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
 - Le second recours DVB-S ne s'applique qu'aux porteuses classées QPSK après
   `analyze.py`. Une confusion QPSK/OQPSK en amont peut donc empêcher le
   déclenchement du détecteur DVB-S.
-- Le format d'enregistrement pris en charge est I/Q entrelacé **int16
-  little-endian**. Le descripteur `acquisition.json` décrit F0 et Fs, mais
-  ne convertit pas encore les formats flottants ou les fichiers de
-  numériseur propriétaires.
+- Les fichiers I/Q pris en charge sont entrelacés et little-endian, en
+  **int16** (`int16_le`) ou **float32** (`float32_le`). Les formats
+  propriétaires de numériseur (fichiers à en-tête, big-endian, séries
+  complexes séparées, etc.) doivent être convertis au préalable.
 - La détection DVB-S est plus exigeante que DVB-S2/S2X : elle nécessite
   plusieurs paquets MPEG-TS consécutifs. Aux SNR faibles et aux rendements
   élevés (5/6, 7/8), ou sur les porteuses très courtes, elle peut échouer

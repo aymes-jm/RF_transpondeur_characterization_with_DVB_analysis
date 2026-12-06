@@ -57,6 +57,8 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from acquisition import DEFAULT_FORMAT, FORMAT_FLOAT32, FORMAT_INT16
+
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
@@ -69,6 +71,8 @@ DEFAULT_DURATION = 0.1
 DEFAULT_F0 = 0.0
 DEFAULT_FS = 40.0e6
 DEFAULT_BANDWIDTH = 40.0e6
+DEFAULT_IQ_FORMAT = DEFAULT_FORMAT
+DEFAULT_PEAK_FRACTION = 0.5
 
 MIN_CARRIERS = 10
 MAX_CARRIERS = 30
@@ -226,6 +230,8 @@ def build_commands(
     dvb_share: Optional[float] = None,
     dvb_standards: Optional[str] = None,
     qpsk_mode: Optional[str] = None,
+    iq_format: str = DEFAULT_IQ_FORMAT,
+    peak_fraction: float = DEFAULT_PEAK_FRACTION,
 ) -> List[Tuple[str, str, str, List[str]]]:
     """Retourne la liste ``(nom, script, description, arguments)``."""
     sim_args = [
@@ -233,6 +239,8 @@ def build_commands(
         "--f0", f"{DEFAULT_F0:g}",
         "--fs", f"{fs:g}",
         "--bandwidth", f"{bandwidth:g}",
+        "--format", iq_format,
+        "--peak-fraction", f"{peak_fraction:g}",
         "--seed", str(seed),
         "--output", "signal.bin",
         "--json", "signal_params.json",
@@ -451,6 +459,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=f"Fréquence d'échantillonnage en Hz (défaut : {DEFAULT_FS:g})")
     parser.add_argument("--bandwidth", type=float, default=DEFAULT_BANDWIDTH,
                         help=f"Bande du transpondeur en Hz (défaut : {DEFAULT_BANDWIDTH:g})")
+    parser.add_argument("--format", dest="iq_format", default=DEFAULT_IQ_FORMAT,
+                        choices=(FORMAT_INT16, FORMAT_FLOAT32),
+                        help=(
+                            "Format des IQ simulés : int16_le ou float32_le "
+                            f"(défaut : {DEFAULT_IQ_FORMAT})."
+                        ))
+    parser.add_argument("--peak-fraction", type=float,
+                        default=DEFAULT_PEAK_FRACTION,
+                        help=(
+                            "Fraction de pleine échelle visée pour le pic "
+                            f"(défaut : {DEFAULT_PEAK_FRACTION:g}, soit 6 dB "
+                            "de recul pour int16_le)."
+                        ))
     parser.add_argument("--carriers", type=int, default=None,
                         help=(
                             "Nombre de porteuses (10 à 30). "
@@ -520,6 +541,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "[erreur] --fs doit être supérieur ou égal à --bandwidth.",
             file=sys.stderr,
         )
+        return 2
+    if not (0.0 < args.peak_fraction <= 1.0):
+        print("[erreur] --peak-fraction doit être dans ]0, 1].", file=sys.stderr)
         return 2
     if args.carriers is not None and not (MIN_CARRIERS <= args.carriers <= MAX_CARRIERS):
         print(
@@ -600,6 +624,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "duration_s": float(args.duration),
             "fs_hz": float(args.fs),
             "bandwidth_hz": float(args.bandwidth),
+            "iq_format": args.iq_format,
+            "peak_fraction": float(args.peak_fraction),
             "carriers_requested": args.carriers,
             "modulations_requested": args.modulations,
             "dvb_share_requested": args.dvb_share,
@@ -626,6 +652,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log_line(f"Durée             : {args.duration:g} s")
     log_line(f"Fs                : {_fmt_mhz(args.fs)}")
     log_line(f"Bande             : {_fmt_mhz(args.bandwidth)}")
+    log_line(f"Format I/Q        : {args.iq_format}")
+    log_line(f"Pic / pleine éch. : {args.peak_fraction:g}")
     if args.carriers is None:
         log_line("Porteuses         : aléatoire 10–30 (généré par transponder.py)")
     else:
@@ -662,6 +690,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dvb_share=args.dvb_share,
         dvb_standards=args.dvb_standards,
         qpsk_mode=args.qpsk_mode,
+        iq_format=args.iq_format,
+        peak_fraction=args.peak_fraction,
     )
 
     # Vérifie la présence des scripts avant de démarrer.
@@ -713,6 +743,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     manifest["parameters"]["f0_hz"] = acquisition.get("f0_hz")
                     manifest["parameters"]["sample_rate_hz"] = acquisition.get(
                         "sample_rate_hz"
+                    )
+                    manifest["parameters"]["iq_format"] = acquisition.get(
+                        "format", manifest["parameters"].get("iq_format")
                     )
 
             # Après la détection, récupère le nombre détecté.
@@ -824,6 +857,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         log_line(f"  F0 (centre RF)      : {f0_hz/1e6:.3f} MHz")
     if fs_hz is not None:
         log_line(f"  Fs acquisition      : {fs_hz/1e6:.3f} MHz")
+    iq_format = manifest["parameters"].get("iq_format")
+    if iq_format:
+        log_line(f"  Format I/Q          : {iq_format}")
     log_line(f"  Porteuses simulées  : {n_sim if n_sim is not None else '?'}")
     log_line(f"  Porteuses détectées : {n_det if n_det is not None else '?'}")
     log_line(f"  Analysées           : {n_ana if n_ana is not None else '?'}")
@@ -853,6 +889,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--duration", f"{args.duration:g}",
         "--fs", f"{args.fs:g}",
         "--bandwidth", f"{args.bandwidth:g}",
+        "--format", args.iq_format,
+        "--peak-fraction", f"{args.peak_fraction:g}",
     ]
     if args.carriers is not None:
         replay.extend(["--carriers", str(args.carriers)])

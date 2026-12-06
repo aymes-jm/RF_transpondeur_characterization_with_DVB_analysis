@@ -52,7 +52,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.signal import welch
 
-from acquisition import DEFAULT_DESCRIPTOR, load_acquisition
+from acquisition import (
+    DEFAULT_DESCRIPTOR,
+    DEFAULT_FORMAT,
+    load_acquisition,
+    read_iq_file,
+)
 
 try:
     from transponder import constellation_points
@@ -154,15 +159,17 @@ def load_spectrum(
     f0_hz = float(params.get("f0_hz", 0.0))
     bandwidth = float(params["transponder"]["bandwidth_hz"])
     output = params.get("output", {})
-    scale = float(output.get("scale", output.get("full_scale", 32767.0)))
-    if scale <= 0.0:
+    iq_format = output.get("format") or params.get("format") or DEFAULT_FORMAT
+    scale = output.get("scale", output.get("full_scale"))
+    if scale is not None and float(scale) <= 0.0:
         raise ValueError("Facteur d'échelle invalide dans le descripteur.")
 
-    iq = np.fromfile(signal_path, dtype="<i2")
-    if iq.size == 0 or iq.size % 2:
-        raise ValueError("Fichier signal vide ou nombre impair de valeurs int16.")
-    x = (iq[0::2].astype(np.float64)
-         + 1j * iq[1::2].astype(np.float64)) / scale
+    x = read_iq_file(
+        signal_path,
+        iq_format,
+        scale=scale,
+        full_scale=output.get("full_scale"),
+    )
 
     if nperseg is None:
         nperseg = int(data.get("spectrum", {}).get("nperseg", DEFAULT_NPERSEG))

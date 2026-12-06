@@ -74,6 +74,8 @@ from scipy.ndimage import gaussian_filter1d, uniform_filter1d
 from scipy.signal import resample, welch
 from scipy.signal.windows import hann
 
+from acquisition import DEFAULT_FORMAT, read_iq_file
+
 try:  # scipy >= 1.4
     from scipy.fft import next_fast_len
 except Exception:  # pragma: no cover
@@ -148,26 +150,24 @@ def read_channel(
 ) -> Tuple[np.ndarray, float, float, Optional[float], Optional[float]]:
     """Lit le fichier IQ d'une porteuse.
 
-    Retourne ``(y, fs, bandwidth, noise_psd_lin, snr_db)`` avec ``y`` en
-    unités flottantes (division par ``iq_scale``).  ``noise_psd_lin`` et
-    ``snr_db`` sont extraits de ``carriers.json`` lorsqu'ils existent.
+    Le format (``int16_le`` ou ``float32_le``) et le facteur d'échelle sont
+    lus dans ``carriers.json``.  Retourne ``(y, fs, bandwidth,
+    noise_psd_lin, snr_db)`` avec ``y`` en unités flottantes.
+    ``noise_psd_lin`` et ``snr_db`` sont extraits de ``carriers.json``
+    lorsqu'ils existent.
     """
     iq_path = _resolve_path(base_dir, carrier.get("iq_file"))
     if iq_path is None or not os.path.isfile(iq_path):
         raise FileNotFoundError(f"Fichier IQ introuvable : {iq_path}")
 
-    iq = np.fromfile(iq_path, dtype="<i2")
-    if iq.size == 0:
+    y = read_iq_file(
+        iq_path,
+        carrier.get("iq_format", DEFAULT_FORMAT),
+        scale=carrier.get("iq_scale"),
+        full_scale=carrier.get("iq_full_scale"),
+    )
+    if y.size == 0:
         raise ValueError(f"Fichier IQ vide : {iq_path}")
-    if iq.size % 2 != 0:
-        raise ValueError(f"Nombre impair de valeurs int16 dans {iq_path}.")
-
-    scale = float(carrier.get("iq_scale", 32767.0))
-    if scale <= 0.0:
-        raise ValueError(f"iq_scale invalide pour la porteuse {carrier.get('id')}.")
-
-    y = (iq[0::2].astype(np.float64)
-         + 1j * iq[1::2].astype(np.float64)) / scale
 
     fs = float(carrier["iq_sample_rate_hz"])
     if fs <= 0.0:

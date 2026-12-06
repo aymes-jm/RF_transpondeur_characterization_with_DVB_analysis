@@ -8,12 +8,13 @@ Détection des porteuses présentes dans un signal de transpondeur satellite.
 
 Le script :
 
-  1. lit le signal I/Q entrelacé ``signal.bin`` (entiers signés 16 bits
-     little-endian) ;
-  2. lit le descripteur d'acquisition ``acquisition.json`` (``F0`` et
-     ``Fs``) ou, à défaut, ``signal_params.json``.  ``F0`` sert à exprimer
-     les fréquences en RF absolu ; ``Fs`` dimensionne la PSD et la bande
-     d'analyse ;
+  1. lit le signal I/Q entrelacé décrit par le descripteur : ``int16_le``
+     (entiers signés 16 bits) ou ``float32_le`` (flottants 32 bits),
+     toujours little-endian ;
+  2. lit le descripteur d'acquisition ``acquisition.json`` (``F0``, ``Fs``,
+     nom du fichier I/Q et format) ou, à défaut, ``signal_params.json``.
+     ``F0`` sert à exprimer les fréquences en RF absolu ; ``Fs``
+     dimensionne la PSD et la bande d'analyse ;
   3. reconstruit une densité spectrale de puissance (PSD) moyennée par la
      méthode de Welch ;
   4. estime le plancher de bruit avec une méthode CFAR à statistique
@@ -52,7 +53,14 @@ import numpy as np
 from scipy.ndimage import gaussian_filter1d, percentile_filter
 from scipy.signal import find_peaks, welch
 
-from acquisition import DEFAULT_DESCRIPTOR, load_acquisition
+from acquisition import (
+    DEFAULT_DESCRIPTOR,
+    DEFAULT_FULL_SCALE,
+    DEFAULT_SIGNAL_FILE,
+    load_acquisition,
+    normalize_format,
+    read_iq_file,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes et valeurs par défaut
@@ -87,20 +95,38 @@ EPS = 1e-30
 # Lecture du signal et des paramètres
 # ---------------------------------------------------------------------------
 
+def resolve_signal_path(
+    signal_path: Optional[str],
+    params_path: str,
+) -> Optional[str]:
+    """Résout un nom de fichier I/Q relativement au descripteur si besoin."""
+    if not signal_path:
+        return signal_path
+    if os.path.isabs(signal_path) or os.path.isfile(signal_path):
+        return signal_path
+    candidate = os.path.join(
+        os.path.dirname(os.path.abspath(params_path)), signal_path
+    )
+    if os.path.isfile(candidate):
+        return candidate
+    return signal_path
+
+
 def load_signal(
-    signal_path: str = DEFAULT_SIGNAL,
+    signal_path: Optional[str] = None,
     params_path: str = DEFAULT_PARAMS,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Charge le signal I/Q et les paramètres d'acquisition.
 
-    ``params_path`` peut être un descripteur ``acquisition.json`` (F0, Fs)
-    ou un ancien ``signal_params.json`` de simulation.  Retourne
-    ``(x, params)`` où ``x`` est le signal complexe normalisé par le
-    facteur d'échelle int16 enregistré dans le fichier.
-    """
-    if not os.path.isfile(signal_path):
-        raise FileNotFoundError(f"Fichier signal introuvable : {signal_path}")
+    ``params_path`` peut être un descripteur ``acquisition.json`` (F0, Fs,
+    fichier et format I/Q) ou un ancien ``signal_params.json`` de
+    simulation.  Si ``signal_path`` est ``None``, le nom du fichier est pris
+    dans le descripteur.
 
+    Retourne ``(x, params)`` où ``x`` est le signal complexe normalisé par
+    le facteur d'échelle enregistré dans le descripteur (pleine échelle
+    int16 ou ``1.0`` pour les flottants).
+    """
     params = load_acquisition(params_path)
 
     fs = float(params.get("sample_rate_hz", 0.0))
@@ -117,22 +143,28 @@ def load_signal(
             f"({fs/1e6:.3f} MHz)."
         )
 
-    # Facteur d'échelle utilisé lors de la quantification int16.
     output = params.get("output", {})
-    scale = float(output.get("scale", output.get("full_scale", 32767.0)))
-    if scale <= 0.0:
-        raise ValueError("Facteur d'échelle int16 invalide dans le JSON.")
+    fmt = normalize_format(
+        output.get("format") or params.get("format")
+    )
+    scale = output.get("scale", output.get("full_scale"))
+    if scale is None:
+        scale = DEFAULT_FULL_SCALE
+    full_scale = output.get("full_scale")
 
-    iq = np.fromfile(signal_path, dtype="<i2")
-    if iq.size == 0:
-        raise ValueError(f"Fichier signal vide : {signal_path}")
-    if iq.size % 2 != 0:
-        raise ValueError(
-            "Le fichier signal contient un nombre impair de valeurs int16 ; "
-            "les échantillons I/Q doivent être entrelacés par paires."
+    if signal_path is None:
+        signal_path = (
+            params.get("signal_file")
+            or output.get("file")
+            or DEFAULT_SIGNAL_FILE
         )
+    signal_path = resolve_signal_path(signal_path, params_path)
+    if not os.path.isfile(signal_path):
+        raise FileNotFoundError(f"Fichier signal introuvable : {signal_path}")
 
-    n_samples = iq.size // 2
+    x = read_iq_file(signal_path, fmt, scale=scale, full_scale=full_scale)
+
+    n_samples = int(x.size)
     n_expected = params.get("n_samples")
     if n_expected is not None and int(n_expected) != n_samples:
         print(
@@ -141,8 +173,7 @@ def load_signal(
             file=sys.stderr,
         )
 
-    x = (iq[0::2].astype(np.float64) + 1j * iq[1::2].astype(np.float64)) / scale
-    return x.astype(np.complex128, copy=False), params
+    return x, params
 
 
 # ---------------------------------------------------------------------------
@@ -581,7 +612,11 @@ def build_output(
 ) -> Dict[str, Any]:
     """Construit le contenu sérialisable de ``carriers.json``."""
     transponder = params.get("transponder", {})
+    output = params.get("output", {})
     f0_hz = float(params.get("f0_hz", 0.0))
+    iq_format = normalize_format(
+        output.get("format") or params.get("format")
+    )
 
     # Les fréquences internes restent en bande de base (offsets par rapport
     # à F0).  On ajoute leur équivalent RF absolu pour les rapports et les
@@ -603,19 +638,17 @@ def build_output(
         "source": {
             "signal_file": os.path.basename(signal_path),
             "params_file": os.path.basename(params_path),
-            "format": "int16_le_interleaved_iq",
+            "format": iq_format,
             "f0_hz": f0_hz,
             "sample_rate_hz": float(params.get("sample_rate_hz", 0.0)),
             "transponder_bandwidth_hz": float(transponder.get("bandwidth_hz", 0.0)),
             "duration_s": params.get("duration_s"),
             "n_samples": params.get("n_samples"),
             "scale": float(
-                params.get("output", {}).get(
-                    "scale", params.get("output", {}).get("full_scale", 32767.0)
-                )
+                output.get("scale", output.get("full_scale", DEFAULT_FULL_SCALE))
             ),
             "full_scale": float(
-                params.get("output", {}).get("full_scale", 32767.0)
+                output.get("full_scale", DEFAULT_FULL_SCALE)
             ),
         },
         "spectrum": {
@@ -814,10 +847,13 @@ def print_summary(
     fs = float(params.get("sample_rate_hz", 0.0))
     f0 = float(params.get("f0_hz", 0.0))
     band_bw = float(params["transponder"]["bandwidth_hz"])
+    output = params.get("output", {})
+    iq_format = normalize_format(output.get("format") or params.get("format"))
     print()
     print("Détection CFAR terminée")
     print(f"  F0 (centre RF)      : {f0/1e6:10.3f} MHz")
     print(f"  Fs                  : {fs/1e6:10.3f} MHz")
+    print(f"  Format I/Q          : {iq_format}")
     print(f"  Bande transpondeur  : {band_bw/1e6:10.3f} MHz")
     print(
         f"  Résolution PSD      : {psd_meta['frequency_resolution_hz']/1e3:10.3f} kHz "
@@ -869,8 +905,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "satellite (signal.bin + acquisition.json)."
         )
     )
-    parser.add_argument("--signal", default=DEFAULT_SIGNAL,
-                        help=f"Fichier I/Q int16 entrelacé (défaut : {DEFAULT_SIGNAL})")
+    parser.add_argument("--signal", default=None,
+                        help=(
+                            "Fichier I/Q entrelacé ; à défaut, celui indiqué "
+                            "par le descripteur d'acquisition."
+                        ))
     parser.add_argument("--descriptor", default=None,
                         help=(
                             "Descripteur d'acquisition JSON (F0, Fs) "
@@ -920,7 +959,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
 
     try:
-        x, params = load_signal(args.signal, params_path)
+        # Résout le fichier I/Q depuis le descripteur s'il n'est pas fourni.
+        probe = load_acquisition(params_path)
+        signal_path = resolve_signal_path(
+            args.signal
+            or probe.get("signal_file")
+            or probe.get("output", {}).get("file")
+            or DEFAULT_SIGNAL,
+            params_path,
+        )
+        x, params = load_signal(signal_path, params_path)
         f, psd, psd_meta = compute_psd(x, float(params["sample_rate_hz"]), args.nperseg)
 
         cfar_window = (
@@ -946,7 +994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             info=info,
             params=params,
             psd_meta=psd_meta,
-            signal_path=args.signal,
+            signal_path=signal_path,
             params_path=params_path,
         )
         plot_detection(

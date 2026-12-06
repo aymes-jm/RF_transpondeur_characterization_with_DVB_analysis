@@ -36,11 +36,13 @@ de forcer la classe des porteuses QPSK (``auto`` par défaut, ou ``dvbs``,
 
 Sorties
 -------
-  * signal.bin          : données I/Q entrelacées, entiers signés 16 bits
-                          little-endian (I0, Q0, I1, Q1, ...) ;
-  * acquisition.json    : descripteur d'acquisition (``f0_hz`` et
-                          ``sample_rate_hz``) lisible par les étapes
-                          d'analyse, y compris pour de vrais signaux ;
+  * signal.bin          : données I/Q entrelacées, little-endian, soit en
+                          entiers signés 16 bits (``int16_le``), soit en
+                          flottants 32 bits (``float32_le``) ;
+  * acquisition.json    : descripteur d'acquisition (``f0_hz``,
+                          ``sample_rate_hz``, fichier et format I/Q)
+                          lisible par les étapes d'analyse, y compris pour
+                          de vrais signaux ;
   * signal_params.json  : paramètres complets de la simulation ;
   * spectrum.png        : spectre moyenné du signal généré (également affiché).
 
@@ -71,7 +73,13 @@ from scipy.signal import resample_poly, upfirdn, welch
 
 from acquisition import (
     DEFAULT_DESCRIPTOR,
+    DEFAULT_FORMAT,
+    FORMAT_FLOAT32,
+    FORMAT_INT16,
     build_descriptor,
+    encode_iq,
+    format_full_scale,
+    normalize_format,
     save_descriptor,
 )
 from dvb_tables import S2_MODCOD_TABLE, S2X_MODCOD_TABLE
@@ -86,6 +94,11 @@ DEFAULT_DURATION = 0.1          # s
 DEFAULT_F0 = 0.0                # Hz (signal simulé en bande de base)
 DEFAULT_FS = 40.0e6             # Hz (acquisition type USRP, 40 Msps)
 DEFAULT_BANDWIDTH = 40.0e6      # Hz
+DEFAULT_IQ_FORMAT = DEFAULT_FORMAT  # int16_le ou float32_le
+# Fraction de la pleine échelle utilisée pour le pic du signal int16.
+# 0.5 laisse 6 dB de recul, ce qui évite toute saturation lors des
+# traitements ultérieurs (filtrage, démodulation, etc.).
+DEFAULT_PEAK_FRACTION = 0.5
 MIN_CARRIERS = 10
 MAX_CARRIERS = 30
 MIN_CARRIER_BW = 0.1e6          # Hz
@@ -861,6 +874,8 @@ def simulate_transponder(
     dvb_standards: Sequence[str] = DVB_STANDARDS,
     qpsk_mode: str = DEFAULT_QPSK_MODE,
     f0: float = DEFAULT_F0,
+    iq_format: str = DEFAULT_IQ_FORMAT,
+    peak_fraction: float = DEFAULT_PEAK_FRACTION,
 ) -> Tuple[np.ndarray, Dict[str, Any], np.ndarray]:
     """Simule le signal complexe du transpondeur.
 
@@ -868,13 +883,22 @@ def simulate_transponder(
     centrale RF reportée dans le descripteur d'acquisition, à destination
     des étapes d'analyse.
 
+    ``iq_format`` vaut ``int16_le`` (entiers signés 16 bits) ou
+    ``float32_le`` (flottants 32 bits), toujours entrelacés I/Q et
+    little-endian.  Pour l'int16, ``peak_fraction`` fixe le pic en fraction
+    de la pleine échelle : ``0.5`` laisse 6 dB de recul et évite la
+    saturation.
+
     Retourne ``(signal, parametres, iq)`` où ``signal`` est le signal
     complexe en virgule flottante, ``parametres`` un dictionnaire
-    sérialisable en JSON et ``iq`` le tableau int16 entrelacé I/Q prêt à
+    sérialisable en JSON et ``iq`` le tableau brut entrelacé I/Q prêt à
     être écrit dans ``signal.bin``.
     """
     if duration <= 0.0:
         raise ValueError("La durée doit être positive.")
+    fmt = normalize_format(iq_format)
+    if not (0.0 < float(peak_fraction) <= 1.0):
+        raise ValueError("peak_fraction doit être dans ]0, 1].")
     if fs < band_bw:
         raise ValueError(
             "La fréquence d'échantillonnage doit être au moins égale à la "
@@ -973,15 +997,24 @@ def simulate_transponder(
         c["noise_power_in_band_lin"] = noise_power_in_band
         c["local_noise_shape"] = local_shape
 
-    # 5) Normalisation et quantification 16 bits.
+    # 5) Mise à l'échelle et encodage dans le format demandé.
     peak = float(max(np.max(np.abs(x.real)), np.max(np.abs(x.imag))))
     if peak <= 0.0:
         raise RuntimeError("Signal généré nul.")
-    full_scale = 32767.0
-    scale = 0.99 * full_scale / peak
-    iq = np.empty(2 * n_samples, dtype="<i2")
-    iq[0::2] = np.clip(np.rint(x.real * scale), -32768, 32767).astype(np.int16)
-    iq[1::2] = np.clip(np.rint(x.imag * scale), -32768, 32767).astype(np.int16)
+
+    full_scale = format_full_scale(fmt)
+    peak_fraction = float(peak_fraction)
+    if fmt == FORMAT_FLOAT32:
+        # Fichier flottant : pic normalisé à ``peak_fraction`` ; l'échelle
+        # du descripteur vaut 1 (aucune conversion à la lecture).
+        target = peak_fraction / peak
+        scale = 1.0
+    else:
+        # Fichier int16 : on vise ``peak_fraction`` de la pleine échelle,
+        # ce qui laisse un recul suffisant vis-à-vis de la saturation.
+        scale = peak_fraction * full_scale / peak
+        target = 1.0
+    iq, _ = encode_iq(x * target, fmt, scale=scale, full_scale=full_scale)
 
     # 6) Paramètres de simulation.
     params: Dict[str, Any] = {
@@ -1033,13 +1066,14 @@ def simulate_transponder(
         "carriers": carriers,
         "output": {
             "file": "signal.bin",
-            "format": "int16_le",
+            "format": fmt,
             "interleaved_iq": True,
             "n_samples": n_samples,
             "n_bytes": int(iq.nbytes),
             "scale": scale,
             "full_scale": full_scale,
             "peak_abs": peak,
+            "peak_fraction": peak_fraction,
         },
         "generation": {
             "gen_sps": GEN_SPS,
@@ -1062,10 +1096,10 @@ def _ensure_parent(path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
-def save_iq_int16(path: str, iq: np.ndarray) -> None:
-    """Écrit un tableau int16 little-endian entrelacé I/Q."""
+def save_iq(path: str, iq: np.ndarray) -> None:
+    """Écrit un tableau I/Q entrelacé déjà encodé (int16 ou float32)."""
     _ensure_parent(path)
-    iq.astype("<i2", copy=False).tofile(path)
+    iq.tofile(path)
 
 
 def save_json(path: str, params: Dict[str, Any]) -> None:
@@ -1170,6 +1204,7 @@ def print_summary(params: Dict[str, Any]) -> None:
     print(f"  Fs               : {params['sample_rate_hz'] / 1e6:.3f} MHz")
     print(f"  Bande            : "
           f"{params['transponder']['bandwidth_hz'] / 1e6:.3f} MHz")
+    print(f"  Format I/Q       : {params.get('output', {}).get('format', '?')}")
     print(f"  Échantillons     : {params['n_samples']}")
     print(f"  Nombre de porteuses : {params['n_carriers']}")
     print(f"  Ondulations bruit: "
@@ -1223,6 +1258,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fs", type=float, default=DEFAULT_FS,
         help=f"Fréquence d'échantillonnage en Hz (défaut : {DEFAULT_FS:.0f})."
+    )
+    parser.add_argument(
+        "--format", dest="iq_format", default=DEFAULT_IQ_FORMAT,
+        choices=(FORMAT_INT16, FORMAT_FLOAT32),
+        help=(
+            "Format du fichier I/Q : int16_le (entiers signés 16 bits) ou "
+            f"float32_le (flottants 32 bits), little-endian "
+            f"(défaut : {DEFAULT_IQ_FORMAT})."
+        )
+    )
+    parser.add_argument(
+        "--peak-fraction", type=float, default=DEFAULT_PEAK_FRACTION,
+        help=(
+            "Fraction de la pleine échelle visée pour le pic du signal "
+            f"(défaut : {DEFAULT_PEAK_FRACTION:g}, soit 6 dB de recul). "
+            "S'applique surtout à int16_le ; float32_le est normalisé à "
+            "cette même fraction."
+        )
     )
     parser.add_argument(
         "--bandwidth", type=float, default=DEFAULT_BANDWIDTH,
@@ -1328,6 +1381,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not (0.0 <= args.dvb_share <= 1.0):
         print("[erreur] --dvb-share doit être dans [0, 1].", file=sys.stderr)
         return 1
+    if not (0.0 < args.peak_fraction <= 1.0):
+        print("[erreur] --peak-fraction doit être dans ]0, 1].", file=sys.stderr)
+        return 1
 
     print("[1/3] Simulation du transpondeur...")
     x, params, iq = simulate_transponder(
@@ -1341,10 +1397,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dvb_standards=dvb_standards,
         qpsk_mode=args.qpsk_mode,
         f0=args.f0,
+        iq_format=args.iq_format,
+        peak_fraction=args.peak_fraction,
     )
 
     print(f"[2/3] Écriture de {args.output}, {args.json} et {args.descriptor}...")
-    save_iq_int16(args.output, iq)
+    save_iq(args.output, iq)
     params["output"]["file"] = args.output
     save_json(args.json, params)
 

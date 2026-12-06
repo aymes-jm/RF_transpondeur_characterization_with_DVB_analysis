@@ -70,7 +70,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 
 | Étape | Script | Rôle | Sorties principales |
 |:---:|---|---|---|
-| 1 | `transponder.py` | Simule un transpondeur de 40 MHz avec 10 à 30 porteuses, éventuellement DVB-S/S2/S2X | `signal.bin`, `acquisition.json`, `signal_params.json`, `spectrum.png` |
+| 1 | `transponder.py` | Simule un transpondeur de 40 MHz avec 10 à 30 porteuses par défaut (1 à 30 possible), éventuellement DVB-S/S2/S2X | `signal.bin`, `acquisition.json`, `signal_params.json`, `spectrum.png` |
 | 2 | `detect.py` | Détecte les supports fréquentiels par PSD de Welch + **CFAR** (OS-CFAR) | `carriers.json`, `detection.png` |
 | 3 | `channelize.py` | Filtre passe-bande chaque porteuse, la ramène en bande de base et la décime | `channels/carrier_XX.bin`, `channels.png` |
 | 4 | `analyze.py` | Mesure le rythme symbole, le roll-off et la modulation | `analysis.png`, `cyclospectrum.png` |
@@ -255,12 +255,12 @@ grille défile automatiquement jusqu'à elle. Inversement, cliquer une
 constellation sélectionne la ligne du tableau et la bande du spectre.
 
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
-`F0`, `Fs`, bande, débits symboles min/max en kBd, porteuses, modulations,
-graine, DVB, format I/Q, headroom), détection CFAR (mode `auto`,
-`radiometer` ou `fixed`, seuils de fusion, seuil et SNR minimal du
-radiomètre), canalisation (suréchantillonnage, marge de filtre), analyse,
-démodulation, détection DVB et espace de travail. Les runs sont créés sous
-`runs/gui_*/`.
+`F0`, `Fs`, bande, débits symboles min/max en kBd, nombre de porteuses
+min/max ou exact, SNR min/max, modulations, graine, DVB, format I/Q,
+headroom), détection CFAR (mode `auto`, `radiometer` ou `fixed`, seuils de
+fusion, seuil et SNR minimal du radiomètre), canalisation
+(suréchantillonnage, marge de filtre), analyse, démodulation, détection DVB
+et espace de travail. Les runs sont créés sous `runs/gui_*/`.
 
 Le traitement s'exécute dans un thread séparé ; l'interface reste réactive
 et le bouton **Arrêter** interrompt le sous-processus en cours.
@@ -430,13 +430,22 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | `--format` | `int16_le` | Format I/Q : `int16_le` ou `float32_le` |
 | `--peak-fraction` | `0.5` | Pic visé en fraction de la pleine échelle (6 dB de recul) |
 | `--descriptor` | `acquisition.json` | Descripteur d'acquisition (F0, Fs, fichier, format) |
-| `--carriers` | aléatoire | Nombre de porteuses (10 à 30) |
+| `--carriers` | aléatoire | Nombre exact de porteuses (1 à 30) |
+| `--carriers-min` | `10` | Nombre minimal tiré si `--carriers` est absent |
+| `--carriers-max` | `30` | Nombre maximal tiré si `--carriers` est absent |
+| `--snr-min-db` | `2` | Borne inférieure globale de SNR (dB) |
+| `--snr-max-db` | `20` | Borne supérieure globale de SNR (dB) |
 | `--modulations` | toutes | Liste séparée par des virgules |
 | `--seed` | `1973` | Graine du générateur aléatoire |
 | `--dvb-share` | `0.5` | Fraction DVB-S2/S2X des porteuses **non QPSK** |
 | `--dvb-standards` | `S2,S2X` | Normes DVB-S2/S2X simulées |
 | `--qpsk-mode` | `auto` | `auto` = 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK nu ; `dvbs`, `dvbs2` ou `plain` forcent une classe |
 | `--no-show` | — | Ne pas afficher le spectre |
+
+Les bornes `--snr-min-db` et `--snr-max-db` encadrent les plages de SNR
+nominales par modulation ; si l'intersection est vide, la plage globale
+demandée est utilisée. Cela permet de forcer un test à très faible SNR,
+même pour les modulations d'ordre élevé.
 
 Pour les porteuses **QPSK**, la répartition est fixée à 1/2 DVB-S,
 1/4 DVB-S2/S2X, 1/4 QPSK non structuré. Les porteuses DVB-S utilisent un

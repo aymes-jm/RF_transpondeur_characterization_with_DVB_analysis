@@ -71,6 +71,12 @@ from transponder import (
     DEFAULT_QPSK_MODE,
     DEFAULT_MIN_SYMBOL_RATE_KBDAUD,
     DEFAULT_MAX_SYMBOL_RATE_KBDAUD,
+    DEFAULT_SNR_MIN_DB,
+    DEFAULT_SNR_MAX_DB,
+    MIN_CARRIERS,
+    MAX_CARRIERS,
+    ABSOLUTE_MIN_CARRIERS,
+    ABSOLUTE_MAX_CARRIERS,
     QPSK_MODES,
     constellation_points,
 )
@@ -403,7 +409,19 @@ class ParameterPanel(ttk.Frame):
             frame, row, "Porteuses (vide = auto)", "sim_carriers", ""
         )
         row = self._entry(
+            frame, row, "Porteuses min", "sim_carriers_min", MIN_CARRIERS
+        )
+        row = self._entry(
+            frame, row, "Porteuses max", "sim_carriers_max", MAX_CARRIERS
+        )
+        row = self._entry(
             frame, row, "Modulations (vide = toutes)", "sim_modulations", ""
+        )
+        row = self._entry(
+            frame, row, "SNR min (dB)", "sim_snr_min_db", DEFAULT_SNR_MIN_DB
+        )
+        row = self._entry(
+            frame, row, "SNR max (dB)", "sim_snr_max_db", DEFAULT_SNR_MAX_DB
         )
         row = self._entry(frame, row, "Graine", "sim_seed", 1973)
         row = self._check(frame, row, "Graine aléatoire", "sim_random_seed", False)
@@ -428,13 +446,23 @@ class ParameterPanel(ttk.Frame):
         ttk.Label(
             frame,
             text=(
+                "SNR min/max encadrent les plages par modulation ; si "
+                "l'intersection est vide, la plage globale est utilisée."
+            ),
+            foreground="#6b7280",
+            wraplength=420,
+            justify="left",
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Label(
+            frame,
+            text=(
                 "DVB-S : une durée ≥ 0,3 s est conseillée pour laisser "
                 "assez de symboles après le démarrage de l'entrelaceur."
             ),
             foreground="#6b7280",
             wraplength=420,
             justify="left",
-        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ).grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
     def _build_detection(self, parent: ttk.Frame) -> None:
         frame = self._section(parent, "Détection CFAR")
@@ -702,8 +730,35 @@ class ParameterPanel(ttk.Frame):
                 )
             params["carriers"] = self._int(
                 "sim_carriers", "Porteuses",
-                optional=True, lo=10, hi=30,
+                optional=True,
+                lo=ABSOLUTE_MIN_CARRIERS,
+                hi=ABSOLUTE_MAX_CARRIERS,
             )
+            params["min_carriers"] = self._int(
+                "sim_carriers_min", "Porteuses min",
+                lo=ABSOLUTE_MIN_CARRIERS,
+                hi=ABSOLUTE_MAX_CARRIERS,
+            )
+            params["max_carriers"] = self._int(
+                "sim_carriers_max", "Porteuses max",
+                lo=ABSOLUTE_MIN_CARRIERS,
+                hi=ABSOLUTE_MAX_CARRIERS,
+            )
+            if params["min_carriers"] > params["max_carriers"]:
+                raise ValueError(
+                    "Le nombre de porteuses min doit être inférieur ou "
+                    "égal au max."
+                )
+            params["snr_min_db"] = self._float(
+                "sim_snr_min_db", "SNR min"
+            )
+            params["snr_max_db"] = self._float(
+                "sim_snr_max_db", "SNR max"
+            )
+            if params["snr_min_db"] > params["snr_max_db"]:
+                raise ValueError(
+                    "Le SNR min doit être inférieur ou égal au SNR max."
+                )
             params["modulations"] = self._str("sim_modulations")
             params["random_seed"] = self._bool("sim_random_seed")
             params["seed"] = self._int("sim_seed", "Graine", lo=0)
@@ -2243,6 +2298,10 @@ class CharacterizationApp(tk.Tk):
             "--max-symbol-rate-kbaud", _g(
                 params["max_symbol_rate_kbaud"]
             ),
+            "--carriers-min", str(params["min_carriers"]),
+            "--carriers-max", str(params["max_carriers"]),
+            "--snr-min-db", _g(params["snr_min_db"]),
+            "--snr-max-db", _g(params["snr_max_db"]),
             "--format", params["format"],
             "--peak-fraction", _g(params["peak_fraction"]),
             "--seed", str(params["seed"]),

@@ -19,7 +19,8 @@ indépendantes, chacune étant :
     12 dB pour 16QAM, 15 dB pour 32APSK) et ce minimum + 5 dB.
     Les plages sont donc 2–7, 6–11, 10–15, 12–17 et 15–20 dB.
 
-Le transpondeur contient **10 à 30 porteuses**.  Le plancher de bruit peut
+Le transpondeur contient **10 à 30 porteuses par défaut** (1 à 30
+possible via les bornes de tirage).  Le plancher de bruit peut
 présenter de 1 à 4 ondulations d'amplitude totale comprise entre 0,5 et 3 dB
 crête-à-crête.
 
@@ -105,6 +106,9 @@ DEFAULT_PEAK_FRACTION = 0.5
 DVBS_MIN_USEFUL_SYMBOLS = 45000
 MIN_CARRIERS = 10
 MAX_CARRIERS = 30
+# Bornes absolues pour les tirages explicites (une seule porteuse possible).
+ABSOLUTE_MIN_CARRIERS = 1
+ABSOLUTE_MAX_CARRIERS = 30
 MIN_CARRIER_BW = 0.1e6          # Hz
 MAX_CARRIER_BW = 5.0e6          # Hz
 # Bornes de roll-off utilisées pour traduire une plage de débits symboles
@@ -131,6 +135,8 @@ MIN_SNR_DB = min(MIN_SNR_DB_BY_MODULATION.values())
 # La plage de SNR est [SNR_min, SNR_min + SNR_SPAN_DB] pour chaque modulation.
 SNR_SPAN_DB = 5.0
 MAX_SNR_DB = max(MIN_SNR_DB_BY_MODULATION.values()) + SNR_SPAN_DB
+DEFAULT_SNR_MIN_DB = MIN_SNR_DB
+DEFAULT_SNR_MAX_DB = MAX_SNR_DB
 ROLLOFFS = (0.05, 0.10, 0.15, 0.20, 0.25)
 MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
 
@@ -448,6 +454,8 @@ def allocate_carriers(
     dvb_share: float = 0.0,
     dvb_standards: Sequence[str] = DVB_STANDARDS,
     qpsk_mode: str = DEFAULT_QPSK_MODE,
+    snr_min_db: float = DEFAULT_SNR_MIN_DB,
+    snr_max_db: float = DEFAULT_SNR_MAX_DB,
 ) -> List[Dict[str, Any]]:
     """Tire aléatoirement des largeurs de bande et des espacements, puis
     place les porteuses de façon à ce que leurs supports soient disjoints.
@@ -460,10 +468,22 @@ def allocate_carriers(
     ``modulations`` permet de restreindre le tirage à un sous-ensemble
     (par exemple ``("OQPSK",)`` pour un test).
     """
-    if not (MIN_CARRIERS <= n_carriers <= MAX_CARRIERS):
+    if not (ABSOLUTE_MIN_CARRIERS <= n_carriers <= ABSOLUTE_MAX_CARRIERS):
         raise ValueError(
             f"Le nombre de porteuses doit être compris entre "
-            f"{MIN_CARRIERS} et {MAX_CARRIERS}."
+            f"{ABSOLUTE_MIN_CARRIERS} et {ABSOLUTE_MAX_CARRIERS}."
+        )
+
+    snr_min_db = float(snr_min_db)
+    snr_max_db = float(snr_max_db)
+    if (
+        not np.isfinite(snr_min_db)
+        or not np.isfinite(snr_max_db)
+        or snr_max_db < snr_min_db
+    ):
+        raise ValueError(
+            "La plage de SNR est invalide "
+            "(SNR min > SNR max ou valeur non finie)."
         )
 
     if modulations is None:
@@ -610,8 +630,16 @@ def allocate_carriers(
         else:
             rolloff = float(rng.choice(ROLLOFFS))
 
-        min_snr_db = float(MIN_SNR_DB_BY_MODULATION[modulation])
-        max_snr_db = float(min_snr_db + SNR_SPAN_DB)
+        # Plage SNR par modulation, encadrée par les bornes globales.
+        nominal_min = float(MIN_SNR_DB_BY_MODULATION[modulation])
+        nominal_max = float(nominal_min + SNR_SPAN_DB)
+        min_snr_db = max(nominal_min, snr_min_db)
+        max_snr_db = min(nominal_max, snr_max_db)
+        if max_snr_db < min_snr_db:
+            # La plage demandée est incompatible avec le minimum nominal
+            # de la modulation : on applique la plage globale.
+            min_snr_db = snr_min_db
+            max_snr_db = snr_max_db
         snr_db = float(rng.uniform(min_snr_db, max_snr_db))
         phase = float(rng.uniform(0.0, 2.0 * np.pi))
 
@@ -939,6 +967,10 @@ def simulate_transponder(
     peak_fraction: float = DEFAULT_PEAK_FRACTION,
     min_symbol_rate_kbaud: float = DEFAULT_MIN_SYMBOL_RATE_KBDAUD,
     max_symbol_rate_kbaud: float = DEFAULT_MAX_SYMBOL_RATE_KBDAUD,
+    min_carriers: int = MIN_CARRIERS,
+    max_carriers: int = MAX_CARRIERS,
+    snr_min_db: float = DEFAULT_SNR_MIN_DB,
+    snr_max_db: float = DEFAULT_SNR_MAX_DB,
 ) -> Tuple[np.ndarray, Dict[str, Any], np.ndarray]:
     """Simule le signal complexe du transpondeur.
 
@@ -952,6 +984,9 @@ def simulate_transponder(
     de la pleine échelle : ``0.5`` laisse 6 dB de recul et évite la
     saturation.  ``min_symbol_rate_kbaud`` et ``max_symbol_rate_kbaud``
     bornent les débits symboles tirés pour les porteuses simulées.
+    ``min_carriers``/``max_carriers`` bornent le nombre de porteuses tiré
+    lorsque ``n_carriers`` est absent.  ``snr_min_db``/``snr_max_db``
+    encadrent les plages de SNR par modulation.
 
     Retourne ``(signal, parametres, iq)`` où ``signal`` est le signal
     complexe en virgule flottante, ``parametres`` un dictionnaire
@@ -1003,12 +1038,24 @@ def simulate_transponder(
     rng = np.random.default_rng(seed)
     t0 = time.time()
 
+    min_carriers = int(min_carriers)
+    max_carriers = int(max_carriers)
+    if (
+        min_carriers < ABSOLUTE_MIN_CARRIERS
+        or max_carriers > ABSOLUTE_MAX_CARRIERS
+        or min_carriers > max_carriers
+    ):
+        raise ValueError(
+            "La plage du nombre de porteuses doit être comprise entre "
+            f"{ABSOLUTE_MIN_CARRIERS} et {ABSOLUTE_MAX_CARRIERS}, "
+            "avec min ≤ max."
+        )
     if n_carriers is None:
-        n_carriers = int(rng.integers(MIN_CARRIERS, MAX_CARRIERS + 1))
-    if not (MIN_CARRIERS <= n_carriers <= MAX_CARRIERS):
+        n_carriers = int(rng.integers(min_carriers, max_carriers + 1))
+    if not (ABSOLUTE_MIN_CARRIERS <= n_carriers <= ABSOLUTE_MAX_CARRIERS):
         raise ValueError(
             f"Le nombre de porteuses doit être compris entre "
-            f"{MIN_CARRIERS} et {MAX_CARRIERS}."
+            f"{ABSOLUTE_MIN_CARRIERS} et {ABSOLUTE_MAX_CARRIERS}."
         )
 
     n_samples = int(round(duration * fs))
@@ -1019,6 +1066,7 @@ def simulate_transponder(
         rng, n_carriers, band_bw=band_bw, modulations=modulations,
         dvb_share=dvb_share, dvb_standards=dvb_standards,
         qpsk_mode=qpsk_mode, min_bw=min_bw, max_bw=max_bw,
+        snr_min_db=snr_min_db, snr_max_db=snr_max_db,
     )
 
     # 2) Plancher de bruit ondulé.
@@ -1111,6 +1159,14 @@ def simulate_transponder(
         "symbol_rate_bounds_kbaud": {
             "min": float(min_symbol_rate_kbaud),
             "max": float(max_symbol_rate_kbaud),
+        },
+        "carriers_bounds": {
+            "min": int(min_carriers),
+            "max": int(max_carriers),
+        },
+        "snr_bounds_db": {
+            "min": float(snr_min_db),
+            "max": float(snr_max_db),
         },
         "warnings": dvbs_warnings,
         "transponder": {
@@ -1301,6 +1357,18 @@ def print_summary(params: Dict[str, Any]) -> None:
             f"  Débits symboles  : {bounds.get('min', 0.0):.1f} – "
             f"{bounds.get('max', 0.0):.1f} kBd"
         )
+    carrier_bounds = params.get("carriers_bounds", {})
+    if carrier_bounds:
+        print(
+            f"  Porteuses (tirage): {carrier_bounds.get('min', 0)} – "
+            f"{carrier_bounds.get('max', 0)}"
+        )
+    snr_bounds = params.get("snr_bounds_db", {})
+    if snr_bounds:
+        print(
+            f"  SNR (bornes)     : {snr_bounds.get('min', 0.0):.1f} – "
+            f"{snr_bounds.get('max', 0.0):.1f} dB"
+        )
     print(f"  Format I/Q       : {params.get('output', {}).get('format', '?')}")
     print(f"  Échantillons     : {params['n_samples']}")
     print(f"  Nombre de porteuses : {params['n_carriers']}")
@@ -1396,8 +1464,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--carriers", type=int, default=None,
-        help=f"Nombre de porteuses ({MIN_CARRIERS} à {MAX_CARRIERS}, "
-             "défaut : aléatoire)."
+        help=(
+            f"Nombre exact de porteuses ({ABSOLUTE_MIN_CARRIERS} à "
+            f"{ABSOLUTE_MAX_CARRIERS}, défaut : aléatoire entre "
+            "--carriers-min et --carriers-max)."
+        )
+    )
+    parser.add_argument(
+        "--carriers-min", type=int, default=MIN_CARRIERS,
+        help=(
+            "Nombre minimal de porteuses tiré lorsque --carriers est "
+            f"absent (défaut : {MIN_CARRIERS})."
+        )
+    )
+    parser.add_argument(
+        "--carriers-max", type=int, default=MAX_CARRIERS,
+        help=(
+            "Nombre maximal de porteuses tiré lorsque --carriers est "
+            f"absent (défaut : {MAX_CARRIERS})."
+        )
+    )
+    parser.add_argument(
+        "--snr-min-db", type=float, default=DEFAULT_SNR_MIN_DB,
+        help=(
+            "Borne inférieure globale de SNR en dB "
+            f"(défaut : {DEFAULT_SNR_MIN_DB:g})."
+        )
+    )
+    parser.add_argument(
+        "--snr-max-db", type=float, default=DEFAULT_SNR_MAX_DB,
+        help=(
+            "Borne supérieure globale de SNR en dB "
+            f"(défaut : {DEFAULT_SNR_MAX_DB:g})."
+        )
     )
     parser.add_argument(
         "--modulations", type=str, default=None,
@@ -1497,6 +1596,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not (0.0 < args.peak_fraction <= 1.0):
         print("[erreur] --peak-fraction doit être dans ]0, 1].", file=sys.stderr)
         return 1
+    if args.carriers is not None and not (
+        ABSOLUTE_MIN_CARRIERS <= args.carriers <= ABSOLUTE_MAX_CARRIERS
+    ):
+        print(
+            f"[erreur] --carriers doit être compris entre "
+            f"{ABSOLUTE_MIN_CARRIERS} et {ABSOLUTE_MAX_CARRIERS}.",
+            file=sys.stderr,
+        )
+        return 1
+    if not (
+        ABSOLUTE_MIN_CARRIERS
+        <= args.carriers_min
+        <= args.carriers_max
+        <= ABSOLUTE_MAX_CARRIERS
+    ):
+        print(
+            "[erreur] --carriers-min/--carriers-max doivent vérifier "
+            f"{ABSOLUTE_MIN_CARRIERS} ≤ min ≤ max ≤ "
+            f"{ABSOLUTE_MAX_CARRIERS}.",
+            file=sys.stderr,
+        )
+        return 1
+    if args.snr_max_db < args.snr_min_db:
+        print(
+            "[erreur] --snr-min-db doit être inférieur ou égal à "
+            "--snr-max-db.",
+            file=sys.stderr,
+        )
+        return 1
 
     print("[1/3] Simulation du transpondeur...")
     x, params, iq = simulate_transponder(
@@ -1514,6 +1642,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         peak_fraction=args.peak_fraction,
         min_symbol_rate_kbaud=args.min_symbol_rate_kbaud,
         max_symbol_rate_kbaud=args.max_symbol_rate_kbaud,
+        min_carriers=args.carriers_min,
+        max_carriers=args.carriers_max,
+        snr_min_db=args.snr_min_db,
+        snr_max_db=args.snr_max_db,
     )
 
     print(f"[2/3] Écriture de {args.output}, {args.json} et {args.descriptor}...")

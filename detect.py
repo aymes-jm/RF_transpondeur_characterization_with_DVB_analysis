@@ -747,7 +747,8 @@ def plot_detection(
         snr = carrier["snr_db"]
 
         ax1.axvspan(lo_mhz, hi_mhz, color=color, alpha=0.16, lw=0)
-        ax1.axvline(fc_mhz, color=color, lw=1.0, alpha=0.9)
+        # Pas de trait vertical au centre : il serait confondu avec une
+        # raie spectrale.  La bande colorée et l'étiquette #id suffisent.
 
         peak_idx = np.argmin(np.abs(info["frequency_hz"] - carrier["center_freq_hz"]))
         y_text = min(float(psd_db[peak_idx]) + 1.8 + (k % 2) * 1.8, y_hi - 1.0)

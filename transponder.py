@@ -1211,11 +1211,10 @@ def plot_averaged_spectrum(
     ax.axvspan(-band, band, color="orange", alpha=0.06,
                label=f"Bande transpondeur ({band_bw_mhz:.0f} MHz)")
 
-    for i, c in enumerate(params["carriers"]):
-        fc = c["center_freq_hz"] / 1e6
-        ax.axvline(fc, color="C1", linestyle="--", linewidth=0.6,
-                   alpha=0.55,
-                   label="Centres vrais des porteuses" if i == 0 else None)
+    # Les centres des porteuses ne sont pas tracés comme des traits
+    # verticaux pleine hauteur : ils seraient confondus avec des raies
+    # spectrales.  Le spectre de synthèse et la GUI les repèrent avec un
+    # petit trait en haut de bande.
 
     # Échelle verticale lisible : on encadre la dynamique dans la bande
     # du transpondeur, les fuites hors bande étant volontairement coupées.

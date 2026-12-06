@@ -10,8 +10,10 @@ Le script :
 
   1. lit le signal I/Q entrelacé ``signal.bin`` (entiers signés 16 bits
      little-endian) ;
-  2. lit la fréquence d'échantillonnage ``Fs`` et la bande du transpondeur
-     ``BW`` dans ``signal_params.json`` ;
+  2. lit le descripteur d'acquisition ``acquisition.json`` (``F0`` et
+     ``Fs``) ou, à défaut, ``signal_params.json``.  ``F0`` sert à exprimer
+     les fréquences en RF absolu ; ``Fs`` dimensionne la PSD et la bande
+     d'analyse ;
   3. reconstruit une densité spectrale de puissance (PSD) moyennée par la
      méthode de Welch ;
   4. estime le plancher de bruit avec une méthode CFAR à statistique
@@ -27,13 +29,13 @@ Le script :
 Exemple
 -------
     python3 detect.py
-    python3 detect.py --signal signal.bin --params signal_params.json
+    python3 detect.py --signal signal.bin --descriptor acquisition.json
     python3 detect.py --no-show --threshold-db 1.0
 
 Le module peut aussi être importé :
 
     from detect import load_signal, compute_psd, detect_carriers
-    x, params = load_signal("signal.bin", "signal_params.json")
+    x, params = load_signal("signal.bin", "acquisition.json")
     f, psd, meta = compute_psd(x, params["sample_rate_hz"])
     carriers, info = detect_carriers(f, psd, params)
 """
@@ -49,6 +51,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, percentile_filter
 from scipy.signal import find_peaks, welch
+
+from acquisition import DEFAULT_DESCRIPTOR, load_acquisition
 
 # ---------------------------------------------------------------------------
 # Constantes et valeurs par défaut
@@ -87,22 +91,21 @@ def load_signal(
     signal_path: str = DEFAULT_SIGNAL,
     params_path: str = DEFAULT_PARAMS,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Charge le signal I/Q et les paramètres de simulation.
+    """Charge le signal I/Q et les paramètres d'acquisition.
 
-    Retourne ``(x, params)`` où ``x`` est le signal complexe normalisé par
-    le facteur d'échelle int16 enregistré dans le JSON.
+    ``params_path`` peut être un descripteur ``acquisition.json`` (F0, Fs)
+    ou un ancien ``signal_params.json`` de simulation.  Retourne
+    ``(x, params)`` où ``x`` est le signal complexe normalisé par le
+    facteur d'échelle int16 enregistré dans le fichier.
     """
     if not os.path.isfile(signal_path):
         raise FileNotFoundError(f"Fichier signal introuvable : {signal_path}")
-    if not os.path.isfile(params_path):
-        raise FileNotFoundError(f"Fichier de paramètres introuvable : {params_path}")
 
-    with open(params_path, "r", encoding="utf-8") as fh:
-        params = json.load(fh)
+    params = load_acquisition(params_path)
 
     fs = float(params.get("sample_rate_hz", 0.0))
     if fs <= 0.0:
-        raise ValueError("sample_rate_hz absent ou invalide dans le JSON.")
+        raise ValueError("sample_rate_hz absent ou invalide dans le descripteur.")
 
     transponder = params.get("transponder", {})
     band_bw = float(transponder.get("bandwidth_hz", 0.0))
@@ -578,6 +581,22 @@ def build_output(
 ) -> Dict[str, Any]:
     """Construit le contenu sérialisable de ``carriers.json``."""
     transponder = params.get("transponder", {})
+    f0_hz = float(params.get("f0_hz", 0.0))
+
+    # Les fréquences internes restent en bande de base (offsets par rapport
+    # à F0).  On ajoute leur équivalent RF absolu pour les rapports et les
+    # figures, sans modifier les champs utilisés par la canalisation.
+    carriers_out: List[Dict[str, Any]] = []
+    for carrier in carriers:
+        item = dict(carrier)
+        item["center_freq_rf_hz"] = float(carrier["center_freq_hz"]) + f0_hz
+        lo, hi = carrier["occupied_band_hz"]
+        item["occupied_band_rf_hz"] = [
+            float(lo) + f0_hz,
+            float(hi) + f0_hz,
+        ]
+        carriers_out.append(item)
+
     return {
         "detector": "detect.py",
         "version": VERSION,
@@ -585,6 +604,7 @@ def build_output(
             "signal_file": os.path.basename(signal_path),
             "params_file": os.path.basename(params_path),
             "format": "int16_le_interleaved_iq",
+            "f0_hz": f0_hz,
             "sample_rate_hz": float(params.get("sample_rate_hz", 0.0)),
             "transponder_bandwidth_hz": float(transponder.get("bandwidth_hz", 0.0)),
             "duration_s": params.get("duration_s"),
@@ -609,8 +629,8 @@ def build_output(
         },
         "detection": info["cfar"],
         "noise_floor": _noise_floor_metadata(info),
-        "n_carriers": len(carriers),
-        "carriers": carriers,
+        "n_carriers": len(carriers_out),
+        "carriers": carriers_out,
     }
 
 
@@ -653,13 +673,21 @@ def plot_detection(
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
 
-    f_mhz = info["frequency_hz"] / 1e6
+    f0_hz = float(params.get("f0_hz", 0.0))
+    f0_mhz = f0_hz / 1e6
+    # La PSD est calculée en bande de base ; on ajoute F0 pour afficher
+    # des fréquences RF absolues (F0 = 0 pour le simulateur).
+    f_mhz = info["frequency_hz"] / 1e6 + f0_mhz
     psd_db = info["psd_db"]
     floor_db = info["noise_floor_db"]
     stat_db = info["statistic_db"]
     smooth_stat = info["smooth_statistic_db"]
     threshold = info["cfar"]["threshold_db"]
     band_bw_mhz = float(params["transponder"]["bandwidth_hz"]) / 1e6
+    band_lo_mhz = f0_mhz - band_bw_mhz / 2.0
+    band_hi_mhz = f0_mhz + band_bw_mhz / 2.0
+    x_lo_mhz = f0_mhz - band_bw_mhz / 2.0 * 1.02
+    x_hi_mhz = f0_mhz + band_bw_mhz / 2.0 * 1.02
 
     fig = plt.figure(figsize=(17.0, 9.0))
     gs = fig.add_gridspec(2, 1, height_ratios=[2.3, 1.0], hspace=0.10)
@@ -679,8 +707,9 @@ def plot_detection(
         k = int(carrier["id"])
         color = colors(k % 20)
         lo, hi = carrier["occupied_band_hz"]
-        lo_mhz, hi_mhz = lo / 1e6, hi / 1e6
-        fc_mhz = carrier["center_freq_hz"] / 1e6
+        lo_mhz = (lo + f0_hz) / 1e6
+        hi_mhz = (hi + f0_hz) / 1e6
+        fc_mhz = (carrier["center_freq_hz"] + f0_hz) / 1e6
         bw_mhz = carrier["bandwidth_hz"] / 1e6
         snr = carrier["snr_db"]
 
@@ -710,9 +739,9 @@ def plot_detection(
             )
         )
 
-    ax1.axvline(-band_bw_mhz / 2.0, color="k", lw=0.8, ls=":")
-    ax1.axvline(band_bw_mhz / 2.0, color="k", lw=0.8, ls=":")
-    ax1.set_xlim(-band_bw_mhz / 2.0 * 1.02, band_bw_mhz / 2.0 * 1.02)
+    ax1.axvline(band_lo_mhz, color="k", lw=0.8, ls=":")
+    ax1.axvline(band_hi_mhz, color="k", lw=0.8, ls=":")
+    ax1.set_xlim(x_lo_mhz, x_hi_mhz)
     ax1.set_ylim(y_lo, y_hi)
     ax1.set_ylabel("Densité spectrale (dB/Hz)")
     ax1.set_title(
@@ -746,12 +775,14 @@ def plot_detection(
     ax2.axhline(threshold, color="#dc2626", lw=1.2, ls="--",
                 label=f"Seuil CFAR = {threshold:.2f} dB")
     if info["peaks"].size:
-        peak_f = info["frequency_hz"][info["peaks"]] / 1e6
+        peak_f = info["frequency_hz"][info["peaks"]] / 1e6 + f0_mhz
         ax2.plot(peak_f, smooth_stat[info["peaks"]], "v", color="#111827",
                  ms=5, label="Pics détectés")
-    ax2.set_xlabel("Fréquence (MHz)")
+    ax2.set_xlabel(
+        "Fréquence RF (MHz)" if f0_hz != 0.0 else "Fréquence (MHz)"
+    )
     ax2.set_ylabel("Statistique CFAR D (dB)")
-    ax2.set_xlim(-band_bw_mhz / 2.0 * 1.02, band_bw_mhz / 2.0 * 1.02)
+    ax2.set_xlim(x_lo_mhz, x_hi_mhz)
     ax2.set_ylim(
         min(-2.0, float(np.percentile(stat_db, 1.0)) - 1.0),
         max(threshold + 2.0, float(np.max(smooth_stat)) + 2.0),
@@ -781,9 +812,11 @@ def print_summary(
 ) -> None:
     """Affiche un tableau récapitulatif des porteuses détectées."""
     fs = float(params.get("sample_rate_hz", 0.0))
+    f0 = float(params.get("f0_hz", 0.0))
     band_bw = float(params["transponder"]["bandwidth_hz"])
     print()
     print("Détection CFAR terminée")
+    print(f"  F0 (centre RF)      : {f0/1e6:10.3f} MHz")
     print(f"  Fs                  : {fs/1e6:10.3f} MHz")
     print(f"  Bande transpondeur  : {band_bw/1e6:10.3f} MHz")
     print(
@@ -804,18 +837,19 @@ def print_summary(
     print()
     if carriers:
         print(
-            "  #    Fc (MHz)   B (MHz)   SNR (dB)   Support (MHz)          "
+            "  #    Fc RF (MHz)   B (MHz)   SNR (dB)   Support RF (MHz)       "
             "Marge CFAR (dB)"
         )
-        print("-" * 82)
+        print("-" * 84)
         for carrier in carriers:
             lo, hi = carrier["occupied_band_hz"]
+            fc_rf = carrier.get("center_freq_rf_hz", carrier["center_freq_hz"] + f0)
             print(
                 f"{carrier['id']:3d} "
-                f"{carrier['center_freq_hz']/1e6:10.4f} "
+                f"{fc_rf/1e6:12.4f} "
                 f"{carrier['bandwidth_hz']/1e6:9.4f} "
                 f"{carrier['snr_db']:10.2f}   "
-                f"[{lo/1e6:8.4f}, {hi/1e6:8.4f}] "
+                f"[{(lo+f0)/1e6:8.4f}, {(hi+f0)/1e6:8.4f}] "
                 f"{carrier['cfar_margin_db']:12.2f}"
             )
     else:
@@ -832,13 +866,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Détection CFAR des porteuses d'un signal de transpondeur "
-            "satellite (signal.bin + signal_params.json)."
+            "satellite (signal.bin + acquisition.json)."
         )
     )
     parser.add_argument("--signal", default=DEFAULT_SIGNAL,
                         help=f"Fichier I/Q int16 entrelacé (défaut : {DEFAULT_SIGNAL})")
-    parser.add_argument("--params", default=DEFAULT_PARAMS,
-                        help=f"Fichier JSON des paramètres (défaut : {DEFAULT_PARAMS})")
+    parser.add_argument("--descriptor", default=None,
+                        help=(
+                            "Descripteur d'acquisition JSON (F0, Fs) "
+                            f"(défaut : {DEFAULT_DESCRIPTOR} si présent)."
+                        ))
+    parser.add_argument("--params", default=None,
+                        help=(
+                            "Ancien fichier signal_params.json de simulation "
+                            "(rétrocompatible ; priorité au descripteur)."
+                        ))
     parser.add_argument("--output", default=DEFAULT_OUTPUT,
                         help=f"Fichier JSON de sortie (défaut : {DEFAULT_OUTPUT})")
     parser.add_argument("--plot", default=DEFAULT_PLOT,
@@ -869,8 +911,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    params_path = args.descriptor or args.params
+    if params_path is None:
+        params_path = (
+            DEFAULT_DESCRIPTOR
+            if os.path.isfile(DEFAULT_DESCRIPTOR)
+            else DEFAULT_PARAMS
+        )
+
     try:
-        x, params = load_signal(args.signal, args.params)
+        x, params = load_signal(args.signal, params_path)
         f, psd, psd_meta = compute_psd(x, float(params["sample_rate_hz"]), args.nperseg)
 
         cfar_window = (
@@ -897,7 +947,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             params=params,
             psd_meta=psd_meta,
             signal_path=args.signal,
-            params_path=args.params,
+            params_path=params_path,
         )
         plot_detection(
             info=info,

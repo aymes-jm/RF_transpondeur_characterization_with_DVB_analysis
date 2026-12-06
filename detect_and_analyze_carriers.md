@@ -27,14 +27,20 @@ Génére le script python "transponder.py" qui crée un signal complexe simulant
 - Le plancher de bruit du transpondeur peut présenter de 1 à 4 ondulations comprises entre 0.5 et 3 dB.
 
 Génère le fichier "signal.bin" contenant les données IQ du signal codées en entiers signés 16 bits little endian.
-Génère le fichier "signal_params.json" contenant les paramètres de simulation.
+Génère le fichier "acquisition.json" décrivant les conditions d'acquisition, indépendamment du simulateur :
+- "f0_hz" : fréquence centrale RF, fixée à 0 pour le simulateur (signal en bande de base) ;
+- "sample_rate_hz" : fréquence d'échantillonnage Fs, fixée à 40 Msps par défaut.
+
+Ce descripteur est le format commun avec un enregistrement réel issu d'un numériseur RF (USRP, par exemple). Pour un signal réel, il suffit de fournir "signal.bin" et "acquisition.json".
+Génère aussi le fichier "signal_params.json" contenant les paramètres complets de la simulation.
 Affiche un spectre moyenné du signal généré.
 
 ## Etape 2 : détection des porteuses présentes dans le spectre
 Génère le script python "detect.py" qui détecte où, fréquentiellement, se trouvent les porteuses présentes dans le signal.
 
-- Le signal bruit IQ est récupérer dans le fichier "signal.bin".
-- Ses paramètres Fs et BW sont récupérés dans le fichier "signal_params.json".
+- Le signal bruit IQ est récupéré dans le fichier "signal.bin".
+- La fréquence centrale F0 et la fréquence d'échantillonnage Fs sont récupérées dans le descripteur "acquisition.json" (l'ancien "signal_params.json" reste accepté).
+- Fs dimensionne la PSD et la bande d'analyse ; F0 permet d'exprimer les fréquences en RF absolu (champ "center_freq_rf_hz", axes des figures, vignettes). Pour le simulateur, F0 = 0 et Fs = 40 Msps.
 
 Reconstruis le spectre du signal et utilise la méthode CFAR pour identifier le support fréquentiel des porteuses.
 Les paramètres à identifier sont :
@@ -104,14 +110,18 @@ sont repris des projets détecteurs.
 ## Etape 7 : synthèse spectrale et vignettes
 Génère le script "summarize.py" qui produit une figure de synthèse :
 spectre du transpondeur avec bandes colorées par porteuse, puis vignettes
-reliées par couleur donnant Fc, Rs, rolloff, modulation, constellation et,
-le cas échéant, toutes les caractéristiques DVB (norme, MODCOD ou rendement
-DVB-S, pilotes) regroupées sur une seule ligne.
+reliées par couleur donnant Fc (en RF absolu, via F0), Rs, rolloff,
+modulation, constellation et, le cas échéant, toutes les caractéristiques
+DVB (norme, MODCOD ou rendement DVB-S, pilotes) regroupées sur une seule
+ligne. Le sous-titre rappelle F0 et Fs utilisés.
 
 ## Etape 8 : orchestrateur
 Génère le script "orchestrator.py" qui enchaîne les sept étapes, tire une
 graine aléatoire au démarrage, journalise chaque étape et écrit un
-manifeste rejouable dans un répertoire de run isolé.
+manifeste rejouable dans un répertoire de run isolé. L'orchestrateur
+transmet le descripteur "acquisition.json" à la détection, à la
+canalisation et à la synthèse, puis suit ce fichier dans les sorties et le
+manifeste du run.
 
 Le module `analyze.py` estime Rs par le cyclospectre de `|y|^2`, `Re(y)^2`
 et `Im(y)^2`. Pour OQPSK, les raies I²/Q² sont fortes alors que celle de

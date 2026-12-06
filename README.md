@@ -50,6 +50,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 ## Sommaire
 
 - [Chaîne de traitement](#chaîne-de-traitement)
+- [Descripteur d'acquisition](#descripteur-dacquisition)
 - [Prérequis](#prérequis)
 - [Installation](#installation)
 - [Démarrage rapide](#démarrage-rapide)
@@ -68,7 +69,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 
 | Étape | Script | Rôle | Sorties principales |
 |:---:|---|---|---|
-| 1 | `transponder.py` | Simule un transpondeur de 40 MHz avec 10 à 30 porteuses, éventuellement DVB-S/S2/S2X | `signal.bin`, `signal_params.json`, `spectrum.png` |
+| 1 | `transponder.py` | Simule un transpondeur de 40 MHz avec 10 à 30 porteuses, éventuellement DVB-S/S2/S2X | `signal.bin`, `acquisition.json`, `signal_params.json`, `spectrum.png` |
 | 2 | `detect.py` | Détecte les supports fréquentiels par PSD de Welch + **CFAR** (OS-CFAR) | `carriers.json`, `detection.png` |
 | 3 | `channelize.py` | Filtre passe-bande chaque porteuse, la ramène en bande de base et la décime | `channels/carrier_XX.bin`, `channels.png` |
 | 4 | `analyze.py` | Mesure le rythme symbole, le roll-off et la modulation | `analysis.png`, `cyclospectrum.png` |
@@ -85,6 +86,45 @@ transponder.py → detect.py → channelize.py → analyze.py → demodulate.py
 
 ---
 
+## Descripteur d'acquisition
+
+Chaque enregistrement I/Q est accompagné d'un fichier `acquisition.json`
+qui décrit les conditions d'acquisition, indépendamment du simulateur :
+
+```json
+{
+  "descriptor": "acquisition",
+  "version": "1.0",
+  "f0_hz": 0.0,
+  "sample_rate_hz": 40000000.0,
+  "format": "int16_le",
+  "bandwidth_hz": 40000000.0,
+  "source": "simulation",
+  "signal_file": "signal.bin",
+  "n_samples": 4000000,
+  "scale": 0.635,
+  "full_scale": 32767.0
+}
+```
+
+- `f0_hz` : fréquence centrale RF de l'acquisition ; `0` pour le
+  simulateur (signal en bande de base) ;
+- `sample_rate_hz` : fréquence d'échantillonnage `Fs` ; `40 Msps` par
+  défaut pour le simulateur.
+
+Les étapes `detect.py`, `channelize.py` et `summarize.py` lisent ce
+descripteur en priorité ; l'ancien `signal_params.json` reste accepté pour
+la compatibilité. La détection utilise `Fs` pour la PSD et `F0` pour
+exprimer les fréquences en RF absolu (`center_freq_rf_hz`, axes des
+figures, vignettes). Pour un signal réel, il suffit donc de fournir
+`signal.bin` et `acquisition.json`.
+
+Pour un numériseur RF, les champs `f0_hz` et `sample_rate_hz` peuvent aussi
+être nommés `center_frequency_hz` et `fs_hz` ; `bandwidth_hz` est optionnel
+et vaut `Fs` par défaut.
+
+---
+
 ## Prérequis
 
 - **Python 3.9+**
@@ -93,8 +133,10 @@ transponder.py → detect.py → channelize.py → analyze.py → demodulate.py
   aussi **Numba** (Viterbi accéléré, repli Python pur sans Numba)
 
 Le projet a été testé avec Python 3.10/3.14, NumPy 2.x, SciPy 1.16 et
-Matplotlib 3.10. Aucun matériel radio n'est nécessaire : tout le signal est
-simulé.
+Matplotlib 3.10. Aucun matériel radio n'est nécessaire pour les runs de
+démonstration : tout le signal est simulé. Le pipeline accepte aussi un
+enregistrement réel (`signal.bin` + `acquisition.json`) issu d'un
+numériseur RF de type USRP.
 
 ---
 
@@ -311,8 +353,10 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | Option | Défaut | Description |
 |---|---|---|
 | `--duration` | `0.1` | Durée du signal (s) |
-| `--fs` | `50e6` | Fréquence d'échantillonnage (Hz) |
+| `--f0` | `0` | Fréquence centrale RF de l'acquisition (Hz) |
+| `--fs` | `40e6` | Fréquence d'échantillonnage (Hz), soit 40 Msps |
 | `--bandwidth` | `40e6` | Bande du transpondeur (Hz) |
+| `--descriptor` | `acquisition.json` | Descripteur d'acquisition (F0, Fs) |
 | `--carriers` | aléatoire | Nombre de porteuses (10 à 30) |
 | `--modulations` | toutes | Liste séparée par des virgules |
 | `--seed` | `1973` | Graine du générateur aléatoire |
@@ -333,13 +377,17 @@ bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20 ou
 
 ```bash
 python3 detect.py
+python3 detect.py --descriptor acquisition.json
 python3 detect.py --no-show --threshold-db 1.0
 ```
 
-La PSD est estimée par Welch, le plancher de bruit par un OS-CFAR, puis les
-maxima significatifs sont associés à un support fréquentiel. `carriers.json`
-reçoit `center_freq_hz`, `bandwidth_hz`, `occupied_band_hz`, `snr_db`,
-`peak_psd_db`, `noise_psd_db`, `cfar_margin_db`, etc.
+La PSD est estimée par Welch à partir de `Fs`, le plancher de bruit par un
+OS-CFAR, puis les maxima significatifs sont associés à un support
+fréquentiel. `carriers.json` reçoit `center_freq_hz`,
+`center_freq_rf_hz` (`F0 + center_freq_hz`), `bandwidth_hz`,
+`occupied_band_hz`, `snr_db`, `peak_psd_db`, `noise_psd_db`,
+`cfar_margin_db`, etc. Pour un signal réel, `--descriptor` remplace
+`--params` : seuls `F0` et `Fs` sont nécessaires.
 
 ### 3. Canalisation — `channelize.py`
 
@@ -421,7 +469,8 @@ sur une seule ligne).
 | Fichier | Format |
 |---|---|
 | `signal.bin` | I/Q entrelacés, entiers signés **int16 little-endian** (`I0, Q0, I1, Q1, …`) |
-| `signal_params.json` | Paramètres complets : `sample_rate_hz`, `duration_s`, porteuses simulées, échelle, plancher de bruit, bloc `dvb` |
+| `acquisition.json` | Descripteur d'acquisition : `f0_hz`, `sample_rate_hz`, format, échelle, nombre d'échantillons |
+| `signal_params.json` | Paramètres complets de la simulation : `sample_rate_hz`, `duration_s`, porteuses simulées, échelle, plancher de bruit, bloc `dvb` |
 
 ### Canaux par porteuse
 
@@ -452,6 +501,7 @@ Seules les porteuses effectivement décodées en DVB-S produisent un fichier.
 ```
 runs/run_YYYYMMDD_HHMMSS_seed<graine>/
 ├── signal.bin
+├── acquisition.json
 ├── signal_params.json
 ├── spectrum.png
 ├── carriers.json
@@ -536,6 +586,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ```
 .
 ├── transponder.py                # Étape 1 — simulation du transpondeur + DVB
+├── acquisition.py                # Descripteur d'acquisition (F0, Fs)
 ├── detect.py                     # Étape 2 — détection CFAR des porteuses
 ├── channelize.py                 # Étape 3 — filtrage et décimation
 ├── analyze.py                    # Étape 4 — Rs, roll-off, modulation
@@ -568,6 +619,10 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
 - Le second recours DVB-S ne s'applique qu'aux porteuses classées QPSK après
   `analyze.py`. Une confusion QPSK/OQPSK en amont peut donc empêcher le
   déclenchement du détecteur DVB-S.
+- Le format d'enregistrement pris en charge est I/Q entrelacé **int16
+  little-endian**. Le descripteur `acquisition.json` décrit F0 et Fs, mais
+  ne convertit pas encore les formats flottants ou les fichiers de
+  numériseur propriétaires.
 - La détection DVB-S est plus exigeante que DVB-S2/S2X : elle nécessite
   plusieurs paquets MPEG-TS consécutifs. Aux SNR faibles et aux rendements
   élevés (5/6, 7/8), ou sur les porteuses très courtes, elle peut échouer

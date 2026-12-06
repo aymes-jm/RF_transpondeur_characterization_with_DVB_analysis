@@ -10,8 +10,10 @@ pour chaque porteuse détectée.
 Le script :
 
   1. lit ``carriers.json`` ;
-  2. reconstruit le spectre global à partir de ``signal.bin`` et
-     ``signal_params.json`` (PSD de Welch) ;
+  2. reconstruit le spectre global à partir de ``signal.bin`` et du
+     descripteur d'acquisition ``acquisition.json`` (ou de l'ancien
+     ``signal_params.json``) ; la PSD de Welch est exprimée en RF absolu
+     via ``F0`` ;
   3. trace le spectre avec, pour chaque porteuse, son support fréquentiel
      coloré et une étiquette ``#id`` ; le plancher de bruit estimé par
      ``detect.py`` est superposé en **pointillés** (médiane et ondulation) ;
@@ -49,6 +51,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.signal import welch
+
+from acquisition import DEFAULT_DESCRIPTOR, load_acquisition
 
 try:
     from transponder import constellation_points
@@ -117,10 +121,12 @@ def load_spectrum(
     signal_path: Optional[str] = None,
     params_path: Optional[str] = None,
     nperseg: Optional[int] = None,
-) -> Tuple[np.ndarray, np.ndarray, float, float, str, str]:
+) -> Tuple[np.ndarray, np.ndarray, float, float, str, str, float]:
     """Reconstruit la PSD globale du transpondeur.
 
-    Retourne ``(f_mhz, psd_db, fs, bandwidth_hz, signal_path, params_path)``.
+    Retourne ``(f_mhz, psd_db, fs, bandwidth_hz, signal_path, params_path,
+    f0_hz)``.  ``f_mhz`` reste exprimé en bande de base ; l'appelant ajoute
+    ``f0_hz`` pour un affichage RF absolu.
     """
     source = data.get("source", {})
     if signal_path is None:
@@ -132,7 +138,7 @@ def load_spectrum(
 
     if params_path is None:
         params_path = _resolve_path(
-            base_dir, source.get("params_file", "signal_params.json")
+            base_dir, source.get("params_file", DEFAULT_DESCRIPTOR)
         )
     else:
         params_path = _resolve_path(base_dir, params_path)
@@ -142,15 +148,15 @@ def load_spectrum(
     if not params_path or not os.path.isfile(params_path):
         raise FileNotFoundError(f"Fichier de paramètres introuvable : {params_path}")
 
-    with open(params_path, "r", encoding="utf-8") as fh:
-        params = json.load(fh)
+    params = load_acquisition(params_path)
 
     fs = float(params["sample_rate_hz"])
+    f0_hz = float(params.get("f0_hz", 0.0))
     bandwidth = float(params["transponder"]["bandwidth_hz"])
     output = params.get("output", {})
     scale = float(output.get("scale", output.get("full_scale", 32767.0)))
     if scale <= 0.0:
-        raise ValueError("Facteur d'échelle invalide dans signal_params.json.")
+        raise ValueError("Facteur d'échelle invalide dans le descripteur.")
 
     iq = np.fromfile(signal_path, dtype="<i2")
     if iq.size == 0 or iq.size % 2:
@@ -184,7 +190,7 @@ def load_spectrum(
     f_mhz = f[in_band] / 1e6
     psd_db = 10.0 * np.log10(psd[in_band])
 
-    return f_mhz, psd_db, fs, bandwidth, signal_path, params_path
+    return f_mhz, psd_db, fs, bandwidth, signal_path, params_path, f0_hz
 
 
 # ---------------------------------------------------------------------------
@@ -336,13 +342,19 @@ def build_summary_figure(
     carriers = list(data.get("carriers", []))
     carriers.sort(key=lambda c: float(c.get("center_freq_hz", 0.0)))
 
-    f_mhz, psd_db, fs, bandwidth, signal_used, params_used = load_spectrum(
+    f_mhz, psd_db, fs, bandwidth, signal_used, params_used, f0_hz = load_spectrum(
         data=data,
         base_dir=base_dir,
         signal_path=signal_path,
         params_path=params_path,
         nperseg=nperseg,
     )
+    f0_mhz = f0_hz / 1e6
+    # La PSD et la courbe de plancher sérialisée restent en bande de base ;
+    # on décale l'affichage vers les fréquences RF absolues (F0 = 0 pour le
+    # simulateur).
+    f_base_mhz = f_mhz
+    f_mhz = f_mhz + f0_mhz
 
     n = len(carriers)
     ncols_cards = min(n, 4 if n <= 12 else 5) if n > 0 else 1
@@ -363,15 +375,22 @@ def build_summary_figure(
 
     # --- Panneau spectre -------------------------------------------------
     ax_spec.plot(f_mhz, psd_db, color="#334155", lw=0.85, label="PSD Welch")
-    ax_spec.set_xlim(-bw_mhz / 2.0 * 1.02, bw_mhz / 2.0 * 1.02)
+    ax_spec.set_xlim(
+        f0_mhz - bw_mhz / 2.0 * 1.02,
+        f0_mhz + bw_mhz / 2.0 * 1.02,
+    )
     p_lo = float(np.percentile(psd_db, 1.0) - 5.0)
     p_hi = float(np.max(psd_db) + 7.0)
     ax_spec.set_ylim(p_lo, p_hi)
 
     # Courbe du plancher de bruit estimé (suit les ondulations du plancher).
-    nf_f_mhz, nf_level_db = _noise_floor_curve(data, f_mhz, psd_db)
+    # On lui passe la grille en bande de base, puis on décale à l'affichage.
+    nf_f_mhz, nf_level_db = _noise_floor_curve(data, f_base_mhz, psd_db)
 
-    ax_spec.set_xlabel("Fréquence (MHz)", fontsize=10)
+    ax_spec.set_xlabel(
+        "Fréquence RF (MHz)" if f0_hz != 0.0 else "Fréquence (MHz)",
+        fontsize=10,
+    )
     ax_spec.set_ylabel("Densité spectrale (dB/Hz)", fontsize=10)
     ax_spec.grid(alpha=0.25)
     ax_spec.tick_params(labelsize=9)
@@ -382,8 +401,8 @@ def build_summary_figure(
         fontweight="bold",
         pad=8,
     )
-    ax_spec.axvline(-bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
-    ax_spec.axvline(bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
+    ax_spec.axvline(f0_mhz - bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
+    ax_spec.axvline(f0_mhz + bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
 
     for k, carrier in enumerate(carriers):
         color = colors[k % len(colors)]
@@ -397,8 +416,8 @@ def build_summary_figure(
             lo, hi = float(occupied[0]), float(occupied[1])
         else:
             lo, hi = fc - bw_carrier / 2.0, fc + bw_carrier / 2.0
-        lo_mhz, hi_mhz = lo / 1e6, hi / 1e6
-        fc_mhz = fc / 1e6
+        lo_mhz, hi_mhz = (lo + f0_hz) / 1e6, (hi + f0_hz) / 1e6
+        fc_mhz = (fc + f0_hz) / 1e6
 
         ax_spec.axvspan(lo_mhz, hi_mhz, color=color, alpha=0.14, lw=0)
         ax_spec.axvline(fc_mhz, color=color, lw=1.0, alpha=0.95)
@@ -422,7 +441,7 @@ def build_summary_figure(
 
     if nf_f_mhz is not None and nf_level_db is not None:
         ax_spec.plot(
-            nf_f_mhz,
+            nf_f_mhz + f0_mhz,
             nf_level_db,
             color="#111827",
             lw=1.35,
@@ -445,6 +464,7 @@ def build_summary_figure(
     fig.text(
         0.5, 0.952,
         f"Source : {os.path.basename(signal_used)}  ·  "
+        f"F0 = {f0_hz/1e6:.3f} MHz  ·  Fs = {fs/1e6:.3f} MHz  ·  "
         f"{n} porteuse(s)  ·  "
         "les couleurs relient chaque support du spectre à sa vignette",
         ha="center", va="top",
@@ -478,7 +498,13 @@ def build_summary_figure(
 
         color = colors[k % len(colors)]
         cid = int(carrier.get("id", k))
-        fc = _finite(carrier.get("center_freq_hz"))
+        # La vignette affiche la fréquence RF absolue : on privilégie
+        # ``center_freq_rf_hz`` (écrit par detect.py) et on retombe sur
+        # l'offset bande de base + F0 pour les anciens carriers.json.
+        fc = _finite(carrier.get("center_freq_rf_hz"))
+        if fc is None:
+            fc_baseband = _finite(carrier.get("center_freq_hz"))
+            fc = None if fc_baseband is None else fc_baseband + f0_hz
         modulation = carrier.get("measured_modulation") or "?"
         modulation = str(modulation)
         rs = _finite(carrier.get("measured_symbol_rate_hz"))
@@ -660,7 +686,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--signal", default=None,
                         help="Fichier signal global (défaut : source de carriers.json)")
     parser.add_argument("--params", default=None,
-                        help="Fichier signal_params.json (défaut : source de carriers.json)")
+                        help=(
+                            "Descripteur d'acquisition (F0, Fs) ou ancien "
+                            "signal_params.json "
+                            "(défaut : source de carriers.json)"
+                        ))
     parser.add_argument("--output", default=DEFAULT_OUTPUT,
                         help=f"Image de sortie (défaut : {DEFAULT_OUTPUT})")
     parser.add_argument("--nperseg", type=int, default=None,

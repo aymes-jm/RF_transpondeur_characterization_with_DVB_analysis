@@ -66,7 +66,8 @@ VERSION = "1.0"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_DURATION = 0.1
-DEFAULT_FS = 50.0e6
+DEFAULT_F0 = 0.0
+DEFAULT_FS = 40.0e6
 DEFAULT_BANDWIDTH = 40.0e6
 
 MIN_CARRIERS = 10
@@ -78,6 +79,7 @@ MANIFEST_NAME = "orchestrator_run.json"
 # Fichiers/dossiers générés par le pipeline, utilisés par --clean.
 GENERATED_PATHS = [
     "signal.bin",
+    "acquisition.json",
     "signal_params.json",
     "spectrum.png",
     "carriers.json",
@@ -97,6 +99,7 @@ GENERATED_PATHS = [
 # Sorties principales attendues à la fin.
 REQUIRED_OUTPUTS = [
     "signal.bin",
+    "acquisition.json",
     "signal_params.json",
     "carriers.json",
     "summary.png",
@@ -227,11 +230,13 @@ def build_commands(
     """Retourne la liste ``(nom, script, description, arguments)``."""
     sim_args = [
         "--duration", f"{duration:g}",
+        "--f0", f"{DEFAULT_F0:g}",
         "--fs", f"{fs:g}",
         "--bandwidth", f"{bandwidth:g}",
         "--seed", str(seed),
         "--output", "signal.bin",
         "--json", "signal_params.json",
+        "--descriptor", "acquisition.json",
         "--spectrum", "spectrum.png",
         "--no-show",
     ]
@@ -248,7 +253,7 @@ def build_commands(
 
     detect_args = [
         "--signal", "signal.bin",
-        "--params", "signal_params.json",
+        "--descriptor", "acquisition.json",
         "--output", "carriers.json",
         "--plot", "detection.png",
         "--no-show",
@@ -257,7 +262,7 @@ def build_commands(
     channelize_args = [
         "--carriers", "carriers.json",
         "--signal", "signal.bin",
-        "--params", "signal_params.json",
+        "--params", "acquisition.json",
         "--outdir", "channels",
         "--plot", "channels.png",
     ]
@@ -283,7 +288,7 @@ def build_commands(
     summarize_args = [
         "--carriers", "carriers.json",
         "--signal", "signal.bin",
-        "--params", "signal_params.json",
+        "--params", "acquisition.json",
         "--output", "summary.png",
     ]
     if not show:
@@ -510,8 +515,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.fs <= 0.0 or args.bandwidth <= 0.0:
         print("[erreur] --fs et --bandwidth doivent être positifs.", file=sys.stderr)
         return 2
-    if args.fs <= args.bandwidth:
-        print("[erreur] --fs doit être supérieur à --bandwidth.", file=sys.stderr)
+    if args.fs < args.bandwidth:
+        print(
+            "[erreur] --fs doit être supérieur ou égal à --bandwidth.",
+            file=sys.stderr,
+        )
         return 2
     if args.carriers is not None and not (MIN_CARRIERS <= args.carriers <= MAX_CARRIERS):
         print(
@@ -698,6 +706,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 params = _read_json(os.path.join(workdir, "signal_params.json"))
                 if params:
                     manifest["parameters"]["n_carriers_simulated"] = params.get("n_carriers")
+                acquisition = _read_json(
+                    os.path.join(workdir, "acquisition.json")
+                )
+                if acquisition:
+                    manifest["parameters"]["f0_hz"] = acquisition.get("f0_hz")
+                    manifest["parameters"]["sample_rate_hz"] = acquisition.get(
+                        "sample_rate_hz"
+                    )
 
             # Après la détection, récupère le nombre détecté.
             if name == "detect" and rc == 0:
@@ -793,6 +809,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     n_s2 = manifest["parameters"].get("n_dvb_s2")
     n_s2x = manifest["parameters"].get("n_dvb_s2x")
     n_ts = manifest["parameters"].get("n_ts_written")
+    f0_hz = manifest["parameters"].get("f0_hz")
+    fs_hz = manifest["parameters"].get("sample_rate_hz")
 
     log_line("")
     log_line("=" * 78)
@@ -802,6 +820,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         log_line(f"[orchestrator] Pipeline terminé en échec (code {error_code}).")
     log_line(f"  Graine              : {seed} ({seed_source})")
     log_line(f"  Durée totale        : {total_elapsed:.1f} s")
+    if f0_hz is not None:
+        log_line(f"  F0 (centre RF)      : {f0_hz/1e6:.3f} MHz")
+    if fs_hz is not None:
+        log_line(f"  Fs acquisition      : {fs_hz/1e6:.3f} MHz")
     log_line(f"  Porteuses simulées  : {n_sim if n_sim is not None else '?'}")
     log_line(f"  Porteuses détectées : {n_det if n_det is not None else '?'}")
     log_line(f"  Analysées           : {n_ana if n_ana is not None else '?'}")

@@ -15,6 +15,7 @@ symbols/
 *.bin
 *_extrait.ts
 carriers.json
+acquisition.json
 signal_params.json
 orchestrator_run.json
 

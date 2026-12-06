@@ -48,6 +48,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.fft import fft, fftfreq, fftshift, ifft
 
+from acquisition import load_acquisition
+
 try:  # scipy >= 1.4
     from scipy.fft import next_fast_len
 except Exception:  # pragma: no cover
@@ -620,7 +622,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--signal", default=None,
                         help="Fichier signal global (défaut : celui de carriers.json)")
     parser.add_argument("--params", default=None,
-                        help="Fichier signal_params.json pour l'échelle (défaut : celui de carriers.json)")
+                        help=(
+                            "Descripteur d'acquisition (F0, Fs) ou ancien "
+                            "signal_params.json pour l'échelle "
+                            "(défaut : celui de carriers.json)"
+                        ))
     parser.add_argument("--outdir", default=None,
                         help=f"Répertoire des IQ par porteuse (défaut : {DEFAULT_OUTDIR})")
     parser.add_argument("--oversampling", type=float, default=DEFAULT_OVERSAMPLING,
@@ -662,8 +668,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             base_dir, args.params if args.params else source.get("params_file")
         )
         if input_scale is None and params_path and os.path.isfile(params_path):
-            with open(params_path, "r", encoding="utf-8") as fh:
-                params = json.load(fh)
+            params = load_acquisition(params_path)
             output = params.get("output", {})
             input_scale = output.get("scale", output.get("full_scale"))
         if input_scale is None:

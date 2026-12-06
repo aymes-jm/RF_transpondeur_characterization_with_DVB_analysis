@@ -38,6 +38,9 @@ Sorties
 -------
   * signal.bin          : données I/Q entrelacées, entiers signés 16 bits
                           little-endian (I0, Q0, I1, Q1, ...) ;
+  * acquisition.json    : descripteur d'acquisition (``f0_hz`` et
+                          ``sample_rate_hz``) lisible par les étapes
+                          d'analyse, y compris pour de vrais signaux ;
   * signal_params.json  : paramètres complets de la simulation ;
   * spectrum.png        : spectre moyenné du signal généré (également affiché).
 
@@ -66,6 +69,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 from scipy.signal import resample_poly, upfirdn, welch
 
+from acquisition import (
+    DEFAULT_DESCRIPTOR,
+    build_descriptor,
+    save_descriptor,
+)
 from dvb_tables import S2_MODCOD_TABLE, S2X_MODCOD_TABLE
 
 # ---------------------------------------------------------------------------
@@ -75,7 +83,8 @@ from dvb_tables import S2_MODCOD_TABLE, S2X_MODCOD_TABLE
 VERSION = "1.0"
 
 DEFAULT_DURATION = 0.1          # s
-DEFAULT_FS = 50.0e6             # Hz (marge de garde autour des 40 MHz)
+DEFAULT_F0 = 0.0                # Hz (signal simulé en bande de base)
+DEFAULT_FS = 40.0e6             # Hz (acquisition type USRP, 40 Msps)
 DEFAULT_BANDWIDTH = 40.0e6      # Hz
 MIN_CARRIERS = 10
 MAX_CARRIERS = 30
@@ -851,8 +860,13 @@ def simulate_transponder(
     dvb_share: float = DEFAULT_DVB_SHARE,
     dvb_standards: Sequence[str] = DVB_STANDARDS,
     qpsk_mode: str = DEFAULT_QPSK_MODE,
+    f0: float = DEFAULT_F0,
 ) -> Tuple[np.ndarray, Dict[str, Any], np.ndarray]:
     """Simule le signal complexe du transpondeur.
+
+    Le signal est produit en bande de base ; ``f0`` est la fréquence
+    centrale RF reportée dans le descripteur d'acquisition, à destination
+    des étapes d'analyse.
 
     Retourne ``(signal, parametres, iq)`` où ``signal`` est le signal
     complexe en virgule flottante, ``parametres`` un dictionnaire
@@ -861,10 +875,10 @@ def simulate_transponder(
     """
     if duration <= 0.0:
         raise ValueError("La durée doit être positive.")
-    if fs <= band_bw:
+    if fs < band_bw:
         raise ValueError(
-            "La fréquence d'échantillonnage doit être supérieure à la "
-            "bande du transpondeur (marge de garde nécessaire)."
+            "La fréquence d'échantillonnage doit être au moins égale à la "
+            "bande du transpondeur (Fs >= BW)."
         )
 
     qpsk_mode = str(qpsk_mode).lower()
@@ -975,6 +989,7 @@ def simulate_transponder(
         "version": VERSION,
         "seed": seed,
         "duration_s": duration,
+        "f0_hz": float(f0),
         "sample_rate_hz": fs,
         "n_samples": n_samples,
         "transponder": {
@@ -1151,6 +1166,7 @@ def print_summary(params: Dict[str, Any]) -> None:
     print("Transpondeur simulé")
     print("-------------------")
     print(f"  Durée            : {params['duration_s'] * 1e3:.3f} ms")
+    print(f"  F0 (centre RF)   : {params.get('f0_hz', 0.0) / 1e6:.3f} MHz")
     print(f"  Fs               : {params['sample_rate_hz'] / 1e6:.3f} MHz")
     print(f"  Bande            : "
           f"{params['transponder']['bandwidth_hz'] / 1e6:.3f} MHz")
@@ -1196,6 +1212,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--duration", type=float, default=DEFAULT_DURATION,
         help=f"Durée du signal en secondes (défaut : {DEFAULT_DURATION})."
+    )
+    parser.add_argument(
+        "--f0", type=float, default=DEFAULT_F0,
+        help=(
+            "Fréquence centrale RF de l'acquisition en Hz "
+            f"(défaut : {DEFAULT_F0:.0f}, signal en bande de base)."
+        )
     )
     parser.add_argument(
         "--fs", type=float, default=DEFAULT_FS,
@@ -1254,6 +1277,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Fichier JSON des paramètres (défaut : signal_params.json)."
     )
     parser.add_argument(
+        "--descriptor", type=str, default=DEFAULT_DESCRIPTOR,
+        help=(
+            "Descripteur d'acquisition JSON, avec F0 et Fs "
+            f"(défaut : {DEFAULT_DESCRIPTOR})."
+        )
+    )
+    parser.add_argument(
         "--spectrum", type=str, default="spectrum.png",
         help="Fichier PNG du spectre (défaut : spectrum.png)."
     )
@@ -1310,12 +1340,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         dvb_share=args.dvb_share,
         dvb_standards=dvb_standards,
         qpsk_mode=args.qpsk_mode,
+        f0=args.f0,
     )
 
-    print(f"[2/3] Écriture de {args.output} et {args.json}...")
+    print(f"[2/3] Écriture de {args.output}, {args.json} et {args.descriptor}...")
     save_iq_int16(args.output, iq)
     params["output"]["file"] = args.output
     save_json(args.json, params)
+
+    # Descripteur d'acquisition minimal : il ne dépend pas du simulateur et
+    # pourra être fourni tel quel pour un enregistrement issu d'un USRP.
+    descriptor = build_descriptor(
+        f0_hz=args.f0,
+        sample_rate_hz=args.fs,
+        signal_file=args.output,
+        format=params["output"]["format"],
+        n_samples=params["n_samples"],
+        scale=params["output"]["scale"],
+        full_scale=params["output"]["full_scale"],
+        bandwidth_hz=args.bandwidth,
+        source="simulation",
+    )
+    save_descriptor(args.descriptor, descriptor)
 
     print("[3/3] Calcul du spectre moyenné...")
     plot_averaged_spectrum(
@@ -1326,7 +1372,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     print_summary(params)
-    print(f"Fichiers générés : {args.output}, {args.json}, {args.spectrum}")
+    print(
+        f"Fichiers générés : {args.output}, {args.json}, "
+        f"{args.descriptor}, {args.spectrum}"
+    )
     return 0
 
 

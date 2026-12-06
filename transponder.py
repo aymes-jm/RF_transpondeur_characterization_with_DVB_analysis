@@ -1627,26 +1627,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     print("[1/3] Simulation du transpondeur...")
-    x, params, iq = simulate_transponder(
-        duration=args.duration,
-        fs=args.fs,
-        band_bw=args.bandwidth,
-        n_carriers=args.carriers,
-        seed=args.seed,
-        modulations=modulations,
-        dvb_share=args.dvb_share,
-        dvb_standards=dvb_standards,
-        qpsk_mode=args.qpsk_mode,
-        f0=args.f0,
-        iq_format=args.iq_format,
-        peak_fraction=args.peak_fraction,
-        min_symbol_rate_kbaud=args.min_symbol_rate_kbaud,
-        max_symbol_rate_kbaud=args.max_symbol_rate_kbaud,
-        min_carriers=args.carriers_min,
-        max_carriers=args.carriers_max,
-        snr_min_db=args.snr_min_db,
-        snr_max_db=args.snr_max_db,
-    )
+    try:
+        x, params, iq = simulate_transponder(
+            duration=args.duration,
+            fs=args.fs,
+            band_bw=args.bandwidth,
+            n_carriers=args.carriers,
+            seed=args.seed,
+            modulations=modulations,
+            dvb_share=args.dvb_share,
+            dvb_standards=dvb_standards,
+            qpsk_mode=args.qpsk_mode,
+            f0=args.f0,
+            iq_format=args.iq_format,
+            peak_fraction=args.peak_fraction,
+            min_symbol_rate_kbaud=args.min_symbol_rate_kbaud,
+            max_symbol_rate_kbaud=args.max_symbol_rate_kbaud,
+            min_carriers=args.carriers_min,
+            max_carriers=args.carriers_max,
+            snr_min_db=args.snr_min_db,
+            snr_max_db=args.snr_max_db,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"[erreur] {exc}", file=sys.stderr)
+        return 1
 
     print(f"[2/3] Écriture de {args.output}, {args.json} et {args.descriptor}...")
     save_iq(args.output, iq)

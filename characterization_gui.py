@@ -30,6 +30,7 @@ Exemple
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import queue
@@ -48,8 +49,15 @@ import matplotlib
 
 matplotlib.use("TkAgg")
 from matplotlib import colormaps
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 from matplotlib.figure import Figure
+
+try:  # Pillow est une dépendance de matplotlib ; repli sans vignettes.
+    from PIL import Image, ImageTk
+except Exception:  # pragma: no cover - environnement sans Pillow
+    Image = None  # type: ignore[assignment]
+    ImageTk = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -77,6 +85,8 @@ from transponder import (
     MAX_CARRIERS,
     ABSOLUTE_MIN_CARRIERS,
     ABSOLUTE_MAX_CARRIERS,
+    DVB_STANDARDS,
+    MODULATIONS,
     QPSK_MODES,
     constellation_points,
 )
@@ -142,6 +152,54 @@ def _script(name: str) -> str:
 def _g(value: float) -> str:
     """Formate un nombre pour argparse (notation compacte)."""
     return f"{float(value):g}"
+
+
+def _normalize_modulations(raw: str) -> str:
+    """Valide la liste de modulations saisie dans la GUI.
+
+    Accepte les séparateurs virgule ou point-virgule et la forme
+    ``16-QAM``.  Lève ``ValueError`` avec la liste des valeurs possibles
+    si un jeton est inconnu, pour éviter un échec de ``transponder.py``
+    après création du répertoire de run.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    tokens = [
+        token.strip().upper().replace("-", "")
+        for token in text.replace(";", ",").split(",")
+        if token.strip()
+    ]
+    unknown = [token for token in tokens if token not in MODULATIONS]
+    if not tokens or unknown:
+        raise ValueError(
+            "Modulations inconnues : "
+            + ", ".join(unknown or [text])
+            + ". Valeurs possibles : "
+            + ", ".join(MODULATIONS)
+            + "."
+        )
+    return ",".join(tokens)
+
+
+def _normalize_dvb_standards(raw: str) -> str:
+    """Valide les normes DVB-S2/S2X saisies dans la GUI."""
+    text = str(raw or "").strip()
+    tokens = [
+        token.strip().upper().replace("DVB-", "")
+        for token in text.replace(";", ",").split(",")
+        if token.strip()
+    ]
+    unknown = [token for token in tokens if token not in DVB_STANDARDS]
+    if not tokens or unknown:
+        raise ValueError(
+            "Normes DVB invalides : "
+            + (", ".join(unknown) if unknown else "(aucune)")
+            + ". Valeurs possibles : "
+            + ", ".join(DVB_STANDARDS)
+            + "."
+        )
+    return ",".join(tokens)
 
 
 def _read_json(path: str) -> Dict[str, Any]:
@@ -759,7 +817,9 @@ class ParameterPanel(ttk.Frame):
                 raise ValueError(
                     "Le SNR min doit être inférieur ou égal au SNR max."
                 )
-            params["modulations"] = self._str("sim_modulations")
+            params["modulations"] = _normalize_modulations(
+                self._str("sim_modulations")
+            )
             params["random_seed"] = self._bool("sim_random_seed")
             params["seed"] = self._int("sim_seed", "Graine", lo=0)
             if params["random_seed"]:
@@ -767,7 +827,9 @@ class ParameterPanel(ttk.Frame):
             params["dvb_share"] = self._float(
                 "sim_dvb_share", "Part DVB", lo=0.0, hi=1.0
             )
-            params["dvb_standards"] = self._str("sim_dvb_standards")
+            params["dvb_standards"] = _normalize_dvb_standards(
+                self._str("sim_dvb_standards")
+            )
             params["qpsk_mode"] = self._str("sim_qpsk_mode")
             params["format"] = self._str("sim_format")
             params["peak_fraction"] = self._float(
@@ -1237,8 +1299,9 @@ class ConstellationView(ttk.Frame):
         self._data: Dict[str, Any] = {"carriers": []}
         self._carriers: List[Dict[str, Any]] = []
         self._selected_carrier_id: Optional[int] = None
-        self._axes_by_id: Dict[Any, int] = {}
-        self._subplot_positions: Dict[int, Tuple[int, int]] = {}
+        self._tiles: Dict[int, tk.Widget] = {}
+        self._tile_positions: Dict[int, Tuple[int, int]] = {}
+        self._image_cache: Dict[int, Any] = {}
         self._symbol_cache: Dict[int, np.ndarray] = {}
         self._nrows = 1
         self._ncols = 1
@@ -1283,21 +1346,17 @@ class ConstellationView(ttk.Frame):
         vbar.grid(row=0, column=1, sticky="ns")
         hbar.grid(row=1, column=0, sticky="ew")
 
-        self.figure = Figure(
-            figsize=(10.0, 6.0), dpi=100, facecolor="white"
-        )
-        self.canvas = FigureCanvasTkAgg(
-            self.figure, master=self._viewport
-        )
-        self.canvas.mpl_connect("button_press_event", self._on_click)
-        self._canvas_widget = self.canvas.get_tk_widget()
-        self._canvas_widget.configure(highlightthickness=0)
+        # Les vignettes sont des images PIL/Tk placées dans une grille
+        # ttk.Frame.  Cela évite tout redimensionnement du canevas
+        # matplotlib qui coupait les dernières colonnes sur les écrans
+        # HiDPI.
+        self._grid = ttk.Frame(self._viewport)
         self._window_id = self._viewport.create_window(
-            (0, 0), window=self._canvas_widget, anchor="nw"
+            (0, 0), window=self._grid, anchor="nw"
         )
-        self._canvas_widget.bind(
-            "<Configure>", self._on_canvas_configure
-        )
+        self._grid.bind("<Configure>", self._on_grid_configure)
+        self._bind_wheel(self._viewport)
+        self._bind_wheel(self._grid)
         self.show_placeholder(
             "Les constellations apparaîtront après la démodulation."
         )
@@ -1311,49 +1370,60 @@ class ConstellationView(ttk.Frame):
         self._data = {"carriers": []}
         self._carriers = []
         self._selected_carrier_id = None
-        self._axes_by_id = {}
-        self._subplot_positions = {}
+        self._tiles = {}
+        self._tile_positions = {}
+        self._image_cache = {}
         self._symbol_cache = {}
         self.status_var.set("Aucune constellation disponible.")
         self.show_placeholder("En attente de la démodulation…")
 
-    def _on_canvas_configure(self, _event: Any = None) -> None:
+    # -- défilement ------------------------------------------------------
+
+    def _bind_wheel(self, widget: tk.Misc) -> None:
+        widget.bind("<MouseWheel>", self._on_mousewheel, add="+")
+        widget.bind("<Button-4>", self._on_wheel_linux, add="+")
+        widget.bind("<Button-5>", self._on_wheel_linux, add="+")
+        widget.bind("<Shift-MouseWheel>", self._on_hwheel, add="+")
+
+    def _on_mousewheel(self, event: Any) -> None:
+        step = -1 if event.delta > 0 else 1
+        self._viewport.yview_scroll(step, "units")
+
+    def _on_wheel_linux(self, event: Any) -> None:
+        step = -1 if event.num == 4 else 1
+        self._viewport.yview_scroll(step, "units")
+
+    def _on_hwheel(self, event: Any) -> None:
+        step = -1 if event.delta > 0 else 1
+        self._viewport.xview_scroll(step, "units")
+        return "break"
+
+    def _on_grid_configure(self, _event: Any = None) -> None:
         self._viewport.configure(scrollregion=self._viewport.bbox("all"))
 
-    def _set_figure_size(self, width_in: float, height_in: float) -> None:
-        self.figure.set_size_inches(width_in, height_in)
-        width_px = max(1, int(width_in * self.figure.dpi))
-        height_px = max(1, int(height_in * self.figure.dpi))
-        self._canvas_widget.configure(width=width_px, height=height_px)
-        # L'élément canvas doit lui aussi être dimensionné explicitement :
-        # sinon il conserve la taille demandée à la création (10 × 6 pouces)
-        # et coupe les colonnes situées au-delà.
-        self._viewport.itemconfigure(
-            self._window_id, width=width_px, height=height_px
-        )
-        self._viewport.configure(
-            scrollregion=(0, 0, width_px, height_px)
-        )
+    def _clear_grid(self) -> None:
+        for child in self._grid.winfo_children():
+            child.destroy()
+        self._tiles = {}
+        self._tile_positions = {}
 
     def show_placeholder(self, text: str) -> None:
-        self.figure.clear()
-        ax = self.figure.add_subplot(111)
-        ax.axis("off")
-        ax.text(
-            0.5, 0.5, text,
-            ha="center", va="center", fontsize=12, color="#6b7280",
-            transform=ax.transAxes,
-        )
-        self._set_figure_size(10.0, 6.0)
-        self.canvas.draw_idle()
+        self._clear_grid()
+        ttk.Label(
+            self._grid, text=text, foreground="#6b7280", padding=28,
+        ).grid(row=0, column=0, sticky="nw")
+        self._grid.update_idletasks()
+        self._on_grid_configure()
 
     def update_run(
         self, run_dir: Optional[str], data: Dict[str, Any]
     ) -> None:
-        if run_dir != self._run_dir:
+        new_data = data or {"carriers": []}
+        if run_dir != self._run_dir or new_data != self._data:
             self._symbol_cache = {}
+            self._image_cache = {}
         self._run_dir = run_dir
-        self._data = data or {"carriers": []}
+        self._data = new_data
 
         previous_id = self._selected_carrier_id
         carriers = list(self._data.get("carriers", []))
@@ -1397,15 +1467,15 @@ class ConstellationView(ttk.Frame):
             if self._selected_carrier_id is None:
                 return
             self._selected_carrier_id = None
-            self._plot_all()
+            self._update_selection_styles()
             return
         try:
             cid = int(carrier_id)
         except (TypeError, ValueError):
             return
         self._selected_carrier_id = cid
-        if self._axes_by_id:
-            self._plot_all()
+        if self._tiles:
+            self._update_selection_styles()
             self._scroll_to(cid)
 
     def select_carrier(self, carrier_id: Optional[int]) -> None:
@@ -1417,12 +1487,7 @@ class ConstellationView(ttk.Frame):
         else:
             self._plot_all()
 
-    def _on_click(self, event: Any) -> None:
-        if event.inaxes is None:
-            return
-        carrier_id = self._axes_by_id.get(event.inaxes)
-        if carrier_id is None:
-            return
+    def _on_tile_click(self, carrier_id: int) -> None:
         if self.on_carrier_selected is not None:
             self.on_carrier_selected(int(carrier_id))
         else:
@@ -1469,46 +1534,94 @@ class ConstellationView(ttk.Frame):
             self.show_placeholder("Aucun symbole démodulé disponible.")
             return
 
-        # Tableau 6 × N de vignettes : une constellation par cellule.
-        # Les cellules de 2,2 pouces tiennent dans la largeur de l'onglet.
+        self._clear_grid()
         self._ncols = min(6, max(1, n))
         self._nrows = int(np.ceil(n / self._ncols))
-        fig_w = 2.2 * self._ncols
-        fig_h = 2.2 * self._nrows + 0.8
-
-        self.figure.clear()
-        self.figure.set_size_inches(fig_w, fig_h)
-        self._axes_by_id = {}
-        self._subplot_positions = {}
 
         for idx, carrier in enumerate(self._carriers):
             row, col = divmod(idx, self._ncols)
-            ax = self.figure.add_subplot(
-                self._nrows, self._ncols, idx + 1
-            )
             try:
                 cid = int(carrier.get("id", idx))
             except (TypeError, ValueError):
                 cid = idx
-            selected = cid == self._selected_carrier_id
-            self._plot_one(ax, carrier, selected=selected)
-            self._axes_by_id[ax] = cid
-            self._subplot_positions[cid] = (row, col)
 
-        for idx in range(n, self._nrows * self._ncols):
-            ax = self.figure.add_subplot(
-                self._nrows, self._ncols, idx + 1
+            tile = tk.Frame(self._grid, bd=0, padx=2, pady=2)
+            tile.grid(row=row, column=col, padx=3, pady=3, sticky="n")
+            photo = self._render_vignette(carrier)
+            if photo is not None:
+                label = tk.Label(
+                    tile, image=photo, bd=0, background="white",
+                    cursor="hand2",
+                )
+                label.image = photo  # conserve la référence Tk
+                label.pack()
+            else:
+                label = tk.Label(
+                    tile, text="vignette\nindisponible", width=22, height=10,
+                    fg="#9ca3af", bg="white", cursor="hand2",
+                )
+                label.pack()
+            label.bind(
+                "<Button-1>",
+                lambda _e, c=cid: self._on_tile_click(c),
             )
-            ax.axis("off")
+            for widget in (tile, label):
+                self._bind_wheel(widget)
+            self._tiles[cid] = tile
+            self._tile_positions[cid] = (row, col)
+            self._apply_tile_style(cid, tile)
 
-        self.figure.suptitle(
-            "Constellations après synchronisation",
-            fontsize=14,
-            fontweight="bold",
+        self._grid.update_idletasks()
+        self._on_grid_configure()
+
+    def _render_vignette(self, carrier: Dict[str, Any]) -> Any:
+        """Rend une constellation en vignette PIL/Tk et la met en cache."""
+        try:
+            cid = int(carrier.get("id", -1))
+        except (TypeError, ValueError):
+            cid = -1
+        if cid in self._image_cache:
+            return self._image_cache[cid]
+
+        if Image is None or ImageTk is None:
+            return None
+
+        # Figure hors écran : le rendu est indépendant du canevas Tk, donc
+        # aucune colonne ne peut être rognée par un facteur d'échelle.
+        figure = Figure(
+            figsize=(2.25, 2.25), dpi=90, facecolor="white"
         )
-        self.figure.tight_layout(rect=(0.0, 0.0, 1.0, 0.965))
-        self._set_figure_size(fig_w, fig_h)
-        self.canvas.draw_idle()
+        FigureCanvasAgg(figure)
+        ax = figure.add_subplot(111)
+        self._plot_one(ax, carrier, selected=False)
+        try:
+            figure.tight_layout(pad=0.35)
+            buffer = io.BytesIO()
+            figure.savefig(
+                buffer, format="png", dpi=90, facecolor="white"
+            )
+            buffer.seek(0)
+            image = Image.open(buffer).convert("RGB")
+            photo = ImageTk.PhotoImage(image)
+        except Exception:
+            photo = None
+        finally:
+            figure.clear()
+        self._image_cache[cid] = photo
+        return photo
+
+    def _apply_tile_style(self, cid: int, tile: tk.Widget) -> None:
+        selected = cid == self._selected_carrier_id
+        tile.configure(
+            background="#fff7ed" if selected else "white",
+            highlightthickness=3 if selected else 1,
+            highlightbackground="#f59e0b" if selected else "#d1d5db",
+            highlightcolor="#f59e0b" if selected else "#d1d5db",
+        )
+
+    def _update_selection_styles(self) -> None:
+        for cid, tile in self._tiles.items():
+            self._apply_tile_style(cid, tile)
 
     def _plot_one(
         self, ax: Any, carrier: Dict[str, Any], *, selected: bool
@@ -1579,18 +1692,32 @@ class ConstellationView(ttk.Frame):
                 spine.set_linewidth(0.8)
 
     def _scroll_to(self, carrier_id: int) -> None:
-        pos = self._subplot_positions.get(carrier_id)
-        if pos is None:
+        tile = self._tiles.get(carrier_id)
+        if tile is None:
             return
-        row, col = pos
-        fig_w_px = max(1.0, self.figure.get_figwidth() * self.figure.dpi)
-        fig_h_px = max(1.0, self.figure.get_figheight() * self.figure.dpi)
-        row_h = fig_h_px / max(1, self._nrows)
-        col_w = fig_w_px / max(1, self._ncols)
-        y_fraction = max(0.0, (row * row_h - 0.10 * fig_h_px) / fig_h_px)
-        x_fraction = max(0.0, (col * col_w - 0.10 * fig_w_px) / fig_w_px)
-        self._viewport.yview_moveto(min(1.0, y_fraction))
-        self._viewport.xview_moveto(min(1.0, x_fraction))
+        self._grid.update_idletasks()
+        self._viewport.update_idletasks()
+
+        grid_w = max(1, self._grid.winfo_width())
+        grid_h = max(1, self._grid.winfo_height())
+        view_w = max(1, self._viewport.winfo_width())
+        view_h = max(1, self._viewport.winfo_height())
+
+        x = tile.winfo_x()
+        y = tile.winfo_y()
+        tw = max(1, tile.winfo_width())
+        th = max(1, tile.winfo_height())
+
+        if grid_w > view_w:
+            target_x = max(0, min(grid_w - view_w, x - (view_w - tw) // 2))
+            self._viewport.xview_moveto(target_x / grid_w)
+        else:
+            self._viewport.xview_moveto(0.0)
+        if grid_h > view_h:
+            target_y = max(0, min(grid_h - view_h, y - (view_h - th) // 2))
+            self._viewport.yview_moveto(target_y / grid_h)
+        else:
+            self._viewport.yview_moveto(0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1617,6 +1744,7 @@ class CharacterizationApp(tk.Tk):
         self._descriptor_path: Optional[str] = None
         self._descriptor_is_new = True
         self._selected_carrier_id: Optional[int] = None
+        self._run_log_path: Optional[str] = None
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1842,6 +1970,7 @@ class CharacterizationApp(tk.Tk):
             self._finish_run(False, "Traitement interrompu.")
         elif kind == "error":
             message = str(event.get("message", "Erreur inconnue."))
+            self._append_log(f"[GUI] ERREUR : {message}")
             self._finish_run(False, "Erreur de traitement.")
             messagebox.showerror("Erreur de traitement", message)
 
@@ -1855,6 +1984,14 @@ class CharacterizationApp(tk.Tk):
             )
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+        if self._run_log_path:
+            try:
+                with open(
+                    self._run_log_path, "a", encoding="utf-8"
+                ) as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                self._run_log_path = None
 
     def _finish_run(self, success: bool, message: str) -> None:
         self._running = False
@@ -2023,6 +2160,14 @@ class CharacterizationApp(tk.Tk):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
+        self._run_log_path = os.path.join(run_dir, "run.log")
+        try:
+            with open(self._run_log_path, "w", encoding="utf-8") as fh:
+                fh.write(f"Run : {run_dir}\n")
+                fh.write(f"Mode : {mode}\n")
+                fh.write("=" * 78 + "\n")
+        except OSError:
+            self._run_log_path = None
         self._selected_carrier_id = None
         self.spectrum_view.clear()
         self.constellation_view.clear()

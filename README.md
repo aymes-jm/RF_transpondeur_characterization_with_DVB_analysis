@@ -249,14 +249,23 @@ Cliquer hors des bandes désélectionne la porteuse.
 
 L'onglet **IQ Constellation** affiche une **grille défilable de toutes les
 constellations** après synchronisation, à partir des fichiers
-`symbols/carrier_XX.iq` produits par `demodulate.py`. Les vignettes sont
-disposées en **tableau 6 × N** : six constellations par ligne, autant de
-lignes que nécessaire, une vignette par porteuse. La porteuse sélectionnée
-dans le tableau ou le spectre est encadrée en orange et la grille défile
-automatiquement jusqu'à elle. Inversement, cliquer une constellation
-sélectionne la ligne du tableau et la bande du spectre. Le fichier
-`constellations.png` produit par `demodulate.py` utilise la même grille
-6 × N.
+`symbols/carrier_XX.iq` produits par `demodulate.py`. Chaque constellation
+est rendue dans une **vignette image** indépendante (figure matplotlib hors
+écran), puis placée dans un tableau Tkinter **6 × N** : six vignettes par
+ligne, autant de lignes que nécessaire, une par porteuse. Cette approche
+évite la mise à l'échelle du canevas matplotlib qui rognait les dernières
+colonnes sur les écrans HiDPI. Des **ascenseurs vertical et horizontal**
+permettent de parcourir l'ensemble des constellations ; la molette fait
+défiler la grille. La porteuse sélectionnée dans le tableau ou le spectre
+est encadrée en orange et la grille défile automatiquement jusqu'à elle.
+Inversement, cliquer une vignette sélectionne la ligne du tableau et la
+bande du spectre. Le fichier `constellations.png` produit par
+`demodulate.py` utilise la même grille 6 × N.
+
+Chaque run lancé depuis la GUI écrit aussi un journal
+`runs/<run>/run.log`, qui reprend l'intégralité de l'onglet **Journal**
+(commandes exécutées, sorties des scripts et message d'erreur éventuel).
+Cela permet d'inspecter après coup un run en échec.
 
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
 `F0`, `Fs`, bande, débits symboles min/max en kBd, nombre de porteuses
@@ -264,7 +273,10 @@ min/max ou exact, SNR min/max, modulations, graine, DVB, format I/Q,
 headroom), détection CFAR (mode `auto`, `radiometer` ou `fixed`, seuils de
 fusion, seuil et SNR minimal du radiomètre), canalisation
 (suréchantillonnage, marge de filtre), analyse, démodulation, détection DVB
-et espace de travail. Les runs sont créés sous `runs/gui_*/`.
+et espace de travail. Les runs sont créés sous `runs/gui_*/`. Les champs
+**Modulations** et **Normes DVB-S2/S2X** sont validés avant le lancement :
+une saisie invalide produit une boîte de dialogue explicite au lieu d'un
+run vide.
 
 Le traitement s'exécute dans un thread séparé ; l'interface reste réactive
 et le bouton **Arrêter** interrompt le sous-processus en cours.

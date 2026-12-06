@@ -240,6 +240,7 @@ def build_commands(
     modulations: Optional[str] = None,
     dvb_share: Optional[float] = None,
     dvb_standards: Optional[str] = None,
+    dvb_pilots: str = "auto",
     qpsk_mode: Optional[str] = None,
     iq_format: str = DEFAULT_IQ_FORMAT,
     peak_fraction: float = DEFAULT_PEAK_FRACTION,
@@ -281,6 +282,7 @@ def build_commands(
         sim_args.extend(["--dvb-share", f"{dvb_share:g}"])
     if dvb_standards:
         sim_args.extend(["--dvb-standards", dvb_standards])
+    sim_args.extend(["--dvb-pilots", str(dvb_pilots)])
     if qpsk_mode:
         sim_args.extend(["--qpsk-mode", qpsk_mode])
 
@@ -574,6 +576,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             "Normes DVB-S2/S2X simulées, séparées par des "
                             "virgules (S2, S2X ; défaut : S2,S2X)."
                         ))
+    parser.add_argument("--dvb-pilots", type=str, default="auto",
+                        choices=("auto", "0", "1"),
+                        help=(
+                            "Pilotes DVB-S2/S2X : auto, 0 (aucun) ou 1. "
+                            "Les pilotes produisent une raie réelle au "
+                            "centre de la porteuse."
+                        ))
     parser.add_argument("--qpsk-mode", type=str, default=None,
                         choices=("auto", "dvbs", "dvbs2", "plain"),
                         help=(
@@ -810,6 +819,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         modulations=args.modulations,
         dvb_share=args.dvb_share,
         dvb_standards=args.dvb_standards,
+        dvb_pilots=args.dvb_pilots,
         qpsk_mode=args.qpsk_mode,
         iq_format=args.iq_format,
         peak_fraction=args.peak_fraction,
@@ -1039,6 +1049,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         replay.extend(["--dvb-share", f"{args.dvb_share:g}"])
     if args.dvb_standards:
         replay.extend(["--dvb-standards", args.dvb_standards])
+    replay.extend(["--dvb-pilots", args.dvb_pilots])
     if args.qpsk_mode:
         replay.extend(["--qpsk-mode", args.qpsk_mode])
     replay_cmd = shlex.join(replay)

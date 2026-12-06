@@ -463,30 +463,71 @@ def find_best_offset(decoded_bytes: bytes):
     return best_start, best_consecutive, best_total
 
 
-def _score_sync_pattern(buf: bytes, n_packets: int):
+def _sync_pattern_score(buf: bytes, n_packets: int):
     """
-    Note un flux au niveau paquets RS (sync tous les 204 octets).
+    Cherche le meilleur alignement des sync bytes dans un flux d'octets.
 
-    Retourne (nombre_de_sync, plus_longue_chaîne_du_motif_DVB-S). Le motif
-    attendu est 0xB8 puis sept 0x47 ; son alignement de groupe est inconnu,
-    d'où l'essai des 8 décalages.
+    Contrairement à l'ancienne version, l'offset du premier paquet n'est pas
+    supposé nul : le démodulateur peut livrer les symboles avec un décalage
+    entier de symboles (donc d'octets).  On balaie les 204 offsets possibles.
+
+    Retourne ``(n_sync, plus_longue_chaîne, offset)``.
     """
     n = min(len(buf) // RS_PACKET_SIZE, n_packets)
-    values = [buf[i * RS_PACKET_SIZE] for i in range(n)]
-    n_sync = sum(1 for value in values if value in SYNC_BYTES)
+    if n <= 0:
+        return 0, 0, 0
 
-    best_run = 0
-    for group in range(8):
-        run = 0
-        for i, value in enumerate(values):
-            expected = INVERTED_SYNC if (i - group) % 8 == 0 else SYNC_BYTE
-            if value == expected:
-                run += 1
-                if run > best_run:
-                    best_run = run
-            else:
-                run = 0
-    return n_sync, best_run
+    best = (0, 0, 0)
+    for offset in range(RS_PACKET_SIZE):
+        values = [
+            buf[offset + i * RS_PACKET_SIZE]
+            for i in range(n)
+            if offset + i * RS_PACKET_SIZE < len(buf)
+        ]
+        if not values:
+            continue
+        n_sync = sum(1 for value in values if value in SYNC_BYTES)
+
+        best_run = 0
+        for group in range(8):
+            run = 0
+            for i, value in enumerate(values):
+                expected = (
+                    INVERTED_SYNC if (i - group) % 8 == 0 else SYNC_BYTE
+                )
+                if value == expected:
+                    run += 1
+                    if run > best_run:
+                        best_run = run
+                else:
+                    run = 0
+        if (n_sync, best_run) > (best[0], best[1]):
+            best = (n_sync, best_run, offset)
+    return best
+
+
+def _best_output_alignment(v_bits, n_packets: int = 20):
+    """
+    Cherche l'alignement des bits Viterbi et l'offset des sync bytes.
+
+    Un décalage entier de symboles à l'entrée (synchronisation de rythme)
+    décale le flux de bits décodé d'un nombre quelconque de bits.  On essaie
+    donc les 8 phases de ``np.packbits`` avant de chercher les sync bytes.
+
+    Retourne ``(n_sync, plus_longue_chaîne, décalage_bits, offset_octets)``.
+    """
+    v_bits = np.asarray(v_bits)
+    best = (0, 0, 0, 0)
+    for out_shift in range(8):
+        bits = v_bits[out_shift:]
+        n_bytes = len(bits) // 8
+        if n_bytes <= 0:
+            continue
+        buf = np.packbits(bits[:n_bytes * 8]).tobytes()
+        n_sync, run, offset = _sync_pattern_score(buf, n_packets)
+        if (n_sync, run) > (best[0], best[1]):
+            best = (n_sync, run, out_shift, offset)
+    return best
 
 
 def prefix_sync_scores(symbols):
@@ -519,8 +560,9 @@ def prefix_sync_scores(symbols):
                 v_bits = viterbi_soft(
                     soft[:n_bytes * 8], mask[:n_bytes * 8]
                 )
-                v_bytes = np.packbits(v_bits).tobytes()
-                n_sync, run = _score_sync_pattern(v_bytes, PREFIX_PACKETS)
+                n_sync, run, _out_shift, _offset = _best_output_alignment(
+                    v_bits, PREFIX_PACKETS
+                )
                 scores.append(
                     (n_sync, run, phase_deg, bit_shift, code_rate)
                 )
@@ -553,8 +595,17 @@ def decode_chain(symbols, phase_deg, bit_shift, code_rate):
     if v_bits is None or len(v_bits) < 100:
         return None, None, 0, 0
 
-    v_bytes = np.packbits(v_bits[:len(v_bits) // 8 * 8]).tobytes()
-    deint = convolutional_deinterleave(v_bytes, flush=True)
+    # Le flux démodulé peut commencer sur un symbole quelconque : le flux de
+    # bits décodé est alors décalé d'un nombre arbitraire de bits.  On
+    # cherche l'alignement des bits ET l'offset des sync bytes avant de
+    # désentrelacer, sinon la phase des 12 branches est fausse et le RS ne
+    # peut pas décoder.
+    _n_sync, _run, out_shift, offset = _best_output_alignment(
+        v_bits, n_packets=20
+    )
+    bits = v_bits[out_shift:]
+    v_bytes = np.packbits(bits[:len(bits) // 8 * 8]).tobytes()
+    deint = convolutional_deinterleave(v_bytes[offset:], flush=True)
     rs_out = rs_decode(deint)
     start, chain, total = find_best_offset(rs_out)
     return rs_out, start, chain, total

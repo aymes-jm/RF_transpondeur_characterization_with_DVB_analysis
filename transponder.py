@@ -416,11 +416,18 @@ def build_dvbs_symbol_sequence(
     bit_shift = int(spec.get("bit_shift", 0))
     phase_deg = float(spec.get("phase_deg", 0.0))
 
+    # Les FIFO de l'entrelaceur sont pré-remplis avec des octets aléatoires
+    # (fill_rng) : le flux démarre directement sur des données aléatoires,
+    # sans la longue suite de zéros qui créait une raie DC.  Aucun décalage
+    # n'est introduit, donc l'alignement RS/sync du récepteur est conservé.
+    # ``prime_bytes`` reste disponible pour un amorçage par rejet.
+    prime_bytes = int(spec.get("prime_bytes", 0))
+
     # Une trame de 8 paquets produit environ 25 à 31 ksymbols selon le
     # rendement.  On part d'une estimation large puis on double si besoin.
     n_frames = max(1, int(np.ceil(n_symbols / 20000.0)))
     symbols = np.zeros(0, dtype=np.complex128)
-    for _ in range(6):
+    for _ in range(8):
         ts_bytes = generate_ts_packets_rng(rng, n_frames)
         symbols = build_dvbs_symbols(
             ts_bytes,
@@ -428,6 +435,8 @@ def build_dvbs_symbol_sequence(
             code_rate=code_rate,
             rng=rng,
             phase_deg=phase_deg,
+            prime_bytes=prime_bytes,
+            fill_rng=rng,
         )
         if symbols.size >= n_symbols:
             break
@@ -456,6 +465,7 @@ def allocate_carriers(
     qpsk_mode: str = DEFAULT_QPSK_MODE,
     snr_min_db: float = DEFAULT_SNR_MIN_DB,
     snr_max_db: float = DEFAULT_SNR_MAX_DB,
+    dvb_pilots: str = "auto",
 ) -> List[Dict[str, Any]]:
     """Tire aléatoirement des largeurs de bande et des espacements, puis
     place les porteuses de façon à ce que leurs supports soient disjoints.
@@ -508,6 +518,12 @@ def allocate_carriers(
         raise ValueError(
             f"Mode QPSK inconnu : {qpsk_mode}. "
             f"Disponibles : {', '.join(QPSK_MODES)}."
+        )
+
+    dvb_pilots = str(dvb_pilots).lower()
+    if dvb_pilots not in ("auto", "0", "1"):
+        raise ValueError(
+            "Le mode pilotes DVB doit valoir 'auto', '0' ou '1'."
         )
 
     # Candidats DVB-S2/S2X pour les porteuses non QPSK et pour la classe
@@ -609,7 +625,10 @@ def allocate_carriers(
             if candidates:
                 pick = candidates[int(rng.integers(0, len(candidates)))]
                 modulation = str(pick["modulation"])
-                pilots = int(rng.integers(0, 2))
+                if dvb_pilots == "auto":
+                    pilots = int(rng.integers(0, 2))
+                else:
+                    pilots = int(dvb_pilots)
                 frame_type = str(pick["frame_type"])
                 if pick["standard"] == "S2":
                     frame_type = (
@@ -820,9 +839,9 @@ def generate_carrier(
                 symbols, (0, n_sym - symbols.size), mode="wrap"
             )
     elif dvbs_spec is not None:
-        # La chaîne DVB-S doit commencer au tout début du flux : le
-        # désentrelacement convolutif et l'alignement RS dépendent de la
-        # position des octets.  Aucune garde n'est donc insérée.
+        # Les FIFO de l'entrelaceur sont pré-remplis de données aléatoires
+        # dans ``build_dvbs_symbol_sequence`` : plus de raie DC au démarrage,
+        # sans décaler le flux ni casser l'alignement RS/sync.
         dvbs_symbols = build_dvbs_symbol_sequence(rng, n_sym, dvbs_spec)
         symbols = dvbs_symbols
         if symbols.size < n_sym:
@@ -857,11 +876,14 @@ def generate_carrier(
     if len(y) < n_samples:
         # Cas limite : complète avec des zéros (ne devrait pas arriver).
         y = np.pad(y, (0, n_samples - len(y)))
-    if dvbs_spec is not None:
-        # Conserver le début de la chaîne DVB-S (alignement octet/RS).
-        start = 0
-    else:
-        start = (len(y) - n_samples) // 2
+    # Prélèvement centré : avec la marge de 2*span symboles, le début de la
+    # fenêtre tombe après le transitoire du FIR (≈ span/2 symboles) et la
+    # fin avant sa queue de filtrage.  Tous les états du FIR ont donc été
+    # stimulés sur toute la portion livrée, DVB-S compris.  Le détecteur
+    # DVB-S recherche désormais l'alignement bits/octets, il n'exige plus
+    # que le flux commence sur le premier symbole de la chaîne d'émission.
+    start = (len(y) - n_samples) // 2
+    start = max(0, min(start, max(0, len(y) - n_samples)))
     y = y[start:start + n_samples]
 
     # Rythme symbole effectif dans la base de temps de sortie.
@@ -971,6 +993,7 @@ def simulate_transponder(
     max_carriers: int = MAX_CARRIERS,
     snr_min_db: float = DEFAULT_SNR_MIN_DB,
     snr_max_db: float = DEFAULT_SNR_MAX_DB,
+    dvb_pilots: str = "auto",
 ) -> Tuple[np.ndarray, Dict[str, Any], np.ndarray]:
     """Simule le signal complexe du transpondeur.
 
@@ -1067,6 +1090,7 @@ def simulate_transponder(
         dvb_share=dvb_share, dvb_standards=dvb_standards,
         qpsk_mode=qpsk_mode, min_bw=min_bw, max_bw=max_bw,
         snr_min_db=snr_min_db, snr_max_db=snr_max_db,
+        dvb_pilots=dvb_pilots,
     )
 
     # 2) Plancher de bruit ondulé.
@@ -1168,6 +1192,7 @@ def simulate_transponder(
             "min": float(snr_min_db),
             "max": float(snr_max_db),
         },
+        "dvb_pilots": str(dvb_pilots),
         "warnings": dvbs_warnings,
         "transponder": {
             "bandwidth_hz": band_bw,
@@ -1525,6 +1550,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         )
     )
     parser.add_argument(
+        "--dvb-pilots", type=str, default="auto", choices=("auto", "0", "1"),
+        help=(
+            "Pilotes DVB-S2/S2X : 'auto' (tirage aléatoire, défaut), "
+            "'0' (aucun) ou '1' (toujours). Les pilotes sont une séquence "
+            "constante et produisent une raie réelle au centre de la "
+            "porteuse ; '0' permet de l'éviter pour un test spectral."
+        )
+    )
+    parser.add_argument(
         "--qpsk-mode", type=str, default=DEFAULT_QPSK_MODE,
         choices=QPSK_MODES,
         help=(
@@ -1647,6 +1681,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_carriers=args.carriers_max,
             snr_min_db=args.snr_min_db,
             snr_max_db=args.snr_max_db,
+            dvb_pilots=args.dvb_pilots,
         )
     except (ValueError, RuntimeError) as exc:
         print(f"[erreur] {exc}", file=sys.stderr)

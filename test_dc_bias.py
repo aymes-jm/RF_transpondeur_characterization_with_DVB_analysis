@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+test_dc_bias.py
+===============
+
+Banc de test des composantes continues indésirables du simulateur.
+
+Objectifs
+---------
+1. Vérifier que l'entrelaceur DVB-S ne génère plus la longue suite de
+   symboles identiques (raie DC) due aux FIFO vides au démarrage.
+2. Vérifier que le SOF/PLS DVB-S2/S2X sans pilotes ne produit pas de raie
+   significative.
+3. Documenter la raie réelle des pilotes DVB-S2/S2X (séquence constante
+   ``(1+j)/sqrt(2)``) : elle ne doit pas être confondue avec un défaut.
+4. Vérifier que le prélèvement SRRC intervient après stimulation du FIR.
+5. Vérifier que le détecteur DVB-S reste capable de retrouver l'alignement
+   bits/octets lorsque le flux démodulé commence sur un symbole arbitraire.
+
+Exécution :
+    python3 test_dc_bias.py
+"""
+
+from __future__ import annotations
+
+from fractions import Fraction
+from typing import Tuple
+
+import numpy as np
+from scipy.signal import welch
+
+import detecteur_dvbs as D
+import transponder as T
+
+FS = 40.0e6
+DURATION = 0.5
+SYMBOL_RATE = 1.0e6
+ROLLOFF = 0.20
+CARRIER_FREQ = 5.0e6
+ALPHA = ROLLOFF
+
+
+def _line_to_plateau(y: np.ndarray) -> float:
+    """Rapport (dB) du bin au centre de la porteuse au plateau SRRC."""
+    n = len(y)
+    idx = np.arange(n, dtype=np.float64)
+    shifted = y * np.exp(1j * 2.0 * np.pi * CARRIER_FREQ * idx / FS)
+    f, p = welch(
+        shifted, fs=FS, nperseg=16384, return_onesided=False,
+        noverlap=8192,
+    )
+    f = np.fft.fftshift(f)
+    p = np.fft.fftshift(p)
+    k = int(np.argmin(np.abs(f - CARRIER_FREQ)))
+    plateau = float(np.median(p[np.abs(f - CARRIER_FREQ) < 0.3e6]))
+    return float(10.0 * np.log10(max(p[k], 1e-30) / plateau))
+
+
+def _carrier(dvbs_rate: str, seed: int) -> np.ndarray:
+    y, _ = T.generate_carrier(
+        np.random.default_rng(seed),
+        SYMBOL_RATE,
+        ROLLOFF,
+        "QPSK",
+        FS,
+        DURATION,
+        dvbs_spec={
+            "code_rate": dvbs_rate,
+            "bit_shift": seed % 8,
+            "phase_deg": 0.0,
+        },
+    )
+    return y
+
+
+def check_dvbs_dc() -> bool:
+    print("\n=== DVB-S : biais DC après amorçage de l'entrelaceur ===")
+    ok = True
+    for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
+        means = []
+        lines = []
+        for seed in (0, 1):
+            y = _carrier(rate, seed)
+            means.append(float(abs(np.mean(y))))
+            lines.append(_line_to_plateau(y))
+        max_mean = max(means)
+        max_line = max(lines)
+        state = "OK" if max_mean < 4e-3 and max_line < 2.0 else "ÉCHEC"
+        if state != "OK":
+            ok = False
+        print(
+            f"  {state:5s} rendement {rate:4s} : "
+            f"|moyenne| max={max_mean:.5f}, "
+            f"raie/plateau max={max_line:+.2f} dB"
+        )
+    return ok
+
+
+def _dvb2_candidate(modulation: str, standard: str):
+    candidates = T.dvb_modcod_candidates(T.MODULATIONS, (standard,))
+    for candidate in candidates:
+        if candidate["modulation"] == modulation:
+            return candidate
+    raise RuntimeError(f"Aucun MODCOD {standard} {modulation}")
+
+
+def _dvb2_carrier(modulation: str, standard: str, pilots: int) -> np.ndarray:
+    pick = _dvb2_candidate(modulation, standard)
+    spec = {
+        "standard": pick["standard"],
+        "modcod": pick["modcod"],
+        "modcod_name": pick["modcod_name"],
+        "modulation": pick["modulation"],
+        "bits_per_symbol": pick["bits_per_symbol"],
+        "pilots": pilots,
+        "frame_type": pick["frame_type"],
+    }
+    y, _ = T.generate_carrier(
+        np.random.default_rng(3),
+        SYMBOL_RATE,
+        ROLLOFF,
+        modulation,
+        FS,
+        DURATION,
+        dvb_spec=spec,
+    )
+    return y
+
+
+def check_dvb2_dc() -> bool:
+    print("\n=== DVB-S2/S2X : SOF/PLS sans pilotes ===")
+    ok = True
+    for modulation, standard in (
+        ("QPSK", "S2"), ("8PSK", "S2"), ("16APSK", "S2X"), ("32APSK", "S2X"),
+    ):
+        y = _dvb2_carrier(modulation, standard, pilots=0)
+        mean = float(abs(np.mean(y)))
+        line = _line_to_plateau(y)
+        state = "OK" if mean < 3e-3 and line < 1.0 else "ÉCHEC"
+        if state != "OK":
+            ok = False
+        print(
+            f"  {state:5s} {standard} {modulation:7s} P0 : "
+            f"|moyenne|={mean:.5f}, raie/plateau={line:+.2f} dB"
+        )
+
+    print("\n=== DVB-S2/S2X : raie réelle des pilotes (documentation) ===")
+    for modulation, standard in (("8PSK", "S2"), ("16APSK", "S2X")):
+        y = _dvb2_carrier(modulation, standard, pilots=1)
+        mean = float(abs(np.mean(y)))
+        line = _line_to_plateau(y)
+        print(
+            f"  info  {standard} {modulation:7s} P1 : "
+            f"|moyenne|={mean:.5f}, raie/plateau={line:+.2f} dB "
+            "(séquence pilote constante, raie réelle)"
+        )
+    return ok
+
+
+def check_srrc_window() -> bool:
+    """Vérifie que le prélèvement commence après le transitoire du FIR."""
+    print("\n=== SRRC : prélèvement après stimulation du FIR ===")
+    ok = True
+    span = T.SRRC_SPAN
+    sps = T.GEN_SPS
+    h = T.srrc_taps(sps, span, ALPHA)
+    # Après compensation du retard de groupe, le transitoire d'entrée
+    # restant vaut environ (len(h)-1)/2 échantillons à fs_gen.
+    transient_sym = ((len(h) - 1) / 2.0) / sps
+    for rate in (0.5e6, 1.0e6, 4.0e6):
+        n_sym = int(np.ceil(DURATION * rate)) + 2 * span
+        n_samples = int(round(DURATION * FS))
+        fs_gen = rate * sps
+        ratio = T._fraction_ratio(FS / fs_gen)
+        after = ((n_sym - 1) * sps + len(h)) - (len(h) - 1) // 2
+        n_res = after * ratio.numerator // ratio.denominator
+        start = max(0, (n_res - n_samples) // 2)
+        start_sym = start / (FS / rate)
+        state = "OK" if start_sym >= transient_sym else "ÉCHEC"
+        if state != "OK":
+            ok = False
+        print(
+            f"  {state:5s} Rs={rate/1e6:.2f} MHz : début={start_sym:6.1f} "
+            f"symboles, transitoire≈{transient_sym:4.1f} symboles"
+        )
+    return ok
+
+
+def check_dvbs_detection_with_offset() -> bool:
+    """Le détecteur doit retrouver un DVB-S commençant sur un symbole quelconque."""
+    print("\n=== DVB-S : détection avec décalage de symboles ===")
+    ok = True
+    for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
+        spec = {
+            "code_rate": rate,
+            "bit_shift": 1,
+            "phase_deg": 0.0,
+        }
+        base = T.build_dvbs_symbol_sequence(
+            np.random.default_rng(12), 150_000, spec
+        )
+        for drop in (1, 3, 7):
+            shifted = base[drop:drop + 140_000]
+            result = D.detect_symbols(
+                shifted, verbose=False, screening=True
+            )
+            state = (
+                "OK"
+                if result.is_dvbs and result.code_rate == rate
+                else "ÉCHEC"
+            )
+            if state != "OK":
+                ok = False
+            print(
+                f"  {state:5s} rendement {rate:4s}, décalage {drop} symbole(s) "
+                f"-> détecté={result.code_rate}, score={result.score}"
+            )
+    return ok
+
+
+def main() -> int:
+    checks = [
+        check_dvbs_dc(),
+        check_dvb2_dc(),
+        check_srrc_window(),
+        check_dvbs_detection_with_offset(),
+    ]
+    print()
+    if all(checks):
+        print("RÉSULTAT : biais DC et transitoire SRRC conformes.")
+        return 0
+    print("RÉSULTAT : au moins un contrôle est en échec.")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

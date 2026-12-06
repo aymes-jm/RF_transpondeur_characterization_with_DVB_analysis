@@ -269,9 +269,10 @@ Cela permet d'inspecter après coup un run en échec.
 
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
 `F0`, `Fs`, bande, débits symboles min/max en kBd, nombre de porteuses
-min/max ou exact, SNR min/max, modulations, graine, DVB, format I/Q,
-headroom), détection CFAR (mode `auto`, `radiometer` ou `fixed`, seuils de
-fusion, seuil et SNR minimal du radiomètre), canalisation
+min/max ou exact, SNR min/max, modulations, graine, DVB (part, normes,
+pilotes `auto`/`0`/`1`), format I/Q, headroom), détection CFAR (mode
+`auto`, `radiometer` ou `fixed`, seuils de fusion, seuil et SNR minimal du
+radiomètre), canalisation
 (suréchantillonnage, marge de filtre), analyse, démodulation, détection DVB
 et espace de travail. Les runs sont créés sous `runs/gui_*/`. Les champs
 **Modulations** et **Normes DVB-S2/S2X** sont validés avant le lancement :
@@ -455,6 +456,7 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | `--seed` | `1973` | Graine du générateur aléatoire |
 | `--dvb-share` | `0.5` | Fraction DVB-S2/S2X des porteuses **non QPSK** |
 | `--dvb-standards` | `S2,S2X` | Normes DVB-S2/S2X simulées |
+| `--dvb-pilots` | `auto` | Pilotes DVB-S2/S2X : `auto` (tirage), `0` (aucun) ou `1` (toujours) |
 | `--qpsk-mode` | `auto` | `auto` = 1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK nu ; `dvbs`, `dvbs2` ou `plain` forcent une classe |
 | `--no-show` | — | Ne pas afficher le spectre |
 
@@ -470,6 +472,28 @@ bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20 ou
 0,25 et un MODCOD dont la modulation est démodulable par la chaîne (QPSK,
 8PSK, 16APSK, 32APSK). Les MODCOD DVB-S2X en 8APSK, 64APSK, 128APSK et
 256APSK ne sont pas simulés, mais restent détectables sur un signal réel.
+
+**Biais DC et transitoire SRRC.** L'entrelaceur convolutif DVB-S démarre
+avec des FIFO vides ; sans précaution, ses premiers octets nuls produisent
+une longue suite de symboles identiques, donc une raie au centre de la
+porteuse. Le simulateur **pré-remplit désormais les FIFO avec des octets
+aléatoires** avant l'entrelacement : le flux commence directement sur des
+données aléatoires, sans décalage ni rupture de l'alignement RS/sync. La
+portion livrée est prélevée **après le transitoire du FIR SRRC** (marge de
+`2 × SRRC_SPAN` symboles, début à ≈ 79,5 symboles pour un transitoire de
+≈ 32 symboles). Le détecteur DVB-S recherche maintenant l'alignement
+bits/octets, il n'exige plus que le flux commence sur le premier symbole de
+la chaîne d'émission.
+
+Le SOF/PLS DVB-S2/S2X sans pilotes ne produit pas de raie significative.
+En revanche, les **pilotes DVB-S2/S2X sont une séquence constante**
+`(1+j)/√2` : ils créent une raie réelle au centre de la porteuse
+(≈ +2,5 dB au-dessus du plateau dans les tests). Elle n'est pas retirée.
+`--dvb-pilots 0` permet de simuler un flux sans pilotes lorsque l'on veut
+un spectre sans cette raie ; `auto` conserve le tirage aléatoire.
+`test_dc_bias.py` vérifie ces propriétés (DVB-S tous rendements, DVB-S2/S2X
+sans pilotes, transitoire SRRC et détection DVB-S avec décalage de
+symboles).
 
 ### 2. Détection — `detect.py`
 
@@ -735,6 +759,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── orchestrator.py               # Pipeline complet
 ├── characterization_gui.py       # Interface Tkinter de pilotage
 ├── test_cfar_wide.py             # Validation CFAR des porteuses larges
+├── test_dc_bias.py               # Validation biais DC, SRRC et offsets DVB-S
 ├── detector.py                   # Détecteur SOF + PLS (DVB-S2/S2X)
 ├── dvb_tables.py                 # Tables ETSI EN 302 307-1/-2
 ├── simulator.py                  # Simulateur de trames DVB-S2/S2X
@@ -775,9 +800,10 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   après ce transitoire. Le remède recommandé est d'augmenter `--duration`
   (0,3 s ou plus), sans filtrer ni altérer le signal simulé.
 - Les signaux DVB-S/S2/S2X peuvent présenter des raies spectrales réelles au
-  voisinage de la porteuse, dues aux en-têtes de trame, aux pilotes et, pour
-  DVB-S, au démarrage de l'entrelaceur. Elles ne sont pas retirées : le
-  traitement doit rester applicable à des signaux réels.
+  voisinage de la porteuse, dues aux en-têtes de trame et aux pilotes. Elles
+  ne sont pas retirées : le traitement doit rester applicable à des signaux
+  réels. La raie artificielle du démarrage de l'entrelaceur DVB-S a été
+  supprimée à la source (pré-remplissage aléatoire des FIFO), pas filtrée.
 - Une raie à 0 Hz peut également apparaître dans le spectre global : elle
   correspond à l'offset DC de la fenêtre simulée, dont la moyenne n'est pas
   exactement nulle sur une durée finie. Ce n'est pas une porteuse et elle

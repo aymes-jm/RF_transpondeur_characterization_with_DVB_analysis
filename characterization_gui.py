@@ -490,6 +490,10 @@ class ParameterPanel(ttk.Frame):
             frame, row, "Normes DVB-S2/S2X", "sim_dvb_standards", "S2,S2X"
         )
         row = self._combo(
+            frame, row, "Pilotes DVB-S2/S2X", "sim_dvb_pilots",
+            "auto", ("auto", "0", "1"),
+        )
+        row = self._combo(
             frame, row, "Mode QPSK", "sim_qpsk_mode",
             DEFAULT_QPSK_MODE, QPSK_MODES,
         )
@@ -830,6 +834,11 @@ class ParameterPanel(ttk.Frame):
             params["dvb_standards"] = _normalize_dvb_standards(
                 self._str("sim_dvb_standards")
             )
+            params["dvb_pilots"] = self._str("sim_dvb_pilots")
+            if params["dvb_pilots"] not in ("auto", "0", "1"):
+                raise ValueError(
+                    "« Pilotes DVB-S2/S2X » doit valoir auto, 0 ou 1."
+                )
             params["qpsk_mode"] = self._str("sim_qpsk_mode")
             params["format"] = self._str("sim_format")
             params["peak_fraction"] = self._float(
@@ -2463,6 +2472,7 @@ class CharacterizationApp(tk.Tk):
             "--no-show",
             "--dvb-share", _g(params["dvb_share"]),
             "--dvb-standards", params["dvb_standards"],
+            "--dvb-pilots", params["dvb_pilots"],
             "--qpsk-mode", params["qpsk_mode"],
         ]
         if params.get("carriers") is not None:

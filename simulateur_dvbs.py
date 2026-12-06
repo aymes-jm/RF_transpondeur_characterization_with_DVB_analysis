@@ -111,19 +111,35 @@ def rs_encode(data: bytes) -> bytes:
     return bytes(encoded)
 
 
-def convolutional_interleave(data: bytes, flush: bool = True) -> bytes:
+def convolutional_interleave(data: bytes, flush: bool = True,
+                             fill_rng=None) -> bytes:
     """
     Entrelacement convolutif DVB-S (I=12, M=17).
 
     `flush=True` ajoute DEINT_DELAY octets nuls en entrée : sans cela, les
     derniers octets restent bloqués dans les FIFO et ne sont jamais émis.
+
+    `fill_rng` (``numpy.random.Generator`` optionnel) pré-remplit les FIFO
+    avec des octets aléatoires au lieu de zéros.  Le flux entrelacé démarre
+    ainsi sur des données aléatoires : on supprime la longue suite de
+    symboles identiques (donc la raie DC) produite par les FIFO vides, sans
+    décaler le flux ni casser l'alignement RS/sync du récepteur.
     """
     if flush:
         data = data + bytes(DEINT_DELAY)
     num_bytes = len(data)
     output = bytearray(num_bytes)
-    fifos = [bytearray() for _ in range(INTERLEAVER_DEPTH)]
     branch_delays = [j * INTERLEAVER_M for j in range(INTERLEAVER_DEPTH)]
+    fifos = []
+    for j in range(INTERLEAVER_DEPTH):
+        fifo = bytearray()
+        if fill_rng is not None and branch_delays[j] > 0:
+            fifo.extend(
+                fill_rng.integers(
+                    0, 256, size=branch_delays[j], dtype=np.uint8
+                ).tobytes()
+            )
+        fifos.append(fifo)
     for idx in range(num_bytes):
         branch = idx % INTERLEAVER_DEPTH
         fifos[branch].append(data[idx])
@@ -188,7 +204,8 @@ def save_iq(filename, symbols):
 
 
 def build_dvbs_symbols(ts_bytes, bit_shift, code_rate="1/2",
-                       rng=None, phase_deg=0.0):
+                       rng=None, phase_deg=0.0, prime_bytes=0,
+                       fill_rng=None):
     """
     Construit les symboles QPSK DVB-S **sans bruit**.
 
@@ -197,16 +214,39 @@ def build_dvbs_symbols(ts_bytes, bit_shift, code_rate="1/2",
     que le récepteur doit retrouver par recherche. `code_rate` sélectionne le
     rendement DVB-S (1/2, 2/3, 3/4, 5/6 ou 7/8).
 
+    `prime_bytes` jette les premiers octets du flux entrelacé avant le codage
+    convolutif.  L'entrelaceur DVB-S démarre avec des FIFO vides : sans cela,
+    les premiers octets nuls produisent une longue suite de symboles
+    identiques, donc une composante continue au centre de la porteuse.  La
+    valeur doit être un multiple de ``INTERLEAVER_DEPTH`` pour conserver la
+    phase des branches de l'entrelaceur ; un multiple de
+    ``RS_PACKET_SIZE`` préserve aussi l'alignement RS.
+
     `rng` est un ``numpy.random.Generator`` optionnel ; s'il est absent, le
     générateur global de NumPy est utilisé (compatibilité avec l'ancienne
     API).
     """
     if code_rate not in PUNCTURE_PATTERNS:
         raise ValueError(f"rendement inconnu : {code_rate}")
+    prime_bytes = int(prime_bytes)
+    if prime_bytes < 0 or prime_bytes % INTERLEAVER_DEPTH != 0:
+        raise ValueError(
+            "prime_bytes doit être un multiple positif de "
+            f"{INTERLEAVER_DEPTH}."
+        )
 
     scrambled = dvbs_scramble(ts_bytes)
     rs_data = rs_encode(scrambled)
-    interleaved = convolutional_interleave(rs_data, flush=True)
+    interleaved = convolutional_interleave(
+        rs_data, flush=True, fill_rng=fill_rng
+    )
+    if prime_bytes:
+        if prime_bytes >= len(interleaved):
+            raise ValueError(
+                "prime_bytes dépasse la longueur du flux entrelacé ; "
+                "augmentez le nombre de paquets TS."
+            )
+        interleaved = interleaved[prime_bytes:]
     bits = np.unpackbits(np.frombuffer(interleaved, dtype=np.uint8))
 
     coded_bits = puncture(conv_encode_bits(bits), code_rate)

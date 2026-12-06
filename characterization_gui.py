@@ -1,0 +1,1667 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+characterization_gui.py
+=======================
+
+Interface graphique Tkinter pour opérer la chaîne de caractérisation RF.
+
+L'application propose deux onglets :
+
+  * **Processing** : chargement d'un signal réel (via son descripteur JSON)
+    ou génération d'un signal simulé, puis enchaînement automatique des
+    traitements (détection, canalisation, analyse, démodulation, DVB,
+    synthèse).  Le spectre et le tableau des porteuses se mettent à jour
+    au fur et à mesure.  La vue finale du spectre reprend exactement le
+    panneau supérieur de ``summary.png``, sans les vignettes : les
+    informations des vignettes sont reportées dans le tableau.
+  * **Parameters** : saisie de tous les paramètres de traitement
+    (simulation, détection CFAR, canalisation, analyse, démodulation,
+    détection DVB, espace de travail).
+
+L'interface reste réactive : la chaîne s'exécute dans un thread séparé et
+les scripts existants sont appelés en sous-processus, exactement comme le
+fait ``orchestrator.py``.
+
+Exemple
+-------
+    python3 characterization_gui.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import secrets
+import shlex
+import subprocess
+import sys
+import threading
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import matplotlib
+
+matplotlib.use("TkAgg")
+from matplotlib import colormaps
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.figure import Figure
+
+import numpy as np
+
+from acquisition import (
+    DEFAULT_FORMAT,
+    FORMAT_FLOAT32,
+    FORMAT_INT16,
+    is_descriptor,
+    load_acquisition,
+)
+import summarize
+from transponder import (
+    DEFAULT_BANDWIDTH,
+    DEFAULT_DURATION,
+    DEFAULT_DVB_SHARE,
+    DEFAULT_F0,
+    DEFAULT_FS,
+    DEFAULT_PEAK_FRACTION,
+    DEFAULT_QPSK_MODE,
+    QPSK_MODES,
+)
+from detect import (
+    DEFAULT_CFAR_PERCENTILE,
+    DEFAULT_EDGE_DROP_DB,
+    DEFAULT_EDGE_FLOOR_DB,
+    DEFAULT_PROMINENCE_DB,
+    DEFAULT_THRESHOLD_DB,
+)
+from channelize import DEFAULT_OVERSAMPLING
+from analyze import (
+    DEFAULT_CYCLO_MIN_PROMINENCE_DB,
+    DEFAULT_CYCLO_SEARCH_FRACTION,
+)
+from demodulate import DEFAULT_CFO_SEARCH_KHZ, DEFAULT_SPAN, DEFAULT_SPS
+from dvb_detect import (
+    DEFAULT_DVBS_MIN_SYMBOLS,
+    DEFAULT_PFA,
+    DEFAULT_RM_METRIC_RATIO,
+)
+
+# ---------------------------------------------------------------------------
+# Constantes
+# ---------------------------------------------------------------------------
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_RUNS_ROOT = os.path.join(SCRIPT_DIR, "runs")
+
+QUEUE_POLL_MS = 100
+LOG_MAX_LINES = 1600
+
+STEP_LABELS = {
+    "detect": "Détection des porteuses",
+    "channelize": "Canalisation",
+    "analyze": "Caractérisation (Rs, roll-off, modulation)",
+    "demodulate": "Démodulation",
+    "dvb_detect": "Détection DVB-S / S2 / S2X",
+    "summarize": "Synthèse finale",
+}
+
+
+class PipelineCancelled(Exception):
+    """Interruption demandée par l'utilisateur."""
+
+
+# ---------------------------------------------------------------------------
+# Utilitaires
+# ---------------------------------------------------------------------------
+
+def _script(name: str) -> str:
+    """Chemin absolu d'un script du projet."""
+    return os.path.join(SCRIPT_DIR, name)
+
+
+def _g(value: float) -> str:
+    """Formate un nombre pour argparse (notation compacte)."""
+    return f"{float(value):g}"
+
+
+def _read_json(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _safe_read_json(path: str) -> Optional[Dict[str, Any]]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        return _read_json(path)
+    except Exception:
+        return None
+
+
+def _resolve_descriptor_signal(descriptor_path: str) -> Tuple[str, bool]:
+    """Retourne ``(signal_path, est_un_descripteur_acquisition)``."""
+    params = load_acquisition(descriptor_path)
+    signal_name = (
+        params.get("signal_file")
+        or params.get("output", {}).get("file")
+        or "signal.bin"
+    )
+    if not os.path.isabs(signal_name):
+        candidate = os.path.join(
+            os.path.dirname(os.path.abspath(descriptor_path)), signal_name
+        )
+        if os.path.isfile(candidate):
+            signal_name = candidate
+    signal_path = os.path.abspath(signal_name)
+    if not os.path.isfile(signal_path):
+        raise FileNotFoundError(f"Fichier I/Q introuvable : {signal_path}")
+
+    raw = _read_json(descriptor_path)
+    return signal_path, bool(is_descriptor(raw))
+
+
+def _float_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _fmt_rs(rs: Optional[float]) -> str:
+    if rs is None or rs <= 0.0:
+        return "—"
+    if rs >= 1e6:
+        return f"{rs / 1e6:.3f} MBd"
+    if rs >= 1e3:
+        return f"{rs / 1e3:.1f} kBd"
+    return f"{rs:.0f} Bd"
+
+
+def _carrier_fc_rf(carrier: Dict[str, Any], f0_hz: float) -> Optional[float]:
+    fc = _float_or_none(carrier.get("center_freq_rf_hz"))
+    if fc is not None:
+        return fc
+    fc = _float_or_none(carrier.get("center_freq_hz"))
+    if fc is None:
+        return None
+    return fc + float(f0_hz or 0.0)
+
+
+def _carrier_state(carrier: Dict[str, Any]) -> str:
+    if carrier.get("is_dvb"):
+        return "DVB"
+    if carrier.get("demodulation"):
+        return "démodulée"
+    if carrier.get("measured_modulation"):
+        return "analysée"
+    return "détectée"
+
+
+def _carrier_modcod(carrier: Dict[str, Any]) -> str:
+    if carrier.get("dvb_modcod"):
+        return str(carrier["dvb_modcod"])
+    if carrier.get("dvb_code_rate"):
+        return f"rendement {carrier['dvb_code_rate']}"
+    return "—"
+
+
+def _carrier_pilots(carrier: Dict[str, Any]) -> str:
+    standard = str(carrier.get("dvb_standard") or "")
+    if "S2" not in standard:
+        return "—"
+    pilots = carrier.get("dvb_pilots")
+    if pilots is None:
+        return "—"
+    return "oui" if pilots else "non"
+
+
+def _pastel(color: Sequence[float], alpha: float = 0.12) -> str:
+    """Convertit une couleur matplotlib en fond pastel pour Treeview."""
+    r, g, b = float(color[0]), float(color[1]), float(color[2])
+    r = 1.0 - alpha * (1.0 - r)
+    g = 1.0 - alpha * (1.0 - g)
+    b = 1.0 - alpha * (1.0 - b)
+    return f"#{int(round(r * 255)):02x}{int(round(g * 255)):02x}{int(round(b * 255)):02x}"
+
+
+# ---------------------------------------------------------------------------
+# Panneau des paramètres
+# ---------------------------------------------------------------------------
+
+class ParameterPanel(ttk.Frame):
+    """Onglet de saisie des paramètres de traitement."""
+
+    def __init__(self, master: tk.Misc, runs_root: str):
+        super().__init__(master)
+        self.vars: Dict[str, tk.Variable] = {}
+        self.defaults: Dict[str, Any] = {}
+        self._canvas: Optional[tk.Canvas] = None
+        self._build(runs_root)
+
+    # -- construction ----------------------------------------------------
+
+    def _new_var(self, key: str, default: Any) -> tk.Variable:
+        if isinstance(default, bool):
+            var: tk.Variable = tk.BooleanVar(value=default)
+        else:
+            var = tk.StringVar(value=str(default))
+        self.vars[key] = var
+        self.defaults[key] = default
+        return var
+
+    def _entry(
+        self,
+        parent: ttk.LabelFrame,
+        row: int,
+        label: str,
+        key: str,
+        default: Any,
+        width: int = 20,
+    ) -> int:
+        var = self._new_var(key, default)
+        ttk.Label(parent, text=label).grid(
+            row=row, column=0, sticky="w", padx=(0, 10), pady=3
+        )
+        ttk.Entry(parent, textvariable=var, width=width).grid(
+            row=row, column=1, sticky="ew", pady=3
+        )
+        return row + 1
+
+    def _combo(
+        self,
+        parent: ttk.LabelFrame,
+        row: int,
+        label: str,
+        key: str,
+        default: Any,
+        values: Sequence[str],
+        width: int = 18,
+    ) -> int:
+        var = self._new_var(key, default)
+        ttk.Label(parent, text=label).grid(
+            row=row, column=0, sticky="w", padx=(0, 10), pady=3
+        )
+        ttk.Combobox(
+            parent,
+            textvariable=var,
+            values=list(values),
+            state="readonly",
+            width=width,
+        ).grid(row=row, column=1, sticky="ew", pady=3)
+        return row + 1
+
+    def _check(
+        self,
+        parent: ttk.LabelFrame,
+        row: int,
+        label: str,
+        key: str,
+        default: bool,
+    ) -> int:
+        var = self._new_var(key, default)
+        ttk.Checkbutton(parent, text=label, variable=var).grid(
+            row=row, column=0, columnspan=2, sticky="w", pady=3
+        )
+        return row + 1
+
+    def _section(self, parent: ttk.Frame, title: str) -> ttk.LabelFrame:
+        frame = ttk.LabelFrame(parent, text=title, padding=(10, 6))
+        frame.pack(fill="x", pady=(0, 8))
+        frame.columnconfigure(1, weight=1)
+        return frame
+
+    def _build(self, runs_root: str) -> None:
+        outer = ttk.Frame(self)
+        outer.pack(fill="both", expand=True)
+
+        top = ttk.Frame(outer)
+        top.pack(fill="x", padx=8, pady=(8, 4))
+        ttk.Label(
+            top, text="Paramètres de traitement", font=("", 12, "bold")
+        ).pack(side="left")
+        ttk.Button(top, text="Réinitialiser", command=self.reset).pack(side="right")
+        ttk.Label(
+            top,
+            text="Les valeurs sont appliquées au prochain lancement.",
+            foreground="#6b7280",
+        ).pack(side="right", padx=8)
+
+        canvas = tk.Canvas(outer, highlightthickness=0)
+        vbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(side="left", fill="both", expand=True, padx=(8, 0), pady=8)
+        vbar.pack(side="right", fill="y", pady=8)
+        self._canvas = canvas
+
+        inner = ttk.Frame(canvas)
+        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind(
+            "<Configure>",
+            lambda _e: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda e: canvas.itemconfigure(window_id, width=e.width),
+        )
+        canvas.bind("<Enter>", self._bind_wheel)
+        canvas.bind("<Leave>", self._unbind_wheel)
+
+        columns = ttk.Frame(inner)
+        columns.pack(fill="both", expand=True)
+        left = ttk.Frame(columns)
+        right = ttk.Frame(columns)
+        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
+        right.pack(side="left", fill="both", expand=True, padx=(8, 0))
+
+        self._build_simulation(left)
+        self._build_detection(left)
+        self._build_channelization(right)
+        self._build_analysis(right)
+        self._build_demodulation(right)
+        self._build_dvb(right)
+        self._build_workspace(right, runs_root)
+
+    def _build_simulation(self, parent: ttk.Frame) -> None:
+        frame = self._section(parent, "Simulation")
+        row = 0
+        row = self._entry(frame, row, "Durée (s)", "sim_duration", DEFAULT_DURATION)
+        row = self._entry(frame, row, "F0 (Hz)", "sim_f0", DEFAULT_F0)
+        row = self._entry(frame, row, "Fs (Hz)", "sim_fs", DEFAULT_FS)
+        row = self._entry(frame, row, "Bande (Hz)", "sim_bandwidth", DEFAULT_BANDWIDTH)
+        row = self._entry(
+            frame, row, "Porteuses (vide = auto)", "sim_carriers", ""
+        )
+        row = self._entry(
+            frame, row, "Modulations (vide = toutes)", "sim_modulations", ""
+        )
+        row = self._entry(frame, row, "Graine", "sim_seed", 1973)
+        row = self._check(frame, row, "Graine aléatoire", "sim_random_seed", False)
+        row = self._entry(
+            frame, row, "Part DVB non QPSK", "sim_dvb_share", DEFAULT_DVB_SHARE
+        )
+        row = self._entry(
+            frame, row, "Normes DVB-S2/S2X", "sim_dvb_standards", "S2,S2X"
+        )
+        row = self._combo(
+            frame, row, "Mode QPSK", "sim_qpsk_mode",
+            DEFAULT_QPSK_MODE, QPSK_MODES,
+        )
+        row = self._combo(
+            frame, row, "Format I/Q", "sim_format",
+            DEFAULT_FORMAT, (FORMAT_INT16, FORMAT_FLOAT32),
+        )
+        self._entry(
+            frame, row, "Pic / pleine échelle", "sim_peak_fraction",
+            DEFAULT_PEAK_FRACTION,
+        )
+
+    def _build_detection(self, parent: ttk.Frame) -> None:
+        frame = self._section(parent, "Détection CFAR")
+        row = 0
+        row = self._entry(
+            frame, row, "nperseg (vide = auto)", "det_nperseg", ""
+        )
+        row = self._entry(
+            frame, row, "Seuil CFAR (dB)", "det_threshold_db",
+            DEFAULT_THRESHOLD_DB,
+        )
+        row = self._entry(
+            frame, row, "Percentile OS-CFAR", "det_cfar_percentile",
+            DEFAULT_CFAR_PERCENTILE,
+        )
+        row = self._entry(
+            frame, row, "Fenêtre CFAR (MHz, vide = auto)",
+            "det_cfar_window_mhz", "",
+        )
+        row = self._entry(
+            frame, row, "Proéminence (dB)", "det_prominence_db",
+            DEFAULT_PROMINENCE_DB,
+        )
+        row = self._entry(
+            frame, row, "Descente bord (dB)", "det_edge_drop_db",
+            DEFAULT_EDGE_DROP_DB,
+        )
+        row = self._entry(
+            frame, row, "Plancher bord (dB)", "det_edge_floor_db",
+            DEFAULT_EDGE_FLOOR_DB,
+        )
+        self._check(
+            frame, row, "Raffiner le plancher de bruit", "det_refine", True
+        )
+
+    def _build_channelization(self, parent: ttk.Frame) -> None:
+        frame = self._section(parent, "Canalisation")
+        self._entry(
+            frame, 0, "Suréchantillonnage", "chan_oversampling",
+            DEFAULT_OVERSAMPLING,
+        )
+
+    def _build_analysis(self, parent: ttk.Frame) -> None:
+        frame = self._section(parent, "Analyse")
+        row = 0
+        row = self._entry(
+            frame, row, "nperseg (vide = auto)", "ana_nperseg", ""
+        )
+        row = self._entry(
+            frame, row, "Recherche cyclo (%)", "ana_cyclo_search_percent",
+            100.0 * DEFAULT_CYCLO_SEARCH_FRACTION,
+        )
+        self._entry(
+            frame, row, "Proéminence cyclo (dB)",
+            "ana_cyclo_min_prominence_db", DEFAULT_CYCLO_MIN_PROMINENCE_DB,
+        )
+
+    def _build_demodulation(self, parent: ttk.Frame) -> None:
+        frame = self._section(parent, "Démodulation")
+        row = 0
+        row = self._entry(
+            frame, row, "Échantillons / symbole", "dem_sps", DEFAULT_SPS
+        )
+        row = self._entry(
+            frame, row, "Demi-longueur SRRC", "dem_span", DEFAULT_SPAN
+        )
+        self._entry(
+            frame, row, "Recherche CFO (kHz)", "dem_cfo_search_khz",
+            DEFAULT_CFO_SEARCH_KHZ,
+        )
+
+    def _build_dvb(self, parent: ttk.Frame) -> None:
+        frame = self._section(parent, "Détection DVB")
+        row = 0
+        row = self._entry(
+            frame, row, "PFA SOF", "dvb_pfa", f"{DEFAULT_PFA:g}"
+        )
+        row = self._entry(
+            frame, row, "Ratio métrique PLS", "dvb_rm_metric_ratio",
+            DEFAULT_RM_METRIC_RATIO,
+        )
+        row = self._entry(
+            frame, row, "Candidats SOF (vide = auto)", "dvb_max_candidates", ""
+        )
+        row = self._entry(
+            frame, row, "Symboles min. DVB-S", "dvb_min_symbols",
+            DEFAULT_DVBS_MIN_SYMBOLS,
+        )
+        self._check(
+            frame, row, "Activer le recours DVB-S", "dvb_enable_dvbs", True
+        )
+
+    def _build_workspace(self, parent: ttk.Frame, runs_root: str) -> None:
+        frame = self._section(parent, "Espace de travail et affichage")
+        row = 0
+        row = self._entry(
+            frame, row, "Répertoire des runs", "work_runs_root", runs_root,
+            width=32,
+        )
+        row = self._entry(
+            frame, row, "nperseg du spectre", "work_spectrum_nperseg", "8192"
+        )
+        row = self._check(
+            frame, row, "Générer les figures intermédiaires",
+            "work_generate_figures", False,
+        )
+        self._check(
+            frame, row, "Ouvrir le dossier à la fin", "work_open_folder", False
+        )
+
+    # -- défilement ------------------------------------------------------
+
+    def _bind_wheel(self, _event: Any = None) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.bind_all("<Button-4>", self._on_wheel)
+        self._canvas.bind_all("<Button-5>", self._on_wheel)
+        self._canvas.bind_all("<MouseWheel>", self._on_wheel)
+
+    def _unbind_wheel(self, _event: Any = None) -> None:
+        if self._canvas is None:
+            return
+        self._canvas.unbind_all("<Button-4>")
+        self._canvas.unbind_all("<Button-5>")
+        self._canvas.unbind_all("<MouseWheel>")
+
+    def _on_wheel(self, event: Any) -> None:
+        if self._canvas is None:
+            return
+        if getattr(event, "num", None) == 4:
+            self._canvas.yview_scroll(-1, "units")
+        elif getattr(event, "num", None) == 5:
+            self._canvas.yview_scroll(1, "units")
+        else:
+            delta = int(getattr(event, "delta", 0) / 120)
+            self._canvas.yview_scroll(-delta, "units")
+
+    # -- valeurs ---------------------------------------------------------
+
+    def reset(self) -> None:
+        for key, default in self.defaults.items():
+            var = self.vars[key]
+            if isinstance(var, tk.BooleanVar):
+                var.set(bool(default))
+            else:
+                var.set(str(default))
+
+    def _raw(self, key: str) -> Any:
+        return self.vars[key].get()
+
+    def _str(self, key: str) -> str:
+        return str(self._raw(key)).strip()
+
+    def _bool(self, key: str) -> bool:
+        return bool(self._raw(key))
+
+    def _float(
+        self,
+        key: str,
+        label: str,
+        *,
+        optional: bool = False,
+        lo: Optional[float] = None,
+        hi: Optional[float] = None,
+    ) -> Optional[float]:
+        raw = self._str(key)
+        if raw == "":
+            if optional:
+                return None
+            raise ValueError(f"« {label} » est obligatoire.")
+        try:
+            value = float(raw)
+        except ValueError:
+            raise ValueError(f"« {label} » doit être un nombre.")
+        if lo is not None and value < lo:
+            raise ValueError(f"« {label} » doit être ≥ {lo:g}.")
+        if hi is not None and value > hi:
+            raise ValueError(f"« {label} » doit être ≤ {hi:g}.")
+        return value
+
+    def _int(
+        self,
+        key: str,
+        label: str,
+        *,
+        optional: bool = False,
+        lo: Optional[int] = None,
+        hi: Optional[int] = None,
+    ) -> Optional[int]:
+        raw = self._str(key)
+        if raw == "":
+            if optional:
+                return None
+            raise ValueError(f"« {label} » est obligatoire.")
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"« {label} » doit être un entier.")
+        if lo is not None and value < lo:
+            raise ValueError(f"« {label} » doit être ≥ {lo}.")
+        if hi is not None and value > hi:
+            raise ValueError(f"« {label} » doit être ≤ {hi}.")
+        return value
+
+    def collect(self, include_simulation: bool = True) -> Dict[str, Any]:
+        """Valide la saisie et retourne un dictionnaire de paramètres."""
+        params: Dict[str, Any] = {}
+
+        if include_simulation:
+            params["duration"] = self._float(
+                "sim_duration", "Durée", lo=1e-9
+            )
+            params["f0"] = self._float("sim_f0", "F0")
+            params["fs"] = self._float("sim_fs", "Fs", lo=1.0)
+            params["bandwidth"] = self._float(
+                "sim_bandwidth", "Bande", lo=1.0
+            )
+            if params["bandwidth"] > params["fs"]:
+                raise ValueError("La bande doit être inférieure ou égale à Fs.")
+            params["carriers"] = self._int(
+                "sim_carriers", "Porteuses",
+                optional=True, lo=10, hi=30,
+            )
+            params["modulations"] = self._str("sim_modulations")
+            params["random_seed"] = self._bool("sim_random_seed")
+            params["seed"] = self._int("sim_seed", "Graine", lo=0)
+            if params["random_seed"]:
+                params["seed"] = secrets.randbits(32)
+            params["dvb_share"] = self._float(
+                "sim_dvb_share", "Part DVB", lo=0.0, hi=1.0
+            )
+            params["dvb_standards"] = self._str("sim_dvb_standards")
+            params["qpsk_mode"] = self._str("sim_qpsk_mode")
+            params["format"] = self._str("sim_format")
+            params["peak_fraction"] = self._float(
+                "sim_peak_fraction", "Pic / pleine échelle",
+                lo=1e-9, hi=1.0,
+            )
+
+        params["det_nperseg"] = self._int(
+            "det_nperseg", "nperseg détection", optional=True, lo=16
+        )
+        params["threshold_db"] = self._float(
+            "det_threshold_db", "Seuil CFAR"
+        )
+        params["cfar_percentile"] = self._float(
+            "det_cfar_percentile", "Percentile OS-CFAR", lo=0.0, hi=100.0
+        )
+        params["cfar_window_mhz"] = self._float(
+            "det_cfar_window_mhz", "Fenêtre CFAR",
+            optional=True, lo=1e-9,
+        )
+        params["prominence_db"] = self._float(
+            "det_prominence_db", "Proéminence"
+        )
+        params["edge_drop_db"] = self._float(
+            "det_edge_drop_db", "Descente bord"
+        )
+        params["edge_floor_db"] = self._float(
+            "det_edge_floor_db", "Plancher bord"
+        )
+        params["refine"] = self._bool("det_refine")
+
+        params["oversampling"] = self._float(
+            "chan_oversampling", "Suréchantillonnage", lo=1.0
+        )
+
+        params["ana_nperseg"] = self._int(
+            "ana_nperseg", "nperseg analyse", optional=True, lo=16
+        )
+        params["cyclo_search_percent"] = self._float(
+            "ana_cyclo_search_percent", "Recherche cyclo", lo=1e-9
+        )
+        params["cyclo_min_prominence_db"] = self._float(
+            "ana_cyclo_min_prominence_db", "Proéminence cyclo"
+        )
+
+        params["dem_sps"] = self._int("dem_sps", "SPS", lo=1)
+        params["dem_span"] = self._int(
+            "dem_span", "Demi-longueur SRRC", lo=0
+        )
+        params["dem_cfo_search_khz"] = self._float(
+            "dem_cfo_search_khz", "Recherche CFO", lo=0.0
+        )
+
+        params["dvb_pfa"] = self._float(
+            "dvb_pfa", "PFA SOF", lo=1e-12, hi=0.999999
+        )
+        params["dvb_rm_metric_ratio"] = self._float(
+            "dvb_rm_metric_ratio", "Ratio métrique PLS", lo=0.0, hi=1.0
+        )
+        params["dvb_max_candidates"] = self._int(
+            "dvb_max_candidates", "Candidats SOF", optional=True, lo=1
+        )
+        params["dvb_min_symbols"] = self._int(
+            "dvb_min_symbols", "Symboles min. DVB-S", lo=0
+        )
+        params["dvb_enable_dvbs"] = self._bool("dvb_enable_dvbs")
+
+        params["runs_root"] = (
+            self._str("work_runs_root") or DEFAULT_RUNS_ROOT
+        )
+        params["spectrum_nperseg"] = self._int(
+            "work_spectrum_nperseg", "nperseg du spectre", lo=256
+        )
+        params["generate_figures"] = self._bool("work_generate_figures")
+        params["open_folder"] = self._bool("work_open_folder")
+        return params
+
+
+# ---------------------------------------------------------------------------
+# Vue spectre
+# ---------------------------------------------------------------------------
+
+class SpectrumView(ttk.Frame):
+    """Spectre matplotlib embarqué, identique au panneau de summary.png."""
+
+    def __init__(self, master: tk.Misc):
+        super().__init__(master)
+        self.figure = Figure(figsize=(10.0, 4.6), dpi=100, facecolor="white")
+        self.ax = self.figure.add_subplot(111)
+        self.figure.subplots_adjust(left=0.075, right=0.985, top=0.90, bottom=0.16)
+
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        self.toolbar = NavigationToolbar2Tk(
+            self.canvas, self, pack_toolbar=False
+        )
+        self.toolbar.update()
+        self.toolbar.pack(fill="x")
+
+        self._cache: Optional[Dict[str, Any]] = None
+        self._data: Dict[str, Any] = {"carriers": []}
+        self.show_placeholder(
+            "Chargez un descripteur d'acquisition ou lancez une simulation."
+        )
+
+    def show_placeholder(self, text: str) -> None:
+        self.ax.clear()
+        self.ax.axis("off")
+        self.ax.text(
+            0.5, 0.5, text,
+            ha="center", va="center", fontsize=12, color="#6b7280",
+            transform=self.ax.transAxes,
+        )
+        self.canvas.draw_idle()
+
+    def clear(self) -> None:
+        self._cache = None
+        self._data = {"carriers": []}
+        self.show_placeholder("Traitement en cours…")
+
+    def set_spectrum(
+        self,
+        *,
+        f_base_mhz: np.ndarray,
+        psd_db: np.ndarray,
+        fs: float,
+        bandwidth: float,
+        f0_hz: float,
+    ) -> None:
+        self._cache = {
+            "f_base_mhz": np.asarray(f_base_mhz),
+            "psd_db": np.asarray(psd_db),
+            "fs": float(fs),
+            "bandwidth": float(bandwidth),
+            "f0_hz": float(f0_hz),
+        }
+        self.redraw()
+
+    def update_data(self, data: Dict[str, Any]) -> None:
+        self._data = data or {"carriers": []}
+        self.redraw()
+
+    def redraw(self) -> None:
+        if self._cache is None:
+            return
+        cache = self._cache
+        carriers = list(self._data.get("carriers", []))
+        carriers.sort(key=lambda c: float(c.get("center_freq_hz", 0.0)))
+
+        self.ax.clear()
+        self.ax.axis("on")
+        f_mhz = (
+            np.asarray(cache["f_base_mhz"], dtype=float)
+            + float(cache["f0_hz"]) / 1e6
+        )
+        summarize.plot_spectrum_panel(
+            self.ax,
+            f_mhz,
+            np.asarray(cache["psd_db"], dtype=float),
+            float(cache["bandwidth"]),
+            float(cache["f0_hz"]),
+            carriers,
+            self._data,
+            np.asarray(cache["f_base_mhz"], dtype=float),
+        )
+        self.figure.subplots_adjust(
+            left=0.075, right=0.985, top=0.90, bottom=0.16
+        )
+        self.canvas.draw_idle()
+
+
+# ---------------------------------------------------------------------------
+# Tableau des porteuses
+# ---------------------------------------------------------------------------
+
+class CarrierTable(ttk.Frame):
+    """Tableau enrichi au fil des étapes."""
+
+    COLUMNS: Tuple[Tuple[str, str, int], ...] = (
+        ("id", "#", 42),
+        ("fc_rf", "Fc RF (MHz)", 115),
+        ("bw", "B (MHz)", 90),
+        ("snr", "SNR (dB)", 80),
+        ("mod", "Modulation", 95),
+        ("rs", "Rs", 95),
+        ("alpha", "Roll-off", 70),
+        ("evm", "EVM (%)", 72),
+        ("dvb", "DVB", 75),
+        ("modcod", "MODCOD / rendement", 150),
+        ("pilots", "Pilotes", 65),
+        ("state", "État", 90),
+    )
+
+    def __init__(self, master: tk.Misc):
+        super().__init__(master)
+        self.tree = ttk.Treeview(
+            self,
+            columns=[column[0] for column in self.COLUMNS],
+            show="headings",
+            selectmode="browse",
+        )
+        for key, title, width in self.COLUMNS:
+            self.tree.heading(key, text=title)
+            self.tree.column(
+                key, width=width, minwidth=40, anchor="w", stretch=False
+            )
+        self.tree.column("modcod", stretch=True)
+        self.tree.column("state", stretch=True)
+
+        ybar = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
+        xbar = ttk.Scrollbar(self, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        self.grid_rowconfigure(0, weight=1)
+        self.grid_columnconfigure(0, weight=1)
+
+        self._cmap = colormaps.get_cmap("tab20")
+
+    def update_carriers(self, data: Dict[str, Any]) -> None:
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+
+        data = data or {}
+        carriers = list(data.get("carriers", []))
+        carriers.sort(key=lambda c: float(c.get("center_freq_hz", 0.0)))
+        f0_hz = float(data.get("source", {}).get("f0_hz", 0.0) or 0.0)
+
+        for k, carrier in enumerate(carriers):
+            fc = _carrier_fc_rf(carrier, f0_hz)
+            bw = _float_or_none(carrier.get("bandwidth_hz"))
+            snr = _float_or_none(carrier.get("snr_db"))
+            modulation = carrier.get("measured_modulation") or "—"
+            rs = _float_or_none(carrier.get("measured_symbol_rate_hz"))
+            alpha = _float_or_none(carrier.get("measured_rolloff"))
+            demod = carrier.get("demodulation") or {}
+            evm = _float_or_none(demod.get("evm_percent"))
+            values = (
+                f"{int(carrier.get('id', k)):02d}",
+                f"{fc / 1e6:.4f}" if fc is not None else "—",
+                f"{bw / 1e6:.4f}" if bw is not None else "—",
+                f"{snr:.2f}" if snr is not None else "—",
+                str(modulation),
+                _fmt_rs(rs),
+                f"{alpha:.2f}" if alpha is not None else "—",
+                f"{evm:.2f}" if evm is not None else "—",
+                str(carrier.get("dvb_standard") or "—"),
+                _carrier_modcod(carrier),
+                _carrier_pilots(carrier),
+                _carrier_state(carrier),
+            )
+            tag = f"carrier_{k % 20}"
+            self.tree.tag_configure(
+                tag, background=_pastel(self._cmap(k % 20))
+            )
+            self.tree.insert("", "end", values=values, tags=(tag,))
+
+
+# ---------------------------------------------------------------------------
+# Application principale
+# ---------------------------------------------------------------------------
+
+class CharacterizationApp(tk.Tk):
+    """Fenêtre principale."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("Caractérisation RF — Transpondeur")
+        self.geometry("1400x900")
+        self.minsize(1050, 680)
+
+        self._style()
+        self._events: "queue.Queue[Dict[str, Any]]" = queue.Queue()
+        self._stop_event = threading.Event()
+        self._process_lock = threading.Lock()
+        self._process: Optional[subprocess.Popen] = None
+        self._running = False
+        self._run_dir: Optional[str] = None
+        self._signal_path: Optional[str] = None
+        self._descriptor_path: Optional[str] = None
+        self._descriptor_is_new = True
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(QUEUE_POLL_MS, self._poll_events)
+
+    # -- style et construction ------------------------------------------
+
+    def _style(self) -> None:
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("Treeview", rowheight=24)
+        style.configure("Treeview.Heading", font=("", 9, "bold"))
+        style.configure("Status.TLabel", foreground="#374151")
+        style.configure(
+            "Source.TLabel", foreground="#6b7280", font=("", 9)
+        )
+
+    def _build_ui(self) -> None:
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill="both", expand=True, padx=6, pady=6)
+
+        self.processing_tab = ttk.Frame(notebook, padding=6)
+        self.parameters_tab = ParameterPanel(notebook, DEFAULT_RUNS_ROOT)
+        notebook.add(self.processing_tab, text="Processing")
+        notebook.add(self.parameters_tab, text="Parameters")
+
+        self._build_processing(self.processing_tab)
+
+    def _build_processing(self, parent: ttk.Frame) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(2, weight=4)
+        parent.grid_rowconfigure(3, weight=3)
+        parent.grid_rowconfigure(4, weight=0)
+
+        toolbar = ttk.Frame(parent)
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        self.btn_read = ttk.Button(
+            toolbar, text="Read signal", command=self._on_read_signal
+        )
+        self.btn_simulate = ttk.Button(
+            toolbar, text="Simulate", command=self._on_simulate
+        )
+        self.btn_stop = ttk.Button(
+            toolbar, text="Arrêter", command=self._on_stop, state="disabled"
+        )
+        self.btn_read.pack(side="left", padx=(0, 6))
+        self.btn_simulate.pack(side="left", padx=(0, 6))
+        self.btn_stop.pack(side="left")
+
+        status = ttk.Frame(parent)
+        status.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        status.columnconfigure(0, weight=1)
+        self.status_var = tk.StringVar(
+            value="Prêt. Chargez un descripteur ou lancez une simulation."
+        )
+        self.source_var = tk.StringVar(value="Source : —")
+        ttk.Label(
+            status, textvariable=self.status_var, style="Status.TLabel"
+        ).grid(row=0, column=0, sticky="w")
+        self.progress = ttk.Progressbar(
+            status, mode="determinate", maximum=100.0, length=260
+        )
+        self.progress.grid(row=0, column=1, sticky="e")
+        ttk.Label(
+            status, textvariable=self.source_var, style="Source.TLabel"
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        spectrum_frame = ttk.LabelFrame(
+            parent, text="Spectre du transpondeur", padding=4
+        )
+        spectrum_frame.grid(row=2, column=0, sticky="nsew", pady=(0, 6))
+        spectrum_frame.rowconfigure(0, weight=1)
+        spectrum_frame.columnconfigure(0, weight=1)
+        self.spectrum_view = SpectrumView(spectrum_frame)
+        self.spectrum_view.grid(row=0, column=0, sticky="nsew")
+
+        table_frame = ttk.LabelFrame(
+            parent, text="Porteuses détectées et caractéristiques", padding=4
+        )
+        table_frame.grid(row=3, column=0, sticky="nsew", pady=(0, 6))
+        table_frame.rowconfigure(0, weight=1)
+        table_frame.columnconfigure(0, weight=1)
+        self.table = CarrierTable(table_frame)
+        self.table.grid(row=0, column=0, sticky="nsew")
+
+        log_frame = ttk.LabelFrame(parent, text="Journal", padding=4)
+        log_frame.grid(row=4, column=0, sticky="nsew")
+        log_frame.rowconfigure(0, weight=1)
+        log_frame.columnconfigure(0, weight=1)
+        self.log_text = tk.Text(
+            log_frame,
+            height=7,
+            wrap="none",
+            state="disabled",
+            font=("TkFixedFont", 9),
+            background="#111827",
+            foreground="#e5e7eb",
+            insertbackground="#e5e7eb",
+        )
+        ybar = ttk.Scrollbar(
+            log_frame, orient="vertical", command=self.log_text.yview
+        )
+        xbar = ttk.Scrollbar(
+            log_frame, orient="horizontal", command=self.log_text.xview
+        )
+        self.log_text.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+
+    # -- file d'événements ----------------------------------------------
+
+    def _emit(self, kind: str, **payload: Any) -> None:
+        self._events.put({"type": kind, **payload})
+
+    def _poll_events(self) -> None:
+        try:
+            while True:
+                event = self._events.get_nowait()
+                self._handle_event(event)
+        except queue.Empty:
+            pass
+        self.after(QUEUE_POLL_MS, self._poll_events)
+
+    def _handle_event(self, event: Dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "log":
+            self._append_log(str(event.get("text", "")))
+        elif kind == "status":
+            self.status_var.set(str(event.get("text", "")))
+        elif kind == "stage":
+            index = int(event.get("index", 0))
+            total = max(1, int(event.get("total", 1)))
+            name = str(event.get("name", ""))
+            self.status_var.set(f"Étape {index}/{total} : {name}")
+            self.progress["value"] = 100.0 * (index - 1) / total
+        elif kind == "progress":
+            self.progress["value"] = float(event.get("value", 0.0))
+        elif kind == "source":
+            self._signal_path = event.get("signal_path")
+            self._descriptor_path = event.get("descriptor_path")
+            self._run_dir = event.get("run_dir")
+            self._descriptor_is_new = bool(
+                event.get("is_descriptor", True)
+            )
+            self.source_var.set(
+                f"Source : {os.path.basename(self._signal_path or '—')}"
+                f"   ·   Descripteur : "
+                f"{os.path.basename(self._descriptor_path or '—')}"
+                f"   ·   Run : {self._run_dir or '—'}"
+            )
+        elif kind == "spectrum":
+            self.spectrum_view.set_spectrum(
+                f_base_mhz=event["f_base_mhz"],
+                psd_db=event["psd_db"],
+                fs=float(event["fs"]),
+                bandwidth=float(event["bandwidth"]),
+                f0_hz=float(event["f0_hz"]),
+            )
+        elif kind == "data":
+            data = event.get("data") or {"carriers": []}
+            self.spectrum_view.update_data(data)
+            self.table.update_carriers(data)
+        elif kind == "done":
+            self._finish_run(True, "Traitement terminé.")
+            if event.get("open_folder"):
+                self._open_folder(self._run_dir)
+        elif kind == "cancelled":
+            self._finish_run(False, "Traitement interrompu.")
+        elif kind == "error":
+            message = str(event.get("message", "Erreur inconnue."))
+            self._finish_run(False, "Erreur de traitement.")
+            messagebox.showerror("Erreur de traitement", message)
+
+    def _append_log(self, line: str) -> None:
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line + "\n")
+        line_count = int(self.log_text.index("end-1c").split(".")[0])
+        if line_count > LOG_MAX_LINES:
+            self.log_text.delete(
+                "1.0", f"{line_count - LOG_MAX_LINES + 200}.0"
+            )
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    def _finish_run(self, success: bool, message: str) -> None:
+        self._running = False
+        self.btn_read.configure(state="normal")
+        self.btn_simulate.configure(state="normal")
+        self.btn_stop.configure(state="disabled")
+        self.status_var.set(message)
+        if success:
+            self.progress["value"] = 100.0
+        with self._process_lock:
+            self._process = None
+
+    # -- lancement -------------------------------------------------------
+
+    def _on_read_signal(self) -> None:
+        if self._running:
+            return
+        path = filedialog.askopenfilename(
+            title="Choisir le descripteur d'acquisition",
+            filetypes=(("Descripteur JSON", "*.json"), ("Tous", "*")),
+        )
+        if not path:
+            return
+        try:
+            params = self.parameters_tab.collect(include_simulation=False)
+            signal_path, is_new = _resolve_descriptor_signal(path)
+        except Exception as exc:
+            messagebox.showerror("Signal invalide", str(exc))
+            return
+
+        try:
+            run_dir = self._create_run_dir(
+                "read", descriptor_path=path,
+                runs_root=params["runs_root"],
+            )
+        except Exception as exc:
+            messagebox.showerror("Répertoire de run", str(exc))
+            return
+
+        self._start_run(
+            mode="read",
+            descriptor_path=os.path.abspath(path),
+            signal_path=signal_path,
+            is_descriptor=is_new,
+            params=params,
+            run_dir=run_dir,
+        )
+
+    def _on_simulate(self) -> None:
+        if self._running:
+            return
+        try:
+            params = self.parameters_tab.collect(include_simulation=True)
+        except Exception as exc:
+            messagebox.showerror("Paramètres invalides", str(exc))
+            return
+
+        try:
+            run_dir = self._create_run_dir(
+                "simulate", runs_root=params["runs_root"]
+            )
+        except Exception as exc:
+            messagebox.showerror("Répertoire de run", str(exc))
+            return
+
+        self._start_run(
+            mode="simulate",
+            descriptor_path=None,
+            signal_path=None,
+            is_descriptor=True,
+            params=params,
+            run_dir=run_dir,
+        )
+
+    def _create_run_dir(
+        self,
+        mode: str,
+        *,
+        runs_root: str,
+        descriptor_path: Optional[str] = None,
+    ) -> str:
+        root = os.path.abspath(os.path.expanduser(runs_root))
+        os.makedirs(root, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        if mode == "simulate":
+            name = f"gui_sim_{stamp}"
+        else:
+            stem = os.path.splitext(
+                os.path.basename(descriptor_path or "signal")
+            )[0] or "signal"
+            name = f"gui_{stem}_{stamp}"
+        path = os.path.join(root, name)
+        suffix = 1
+        while os.path.exists(path):
+            path = os.path.join(root, f"{name}_{suffix}")
+            suffix += 1
+        os.makedirs(path, exist_ok=False)
+        return path
+
+    def _start_run(
+        self,
+        *,
+        mode: str,
+        descriptor_path: Optional[str],
+        signal_path: Optional[str],
+        is_descriptor: bool,
+        params: Dict[str, Any],
+        run_dir: str,
+    ) -> None:
+        self._running = True
+        self._stop_event.clear()
+        self.btn_read.configure(state="disabled")
+        self.btn_simulate.configure(state="disabled")
+        self.btn_stop.configure(state="normal")
+        self.progress["value"] = 0.0
+        self.status_var.set("Démarrage du traitement…")
+        self.source_var.set(f"Run : {run_dir}")
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+        self.table.update_carriers({"carriers": []})
+        self.spectrum_view.clear()
+
+        self._run_dir = run_dir
+        self._signal_path = signal_path
+        self._descriptor_path = descriptor_path
+        self._descriptor_is_new = is_descriptor
+
+        worker = threading.Thread(
+            target=self._pipeline_worker,
+            args=(
+                mode, descriptor_path, signal_path, is_descriptor,
+                params, run_dir,
+            ),
+            daemon=True,
+        )
+        worker.start()
+
+    def _on_stop(self) -> None:
+        if not self._running:
+            return
+        self.status_var.set("Interruption demandée…")
+        self._stop_event.set()
+        with self._process_lock:
+            proc = self._process
+        if proc is not None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _on_close(self) -> None:
+        if self._running:
+            if not messagebox.askyesno(
+                "Quitter",
+                "Un traitement est en cours. Voulez-vous l'interrompre "
+                "et quitter ?",
+            ):
+                return
+            self._stop_event.set()
+            with self._process_lock:
+                proc = self._process
+            if proc is not None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        self.destroy()
+
+    def _open_folder(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+        except Exception as exc:
+            self._append_log(f"[GUI] Impossible d'ouvrir le dossier : {exc}")
+
+    # -- worker ----------------------------------------------------------
+
+    def _pipeline_worker(
+        self,
+        mode: str,
+        descriptor_path: Optional[str],
+        signal_path: Optional[str],
+        is_descriptor: bool,
+        params: Dict[str, Any],
+        run_dir: str,
+    ) -> None:
+        try:
+            if mode == "simulate":
+                total = 7
+                self._emit(
+                    "stage", index=1, total=total,
+                    name="Simulation du transpondeur",
+                )
+                self._run_command(self._simulation_command(params), run_dir)
+                signal_path = os.path.join(run_dir, "signal.bin")
+                descriptor_path = os.path.join(run_dir, "acquisition.json")
+                is_descriptor = True
+                self._emit("progress", value=100.0 / total)
+
+                self._emit(
+                    "source",
+                    signal_path=signal_path,
+                    descriptor_path=descriptor_path,
+                    run_dir=run_dir,
+                    is_descriptor=True,
+                )
+                self._emit("data", data={"carriers": []})
+                self._emit("status", text="Calcul du spectre initial…")
+                self._emit_spectrum(
+                    run_dir, signal_path, descriptor_path, params,
+                    {"carriers": []},
+                )
+                start_index = 2
+            else:
+                total = 6
+                if signal_path is None or descriptor_path is None:
+                    raise RuntimeError(
+                        "Descripteur ou fichier I/Q manquant."
+                    )
+                self._emit(
+                    "source",
+                    signal_path=signal_path,
+                    descriptor_path=descriptor_path,
+                    run_dir=run_dir,
+                    is_descriptor=is_descriptor,
+                )
+                self._emit("data", data={"carriers": []})
+                self._emit("status", text="Calcul du spectre initial…")
+                self._emit_spectrum(
+                    run_dir, signal_path, descriptor_path, params,
+                    {"carriers": []},
+                )
+                start_index = 1
+
+            steps = self._processing_commands(
+                params, signal_path, descriptor_path, is_descriptor
+            )
+            for index, (name, command) in enumerate(
+                steps, start=start_index
+            ):
+                if self._stop_event.is_set():
+                    raise PipelineCancelled()
+                self._emit(
+                    "stage", index=index, total=total,
+                    name=STEP_LABELS[name],
+                )
+                self._run_command(command, run_dir)
+                data = _safe_read_json(
+                    os.path.join(run_dir, "carriers.json")
+                )
+                if data is not None:
+                    self._emit("data", data=data)
+                self._emit("progress", value=100.0 * index / total)
+
+            self._emit(
+                "done", run_dir=run_dir,
+                open_folder=bool(params.get("open_folder")),
+            )
+        except PipelineCancelled:
+            self._emit("cancelled")
+        except Exception as exc:
+            self._emit("error", message=str(exc))
+        finally:
+            with self._process_lock:
+                self._process = None
+
+    def _run_command(
+        self, command: Sequence[str], run_dir: str
+    ) -> None:
+        if self._stop_event.is_set():
+            raise PipelineCancelled()
+
+        self._emit("log", text="$ " + shlex.join(command))
+        env = os.environ.copy()
+        env["MPLBACKEND"] = "Agg"
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+
+        proc = subprocess.Popen(
+            list(command),
+            cwd=run_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        with self._process_lock:
+            self._process = proc
+
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if self._stop_event.is_set():
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                    raise PipelineCancelled()
+                self._emit("log", text=line.rstrip("\n"))
+            returncode = proc.wait()
+        finally:
+            with self._process_lock:
+                self._process = None
+
+        if self._stop_event.is_set():
+            raise PipelineCancelled()
+        if returncode != 0:
+            script = os.path.basename(command[1])
+            raise RuntimeError(
+                f"La commande {script} a échoué (code {returncode}). "
+                "Consultez le journal pour le détail."
+            )
+
+    def _emit_spectrum(
+        self,
+        run_dir: str,
+        signal_path: str,
+        descriptor_path: str,
+        params: Dict[str, Any],
+        data: Dict[str, Any],
+    ) -> None:
+        try:
+            (
+                f_base_mhz,
+                psd_db,
+                fs,
+                bandwidth,
+                _signal_used,
+                _params_used,
+                f0_hz,
+            ) = summarize.load_spectrum(
+                data=data or {"carriers": []},
+                base_dir=run_dir,
+                signal_path=signal_path,
+                params_path=descriptor_path,
+                nperseg=params.get("spectrum_nperseg"),
+            )
+        except Exception as exc:
+            self._emit("log", text=f"[GUI] Spectre indisponible : {exc}")
+            return
+        self._emit(
+            "spectrum",
+            f_base_mhz=f_base_mhz,
+            psd_db=psd_db,
+            fs=fs,
+            bandwidth=bandwidth,
+            f0_hz=f0_hz,
+        )
+
+    # -- construction des commandes -------------------------------------
+
+    def _simulation_command(self, params: Dict[str, Any]) -> List[str]:
+        command = [
+            sys.executable, _script("transponder.py"),
+            "--duration", _g(params["duration"]),
+            "--f0", _g(params["f0"]),
+            "--fs", _g(params["fs"]),
+            "--bandwidth", _g(params["bandwidth"]),
+            "--format", params["format"],
+            "--peak-fraction", _g(params["peak_fraction"]),
+            "--seed", str(params["seed"]),
+            "--output", "signal.bin",
+            "--json", "signal_params.json",
+            "--descriptor", "acquisition.json",
+            "--spectrum", "spectrum.png",
+            "--no-show",
+            "--dvb-share", _g(params["dvb_share"]),
+            "--dvb-standards", params["dvb_standards"],
+            "--qpsk-mode", params["qpsk_mode"],
+        ]
+        if params.get("carriers") is not None:
+            command += ["--carriers", str(params["carriers"])]
+        if params.get("modulations"):
+            command += ["--modulations", params["modulations"]]
+        return command
+
+    def _processing_commands(
+        self,
+        params: Dict[str, Any],
+        signal_path: str,
+        descriptor_path: str,
+        is_descriptor: bool,
+    ) -> List[Tuple[str, List[str]]]:
+        return [
+            (
+                "detect",
+                self._detect_command(
+                    params, signal_path, descriptor_path, is_descriptor
+                ),
+            ),
+            (
+                "channelize",
+                self._channelize_command(
+                    params, signal_path, descriptor_path
+                ),
+            ),
+            ("analyze", self._analyze_command(params)),
+            ("demodulate", self._demodulate_command(params)),
+            ("dvb_detect", self._dvb_detect_command(params)),
+            (
+                "summarize",
+                self._summarize_command(
+                    params, signal_path, descriptor_path
+                ),
+            ),
+        ]
+
+    def _detect_command(
+        self,
+        params: Dict[str, Any],
+        signal_path: str,
+        descriptor_path: str,
+        is_descriptor: bool,
+    ) -> List[str]:
+        command = [
+            sys.executable, _script("detect.py"),
+            "--signal", signal_path,
+            "--descriptor" if is_descriptor else "--params", descriptor_path,
+            "--output", "carriers.json",
+            "--plot", "detection.png",
+            "--no-show",
+            "--threshold-db", _g(params["threshold_db"]),
+            "--cfar-percentile", _g(params["cfar_percentile"]),
+            "--prominence-db", _g(params["prominence_db"]),
+            "--edge-drop-db", _g(params["edge_drop_db"]),
+            "--edge-floor-db", _g(params["edge_floor_db"]),
+        ]
+        if params.get("det_nperseg") is not None:
+            command += ["--nperseg", str(params["det_nperseg"])]
+        if params.get("cfar_window_mhz") is not None:
+            command += [
+                "--cfar-window-mhz", _g(params["cfar_window_mhz"])
+            ]
+        if not params.get("refine", True):
+            command += ["--no-refine"]
+        return command
+
+    def _channelize_command(
+        self,
+        params: Dict[str, Any],
+        signal_path: str,
+        descriptor_path: str,
+    ) -> List[str]:
+        command = [
+            sys.executable, _script("channelize.py"),
+            "--carriers", "carriers.json",
+            "--signal", signal_path,
+            "--params", descriptor_path,
+            "--outdir", "channels",
+            "--oversampling", _g(params["oversampling"]),
+            "--quiet",
+        ]
+        if params.get("generate_figures"):
+            command += ["--plot", "channels.png"]
+        else:
+            command += ["--no-plot"]
+        return command
+
+    def _analyze_command(self, params: Dict[str, Any]) -> List[str]:
+        command = [
+            sys.executable, _script("analyze.py"),
+            "--carriers", "carriers.json",
+            "--quiet",
+        ]
+        if params.get("generate_figures"):
+            command += [
+                "--plot", "analysis.png",
+                "--cyclo-plot", "cyclospectrum.png",
+            ]
+        else:
+            command += ["--no-plot"]
+        if params.get("ana_nperseg") is not None:
+            command += ["--nperseg", str(params["ana_nperseg"])]
+        command += [
+            "--cyclo-search-percent", _g(params["cyclo_search_percent"]),
+            "--cyclo-min-prominence-db",
+            _g(params["cyclo_min_prominence_db"]),
+        ]
+        return command
+
+    def _demodulate_command(self, params: Dict[str, Any]) -> List[str]:
+        command = [
+            sys.executable, _script("demodulate.py"),
+            "--carriers", "carriers.json",
+            "--outdir", "symbols",
+            "--sps", str(params["dem_sps"]),
+            "--span", str(params["dem_span"]),
+            "--cfo-search-khz", _g(params["dem_cfo_search_khz"]),
+            "--quiet",
+        ]
+        if params.get("generate_figures"):
+            command += ["--plot", "constellations.png"]
+        else:
+            command += ["--no-plot"]
+        return command
+
+    def _dvb_detect_command(self, params: Dict[str, Any]) -> List[str]:
+        command = [
+            sys.executable, _script("dvb_detect.py"),
+            "--carriers", "carriers.json",
+            "--symbols-dir", "symbols",
+            "--ts-dir", "dvb_s_ts",
+            "--pfa", _g(params["dvb_pfa"]),
+            "--rm-metric-ratio", _g(params["dvb_rm_metric_ratio"]),
+            "--dvbs-min-symbols", str(params["dvb_min_symbols"]),
+            "--quiet",
+        ]
+        if params.get("dvb_max_candidates") is not None:
+            command += [
+                "--max-candidates", str(params["dvb_max_candidates"])
+            ]
+        if not params.get("dvb_enable_dvbs", True):
+            command += ["--no-dvbs"]
+        return command
+
+    def _summarize_command(
+        self,
+        params: Dict[str, Any],
+        signal_path: str,
+        descriptor_path: str,
+    ) -> List[str]:
+        command = [
+            sys.executable, _script("summarize.py"),
+            "--carriers", "carriers.json",
+            "--signal", signal_path,
+            "--params", descriptor_path,
+            "--output", "summary.png",
+            "--no-show",
+        ]
+        if params.get("spectrum_nperseg") is not None:
+            command += [
+                "--nperseg", str(params["spectrum_nperseg"])
+            ]
+        return command
+
+
+# ---------------------------------------------------------------------------
+# Point d'entrée
+# ---------------------------------------------------------------------------
+
+def main() -> int:
+    try:
+        app = CharacterizationApp()
+    except Exception as exc:  # pragma: no cover - dépend de l'environnement
+        print(f"Impossible de démarrer la GUI : {exc}", file=sys.stderr)
+        return 1
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

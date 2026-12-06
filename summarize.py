@@ -327,6 +327,117 @@ def _noise_floor_curve(
     return f_mhz, floor
 
 
+def plot_spectrum_panel(
+    ax,
+    f_mhz: np.ndarray,
+    psd_db: np.ndarray,
+    bandwidth: float,
+    f0_hz: float,
+    carriers: Sequence[Dict[str, Any]],
+    data: Dict[str, Any],
+    f_base_mhz: np.ndarray,
+    title: Optional[str] = None,
+) -> None:
+    """Trace le panneau spectre (PSD, plancher et supports colorés).
+
+    Cette fonction est partagée par :func:`build_summary_figure` et par la
+    GUI ``characterization_gui.py`` afin que la vue finale soit identique
+    au spectre de ``summary.png`` (sans les vignettes).
+    """
+    import matplotlib.pyplot as plt
+
+    n = len(carriers)
+    bw_mhz = bandwidth / 1e6
+    f0_mhz = f0_hz / 1e6
+    cmap = plt.get_cmap("tab20")
+    colors = [cmap(i % 20) for i in range(max(n, 1))]
+
+    ax.plot(f_mhz, psd_db, color="#334155", lw=0.85, label="PSD Welch")
+    ax.set_xlim(
+        f0_mhz - bw_mhz / 2.0 * 1.02,
+        f0_mhz + bw_mhz / 2.0 * 1.02,
+    )
+    p_lo = float(np.percentile(psd_db, 1.0) - 5.0)
+    p_hi = float(np.max(psd_db) + 7.0)
+    ax.set_ylim(p_lo, p_hi)
+
+    # Courbe du plancher de bruit estimé (suit les ondulations du plancher).
+    # On lui passe la grille en bande de base, puis on décale à l'affichage.
+    nf_f_mhz, nf_level_db = _noise_floor_curve(data, f_base_mhz, psd_db)
+
+    ax.set_xlabel(
+        "Fréquence RF (MHz)" if f0_hz != 0.0 else "Fréquence (MHz)",
+        fontsize=10,
+    )
+    ax.set_ylabel("Densité spectrale (dB/Hz)", fontsize=10)
+    ax.grid(alpha=0.25)
+    ax.tick_params(labelsize=9)
+    ax.set_title(
+        title if title is not None else (
+            f"Spectre du transpondeur ({bw_mhz:.0f} MHz) — "
+            f"{n} porteuse(s) détectée(s)"
+        ),
+        fontsize=13,
+        fontweight="bold",
+        pad=8,
+    )
+    ax.axvline(f0_mhz - bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
+    ax.axvline(f0_mhz + bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
+
+    for k, carrier in enumerate(carriers):
+        color = colors[k % len(colors)]
+        cid = int(carrier.get("id", k))
+        fc = _finite(carrier.get("center_freq_hz"))
+        if fc is None:
+            continue
+        bw_carrier = _finite(carrier.get("bandwidth_hz")) or 0.0
+        occupied = carrier.get("occupied_band_hz")
+        if occupied and len(occupied) == 2:
+            lo, hi = float(occupied[0]), float(occupied[1])
+        else:
+            lo, hi = fc - bw_carrier / 2.0, fc + bw_carrier / 2.0
+        lo_mhz, hi_mhz = (lo + f0_hz) / 1e6, (hi + f0_hz) / 1e6
+        fc_mhz = (fc + f0_hz) / 1e6
+
+        ax.axvspan(lo_mhz, hi_mhz, color=color, alpha=0.14, lw=0)
+        ax.axvline(fc_mhz, color=color, lw=1.0, alpha=0.95)
+
+        y_label = p_hi - 1.2 - (k % 3) * 2.0
+        ax.annotate(
+            f"#{cid:02d}",
+            xy=(fc_mhz, y_label),
+            ha="center",
+            va="center",
+            fontsize=7.5,
+            fontweight="bold",
+            color="#111827",
+            bbox=dict(
+                boxstyle="round,pad=0.18",
+                facecolor=(color[0], color[1], color[2], 0.16),
+                edgecolor=color,
+                lw=1.0,
+            ),
+        )
+
+    if nf_f_mhz is not None and nf_level_db is not None:
+        ax.plot(
+            nf_f_mhz + f0_mhz,
+            nf_level_db,
+            color="#111827",
+            lw=1.35,
+            ls="--",
+            zorder=6,
+            label="Plancher de bruit estimé (OS-CFAR)",
+        )
+        ax.legend(
+            loc="lower left",
+            fontsize=8,
+            framealpha=0.92,
+            facecolor="white",
+            edgecolor="#d1d5db",
+        )
+
+
 def build_summary_figure(
     data: Dict[str, Any],
     base_dir: str,
@@ -376,93 +487,20 @@ def build_summary_figure(
     )
     ax_spec = fig.add_subplot(gs[0])
 
-    bw_mhz = bandwidth / 1e6
     cmap = plt.get_cmap("tab20")
     colors = [cmap(i % 20) for i in range(max(n, 1))]
 
     # --- Panneau spectre -------------------------------------------------
-    ax_spec.plot(f_mhz, psd_db, color="#334155", lw=0.85, label="PSD Welch")
-    ax_spec.set_xlim(
-        f0_mhz - bw_mhz / 2.0 * 1.02,
-        f0_mhz + bw_mhz / 2.0 * 1.02,
+    plot_spectrum_panel(
+        ax_spec,
+        f_mhz,
+        psd_db,
+        bandwidth,
+        f0_hz,
+        carriers,
+        data,
+        f_base_mhz,
     )
-    p_lo = float(np.percentile(psd_db, 1.0) - 5.0)
-    p_hi = float(np.max(psd_db) + 7.0)
-    ax_spec.set_ylim(p_lo, p_hi)
-
-    # Courbe du plancher de bruit estimé (suit les ondulations du plancher).
-    # On lui passe la grille en bande de base, puis on décale à l'affichage.
-    nf_f_mhz, nf_level_db = _noise_floor_curve(data, f_base_mhz, psd_db)
-
-    ax_spec.set_xlabel(
-        "Fréquence RF (MHz)" if f0_hz != 0.0 else "Fréquence (MHz)",
-        fontsize=10,
-    )
-    ax_spec.set_ylabel("Densité spectrale (dB/Hz)", fontsize=10)
-    ax_spec.grid(alpha=0.25)
-    ax_spec.tick_params(labelsize=9)
-    ax_spec.set_title(
-        f"Spectre du transpondeur ({bw_mhz:.0f} MHz) — "
-        f"{n} porteuse(s) détectée(s)",
-        fontsize=13,
-        fontweight="bold",
-        pad=8,
-    )
-    ax_spec.axvline(f0_mhz - bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
-    ax_spec.axvline(f0_mhz + bw_mhz / 2.0, color="#111827", lw=0.8, ls=":")
-
-    for k, carrier in enumerate(carriers):
-        color = colors[k % len(colors)]
-        cid = int(carrier.get("id", k))
-        fc = _finite(carrier.get("center_freq_hz"))
-        if fc is None:
-            continue
-        bw_carrier = _finite(carrier.get("bandwidth_hz")) or 0.0
-        occupied = carrier.get("occupied_band_hz")
-        if occupied and len(occupied) == 2:
-            lo, hi = float(occupied[0]), float(occupied[1])
-        else:
-            lo, hi = fc - bw_carrier / 2.0, fc + bw_carrier / 2.0
-        lo_mhz, hi_mhz = (lo + f0_hz) / 1e6, (hi + f0_hz) / 1e6
-        fc_mhz = (fc + f0_hz) / 1e6
-
-        ax_spec.axvspan(lo_mhz, hi_mhz, color=color, alpha=0.14, lw=0)
-        ax_spec.axvline(fc_mhz, color=color, lw=1.0, alpha=0.95)
-
-        y_label = p_hi - 1.2 - (k % 3) * 2.0
-        ax_spec.annotate(
-            f"#{cid:02d}",
-            xy=(fc_mhz, y_label),
-            ha="center",
-            va="center",
-            fontsize=7.5,
-            fontweight="bold",
-            color="#111827",
-            bbox=dict(
-                boxstyle="round,pad=0.18",
-                facecolor=(color[0], color[1], color[2], 0.16),
-                edgecolor=color,
-                lw=1.0,
-            ),
-        )
-
-    if nf_f_mhz is not None and nf_level_db is not None:
-        ax_spec.plot(
-            nf_f_mhz + f0_mhz,
-            nf_level_db,
-            color="#111827",
-            lw=1.35,
-            ls="--",
-            zorder=6,
-            label="Plancher de bruit estimé (OS-CFAR)",
-        )
-        ax_spec.legend(
-            loc="lower left",
-            fontsize=8,
-            framealpha=0.92,
-            facecolor="white",
-            edgecolor="#d1d5db",
-        )
 
     fig.suptitle(
         "Vue d'ensemble : spectre et caractéristiques des porteuses",

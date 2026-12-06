@@ -54,6 +54,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 - [Prérequis](#prérequis)
 - [Installation](#installation)
 - [Démarrage rapide](#démarrage-rapide)
+- [Interface graphique](#interface-graphique)
 - [Détection DVB-S / DVB-S2 / DVB-S2X](#détection-dvb-s--dvb-s2--dvb-s2x)
 - [Utilisation détaillée](#utilisation-détaillée)
 - [Fichiers et formats](#fichiers-et-formats)
@@ -77,6 +78,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 | 6 | `dvb_detect.py` | Détecte DVB-S2/S2X (SOF+PLS) puis DVB-S en second recours QPSK | champs DVB dans `carriers.json`, trames DVB-S dans `dvb_s_ts/` |
 | 7 | `summarize.py` | Figure de synthèse : spectre coloré par porteuse + vignettes | `summary.png` |
 | — | `orchestrator.py` | Enchaîne les sept étapes avec une graine et un manifeste rejouable | `orchestrator.log`, `orchestrator_run.json` |
+| — | `characterization_gui.py` | Interface Tkinter : chargement/simulation, enchaînement asynchrone, spectre et tableau temps réel, paramètres | `runs/gui_*/` |
 
 ```
 transponder.py → detect.py → channelize.py → analyze.py → demodulate.py
@@ -144,6 +146,8 @@ quantification.
 
 - **Python 3.9+**
 - **NumPy**, **SciPy**, **Matplotlib**
+- **Tkinter** (`python3-tk` sur certaines distributions) pour
+  `characterization_gui.py`
 - **CommPy**, **reedsolo** pour la chaîne DVB-S ; `commpy[fast]` installe
   aussi **Numba** (Viterbi accéléré, repli Python pur sans Numba)
 
@@ -212,6 +216,39 @@ python3 dvb_detect.py --no-dvbs
 À la fin du run, ouvrir `summary.png` : chaque vignette indique, le cas
 échéant et sur une seule ligne, la norme DVB, le MODCOD ou le rendement
 DVB-S, et la présence de pilotes.
+
+---
+
+## Interface graphique
+
+Lancer l'interface Tkinter :
+
+```bash
+python3 characterization_gui.py
+```
+
+L'onglet **Processing** propose deux modes de démarrage :
+
+- **Read signal** : choisir un descripteur `acquisition.json` (ou un ancien
+  `signal_params.json`) ; le fichier I/Q associé est lu via son
+  descripteur, puis la chaîne est enchaînée automatiquement ;
+- **Simulate** : générer un signal avec les paramètres de l'onglet
+  **Parameters**, puis enchaîner immédiatement les traitements.
+
+Le spectre se met à jour au fil des étapes : PSD seule au chargement, puis
+supports colorés et plancher de bruit après la détection. La vue finale
+reprend le panneau spectre de `summary.png`, sans les vignettes. Le tableau
+sous le spectre liste les porteuses et s'enrichit progressivement : `Fc`,
+bande, SNR, modulation, `Rs`, roll-off, EVM, norme DVB, MODCOD ou rendement
+DVB-S, pilotes et état de traitement.
+
+L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
+`F0`, `Fs`, bande, porteuses, modulations, graine, DVB, format I/Q,
+headroom), détection CFAR, canalisation, analyse, démodulation, détection
+DVB et espace de travail. Les runs sont créés sous `runs/gui_*/`.
+
+Le traitement s'exécute dans un thread séparé ; l'interface reste réactive
+et le bouton **Arrêter** interrompt le sous-processus en cours.
 
 ---
 
@@ -616,6 +653,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── dvb_detect.py                 # Étape 6 — détection DVB-S/S2/S2X
 ├── summarize.py                  # Étape 7 — figure de synthèse
 ├── orchestrator.py               # Pipeline complet
+├── characterization_gui.py       # Interface Tkinter de pilotage
 ├── detector.py                   # Détecteur SOF + PLS (DVB-S2/S2X)
 ├── dvb_tables.py                 # Tables ETSI EN 302 307-1/-2
 ├── simulator.py                  # Simulateur de trames DVB-S2/S2X

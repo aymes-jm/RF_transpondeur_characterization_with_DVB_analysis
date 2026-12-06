@@ -9,7 +9,9 @@ Banc de test des composantes continues indésirables du simulateur.
 Objectifs
 ---------
 1. Vérifier que l'entrelaceur DVB-S ne génère plus la longue suite de
-   symboles identiques (raie DC) due aux FIFO vides au démarrage.
+   symboles identiques (raie DC) due aux FIFO vides au démarrage, y compris
+   à durée courte (0,1 s) où la queue de flush de l'entrelaceur pourrait
+   entrer dans la fenêtre livrée.
 2. Vérifier que le SOF/PLS DVB-S2/S2X ne produit pas de raie significative,
    avec ou sans pilotes.  Les symboles de pilote sont aléatoires (comme le
    payload) : la représentativité du simulateur se limite au SOF, au PLS, à
@@ -57,14 +59,16 @@ def _line_to_plateau(y: np.ndarray) -> float:
     return float(10.0 * np.log10(max(p[k], 1e-30) / plateau))
 
 
-def _carrier(dvbs_rate: str, seed: int) -> np.ndarray:
+def _carrier(
+    dvbs_rate: str, seed: int, duration: float = DURATION
+) -> np.ndarray:
     y, _ = T.generate_carrier(
         np.random.default_rng(seed),
         SYMBOL_RATE,
         ROLLOFF,
         "QPSK",
         FS,
-        DURATION,
+        duration,
         dvbs_spec={
             "code_rate": dvbs_rate,
             "bit_shift": seed % 8,
@@ -74,19 +78,25 @@ def _carrier(dvbs_rate: str, seed: int) -> np.ndarray:
     return y
 
 
-def check_dvbs_dc() -> bool:
-    print("\n=== DVB-S : biais DC après amorçage de l'entrelaceur ===")
+def _check_dvbs_rates(
+    title: str, duration: float, mean_limit: float, line_limit: float
+) -> bool:
+    print(f"\n=== {title} ===")
     ok = True
     for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
         means = []
         lines = []
         for seed in (0, 1):
-            y = _carrier(rate, seed)
+            y = _carrier(rate, seed, duration=duration)
             means.append(float(abs(np.mean(y))))
             lines.append(_line_to_plateau(y))
         max_mean = max(means)
         max_line = max(lines)
-        state = "OK" if max_mean < 4e-3 and max_line < 2.0 else "ÉCHEC"
+        state = (
+            "OK"
+            if max_mean < mean_limit and max_line < line_limit
+            else "ÉCHEC"
+        )
         if state != "OK":
             ok = False
         print(
@@ -95,6 +105,21 @@ def check_dvbs_dc() -> bool:
             f"raie/plateau max={max_line:+.2f} dB"
         )
     return ok
+
+
+def check_dvbs_dc() -> bool:
+    return _check_dvbs_rates(
+        "DVB-S : biais DC après amorçage de l'entrelaceur",
+        DURATION, 4e-3, 2.0,
+    )
+
+
+def check_dvbs_short_duration() -> bool:
+    """À 0,1 s, la queue de flush de l'entrelaceur ne doit pas entrer."""
+    return _check_dvbs_rates(
+        "DVB-S : durée courte 0,1 s (queue de flush exclue)",
+        0.1, 4e-3, 2.0,
+    )
 
 
 def _dvb2_candidate(modulation: str, standard: str):
@@ -212,6 +237,7 @@ def check_dvbs_detection_with_offset() -> bool:
 def main() -> int:
     checks = [
         check_dvbs_dc(),
+        check_dvbs_short_duration(),
         check_dvb2_dc(),
         check_srrc_window(),
         check_dvbs_detection_with_offset(),

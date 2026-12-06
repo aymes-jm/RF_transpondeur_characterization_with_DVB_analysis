@@ -410,7 +410,11 @@ def build_dvbs_symbol_sequence(
     convolutif, poinçonnage, QPSK) est celle du projet ``détecteur_DVB-S``.
     Le nombre de paquets TS est augmenté jusqu'à couvrir ``n_symbols``.
     """
-    from simulateur_dvbs import build_dvbs_symbols, generate_ts_packets_rng
+    from simulateur_dvbs import (
+        DEINT_DELAY,
+        build_dvbs_symbols,
+        generate_ts_packets_rng,
+    )
 
     code_rate = str(spec.get("code_rate", "1/2"))
     bit_shift = int(spec.get("bit_shift", 0))
@@ -423,11 +427,20 @@ def build_dvbs_symbol_sequence(
     # ``prime_bytes`` reste disponible pour un amorçage par rejet.
     prime_bytes = int(spec.get("prime_bytes", 0))
 
+    # ``convolutional_interleave(..., flush=True)`` ajoute DEINT_DELAY octets
+    # nuls en fin de flux pour vider les FIFO.  Ces zéros produisent une
+    # longue suite de symboles identiques (donc une raie DC) s'ils tombent
+    # dans la fenêtre livrée.  On exige donc de disposer de n_symbols utiles
+    # *plus* toute la queue de flush, et on ne prélève que les n_symbols
+    # premiers (données réelles).
+    rate = float(Fraction(code_rate))
+    flush_symbols = int(np.ceil(DEINT_DELAY * 8.0 * rate)) + 2 * SRRC_SPAN
+
     # Une trame de 8 paquets produit environ 25 à 31 ksymbols selon le
     # rendement.  On part d'une estimation large puis on double si besoin.
     n_frames = max(1, int(np.ceil(n_symbols / 20000.0)))
     symbols = np.zeros(0, dtype=np.complex128)
-    for _ in range(8):
+    for _ in range(10):
         ts_bytes = generate_ts_packets_rng(rng, n_frames)
         symbols = build_dvbs_symbols(
             ts_bytes,
@@ -438,7 +451,7 @@ def build_dvbs_symbol_sequence(
             prime_bytes=prime_bytes,
             fill_rng=rng,
         )
-        if symbols.size >= n_symbols:
+        if symbols.size >= n_symbols + flush_symbols:
             break
         n_frames *= 2
 

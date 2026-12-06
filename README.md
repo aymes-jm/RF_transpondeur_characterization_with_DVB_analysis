@@ -503,6 +503,13 @@ portion livrée est prélevée **après le transitoire du FIR SRRC** (marge de
 bits/octets, il n'exige plus que le flux commence sur le premier symbole de
 la chaîne d'émission.
 
+La **queue de flush de l'entrelaceur** (`DEINT_DELAY` octets nuls ajoutés
+pour vider les FIFO) est également exclue de la fenêtre livrée : le
+simulateur génère assez de symboles utiles **en plus** de cette queue, puis
+ne prélève que les `n_symbols` premiers. Sans cela, une durée courte
+(0,1 s) pouvait inclure une partie des zéros de flush et produire une raie
+au centre de la porteuse DVB-S, en particulier au rendement 7/8.
+
 La représentativité DVB-S2/S2X du simulateur est volontairement limitée au
 **SOF, au PLS, à la modulation de payload et à la longueur de trame**. En
 particulier, les pilotes subissent le scrambling de la séquence : leurs

@@ -247,11 +247,12 @@ correspondante sur le spectre ; inversement, cliquer une bande du spectre
 sélectionne et fait défiler la ligne correspondante dans le tableau.
 Cliquer hors des bandes désélectionne la porteuse.
 
-L'onglet **IQ Constellation** affiche les constellations après
-synchronisation, à partir des fichiers `symbols/carrier_XX.iq` produits par
-`demodulate.py`. Un sélecteur permet de choisir la porteuse ; la vue se met
-à jour automatiquement après la démodulation et suit également la sélection
-du tableau/spectre.
+L'onglet **IQ Constellation** affiche une **grille défilable de toutes les
+constellations** après synchronisation, à partir des fichiers
+`symbols/carrier_XX.iq` produits par `demodulate.py`. La porteuse
+sélectionnée dans le tableau ou le spectre est encadrée en orange et la
+grille défile automatiquement jusqu'à elle. Inversement, cliquer une
+constellation sélectionne la ligne du tableau et la bande du spectre.
 
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
 `F0`, `Fs`, bande, débits symboles min/max en kBd, porteuses, modulations,
@@ -460,6 +461,19 @@ reçoit `center_freq_hz`, `center_freq_rf_hz` (`F0 + center_freq_hz`),
 `noise_psd_db`, `cfar_margin_db`, etc. Pour un signal réel,
 `--descriptor` remplace `--params` : le format, le nom du fichier I/Q,
 `F0` et `Fs` suffisent.
+
+Deux modes CFAR sont disponibles :
+
+- **`auto`** (défaut) : passe grossière d'occupation, masque des porteuses,
+  recalcul du plancher sur les bins non masqués, puis fusion des supports
+  séparés par un creux trop faible. Ce mode est conçu pour les porteuses
+  larges (5, 10, 15 MHz) et les plateaux peu contrastés.
+- **`fixed`** : ancien OS-CFAR à fenêtre fixe, conservé pour comparaison.
+
+Options associées : `--cfar-mode`, `--coarse-threshold-db`,
+`--merge-dip-db` et `--merge-max-gap-ratio`. Le mode auto est validé par
+`test_cfar_wide.py` sur des porteuses de 5, 10 et 15 MHz, seules ou
+mélangées à des porteuses étroites.
 
 ### 3. Canalisation — `channelize.py`
 
@@ -677,6 +691,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── summarize.py                  # Étape 7 — figure de synthèse
 ├── orchestrator.py               # Pipeline complet
 ├── characterization_gui.py       # Interface Tkinter de pilotage
+├── test_cfar_wide.py             # Validation CFAR des porteuses larges
 ├── detector.py                   # Détecteur SOF + PLS (DVB-S2/S2X)
 ├── dvb_tables.py                 # Tables ETSI EN 302 307-1/-2
 ├── simulator.py                  # Simulateur de trames DVB-S2/S2X
@@ -724,6 +739,11 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   correspond à l'offset DC de la fenêtre simulée, dont la moyenne n'est pas
   exactement nulle sur une durée finie. Ce n'est pas une porteuse et elle
   n'est pas retirée, afin de ne pas altérer le signal.
+- Le CFAR `auto` corrige la détection des supports larges, mais l'estimation
+  CFO en aval reste sensible aux porteuses très larges et aux faibles SNR.
+  Une DVB-S large peut être correctement détectée puis échouer en
+  démodulation si le CFO résiduel est trop important ; ce point est
+  indépendant du CFAR.
 - Les détecteurs supposent des symboles à l'instant de décision, à un
   échantillon par symbole : c'est le format produit par `demodulate.py`.
 - Une erreur importante de rythme symbole ou de calage temporel en amont

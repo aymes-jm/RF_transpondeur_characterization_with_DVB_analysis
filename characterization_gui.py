@@ -75,9 +75,13 @@ from transponder import (
     constellation_points,
 )
 from detect import (
+    DEFAULT_CFAR_MODE,
     DEFAULT_CFAR_PERCENTILE,
+    DEFAULT_COARSE_THRESHOLD_DB,
     DEFAULT_EDGE_DROP_DB,
     DEFAULT_EDGE_FLOOR_DB,
+    DEFAULT_MERGE_DIP_DB,
+    DEFAULT_MERGE_MAX_GAP_RATIO,
     DEFAULT_PROMINENCE_DB,
     DEFAULT_THRESHOLD_DB,
 )
@@ -432,6 +436,10 @@ class ParameterPanel(ttk.Frame):
     def _build_detection(self, parent: ttk.Frame) -> None:
         frame = self._section(parent, "Détection CFAR")
         row = 0
+        row = self._combo(
+            frame, row, "Mode CFAR", "det_cfar_mode",
+            DEFAULT_CFAR_MODE, ("auto", "fixed"),
+        )
         row = self._entry(
             frame, row, "nperseg (vide = auto)", "det_nperseg", ""
         )
@@ -446,6 +454,18 @@ class ParameterPanel(ttk.Frame):
         row = self._entry(
             frame, row, "Fenêtre CFAR (MHz, vide = auto)",
             "det_cfar_window_mhz", "",
+        )
+        row = self._entry(
+            frame, row, "Seuil occupation (dB)",
+            "det_coarse_threshold_db", DEFAULT_COARSE_THRESHOLD_DB,
+        )
+        row = self._entry(
+            frame, row, "Creux de fusion (dB)", "det_merge_dip_db",
+            DEFAULT_MERGE_DIP_DB,
+        )
+        row = self._entry(
+            frame, row, "Creux max / largeur", "det_merge_max_gap_ratio",
+            DEFAULT_MERGE_MAX_GAP_RATIO,
         )
         row = self._entry(
             frame, row, "Proéminence (dB)", "det_prominence_db",
@@ -683,6 +703,7 @@ class ParameterPanel(ttk.Frame):
         params["det_nperseg"] = self._int(
             "det_nperseg", "nperseg détection", optional=True, lo=16
         )
+        params["cfar_mode"] = self._str("det_cfar_mode")
         params["threshold_db"] = self._float(
             "det_threshold_db", "Seuil CFAR"
         )
@@ -692,6 +713,16 @@ class ParameterPanel(ttk.Frame):
         params["cfar_window_mhz"] = self._float(
             "det_cfar_window_mhz", "Fenêtre CFAR",
             optional=True, lo=1e-9,
+        )
+        params["coarse_threshold_db"] = self._float(
+            "det_coarse_threshold_db", "Seuil occupation", lo=0.0
+        )
+        params["merge_dip_db"] = self._float(
+            "det_merge_dip_db", "Creux de fusion", lo=0.0
+        )
+        params["merge_max_gap_ratio"] = self._float(
+            "det_merge_max_gap_ratio", "Creux max / largeur",
+            lo=0.0,
         )
         params["prominence_db"] = self._float(
             "det_prominence_db", "Proéminence"
@@ -1102,65 +1133,113 @@ class CarrierTable(ttk.Frame):
 # ---------------------------------------------------------------------------
 
 class ConstellationView(ttk.Frame):
-    """Affiche les constellations après synchronisation.
+    """Affiche toutes les constellations après synchronisation.
 
     Les symboles sont lus dans les fichiers ``symbols/carrier_XX.iq``
-    produits par ``demodulate.py``.  Le sélecteur permet de passer d'une
-    porteuse à l'autre ; la vue se met à jour après l'étape de démodulation.
+    produits par ``demodulate.py``.  La grille est défilable ; la porteuse
+    sélectionnée dans le tableau ou le spectre est encadrée en orange.
+    Cliquer une constellation sélectionne à son tour la porteuse.
     """
+
+    MAX_POINTS_PER_CARRIER = 4000
 
     def __init__(self, master: tk.Misc):
         super().__init__(master)
         self._run_dir: Optional[str] = None
         self._data: Dict[str, Any] = {"carriers": []}
         self._carriers: List[Dict[str, Any]] = []
-        self._labels: List[str] = []
-        self._by_label: Dict[str, Dict[str, Any]] = {}
+        self._selected_carrier_id: Optional[int] = None
+        self._axes_by_id: Dict[Any, int] = {}
+        self._subplot_positions: Dict[int, Tuple[int, int]] = {}
+        self._symbol_cache: Dict[int, np.ndarray] = {}
+        self._nrows = 1
+        self._ncols = 1
         self.on_refresh: Optional[Callable[[], None]] = None
+        self.on_carrier_selected: Optional[Callable[[Optional[int]], None]] = None
 
         top = ttk.Frame(self)
         top.pack(fill="x", pady=(0, 4))
-        ttk.Label(top, text="Porteuse :").pack(side="left")
-        self.combo_var = tk.StringVar(value="")
-        self.combo = ttk.Combobox(
-            top, textvariable=self.combo_var, state="readonly", width=52
-        )
-        self.combo.pack(side="left", padx=(6, 8))
-        self.combo.bind("<<ComboboxSelected>>", self._on_select)
+        ttk.Label(
+            top, text="IQ Constellation", font=("", 11, "bold")
+        ).pack(side="left")
         ttk.Button(
             top, text="Actualiser", command=self._on_refresh
-        ).pack(side="left")
+        ).pack(side="left", padx=8)
         self.status_var = tk.StringVar(
             value="Aucune constellation disponible."
         )
         ttk.Label(
             top, textvariable=self.status_var, foreground="#6b7280"
         ).pack(side="left", padx=12)
+        ttk.Label(
+            top,
+            text="Cliquer une constellation pour sélectionner la porteuse.",
+            foreground="#6b7280",
+        ).pack(side="right")
+
+        body = ttk.Frame(self)
+        body.pack(fill="both", expand=True)
+        body.rowconfigure(0, weight=1)
+        body.columnconfigure(0, weight=1)
+        self._viewport = tk.Canvas(body, highlightthickness=0)
+        vbar = ttk.Scrollbar(
+            body, orient="vertical", command=self._viewport.yview
+        )
+        hbar = ttk.Scrollbar(
+            body, orient="horizontal", command=self._viewport.xview
+        )
+        self._viewport.configure(
+            yscrollcommand=vbar.set, xscrollcommand=hbar.set
+        )
+        self._viewport.grid(row=0, column=0, sticky="nsew")
+        vbar.grid(row=0, column=1, sticky="ns")
+        hbar.grid(row=1, column=0, sticky="ew")
 
         self.figure = Figure(
-            figsize=(10.0, 6.2), dpi=100, facecolor="white"
+            figsize=(10.0, 6.0), dpi=100, facecolor="white"
         )
-        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
-        self.canvas.get_tk_widget().pack(fill="both", expand=True)
-        self.toolbar = NavigationToolbar2Tk(
-            self.canvas, self, pack_toolbar=False
+        self.canvas = FigureCanvasTkAgg(
+            self.figure, master=self._viewport
         )
-        self.toolbar.update()
-        self.toolbar.pack(fill="x")
+        self.canvas.mpl_connect("button_press_event", self._on_click)
+        self._canvas_widget = self.canvas.get_tk_widget()
+        self._canvas_widget.configure(highlightthickness=0)
+        self._window_id = self._viewport.create_window(
+            (0, 0), window=self._canvas_widget, anchor="nw"
+        )
+        self._canvas_widget.bind(
+            "<Configure>", self._on_canvas_configure
+        )
         self.show_placeholder(
             "Les constellations apparaîtront après la démodulation."
         )
+
+    @property
+    def selected_carrier_id(self) -> Optional[int]:
+        return self._selected_carrier_id
 
     def clear(self) -> None:
         self._run_dir = None
         self._data = {"carriers": []}
         self._carriers = []
-        self._labels = []
-        self._by_label = {}
-        self.combo["values"] = []
-        self.combo_var.set("")
+        self._selected_carrier_id = None
+        self._axes_by_id = {}
+        self._subplot_positions = {}
+        self._symbol_cache = {}
         self.status_var.set("Aucune constellation disponible.")
         self.show_placeholder("En attente de la démodulation…")
+
+    def _on_canvas_configure(self, _event: Any = None) -> None:
+        self._viewport.configure(scrollregion=self._viewport.bbox("all"))
+
+    def _set_figure_size(self, width_in: float, height_in: float) -> None:
+        self.figure.set_size_inches(width_in, height_in)
+        width_px = max(1, int(width_in * self.figure.dpi))
+        height_px = max(1, int(height_in * self.figure.dpi))
+        self._canvas_widget.configure(width=width_px, height=height_px)
+        self._viewport.configure(
+            scrollregion=(0, 0, width_px, height_px)
+        )
 
     def show_placeholder(self, text: str) -> None:
         self.figure.clear()
@@ -1171,85 +1250,91 @@ class ConstellationView(ttk.Frame):
             ha="center", va="center", fontsize=12, color="#6b7280",
             transform=ax.transAxes,
         )
+        self._set_figure_size(10.0, 6.0)
         self.canvas.draw_idle()
 
     def update_run(
         self, run_dir: Optional[str], data: Dict[str, Any]
     ) -> None:
+        if run_dir != self._run_dir:
+            self._symbol_cache = {}
         self._run_dir = run_dir
         self._data = data or {"carriers": []}
 
-        previous_id: Optional[int] = None
-        previous = self._by_label.get(self.combo_var.get())
-        if previous is not None:
-            try:
-                previous_id = int(previous.get("id", -1))
-            except (TypeError, ValueError):
-                previous_id = None
-
+        previous_id = self._selected_carrier_id
         carriers = list(self._data.get("carriers", []))
         carriers.sort(key=lambda c: int(c.get("id", 0)))
-        self._carriers = [
-            c for c in carriers if self._symbols_path(c) is not None
-        ]
-        self._labels = [self._label(c) for c in self._carriers]
-        self._by_label = {
-            label: carrier
-            for label, carrier in zip(self._labels, self._carriers)
-        }
-        self.combo["values"] = self._labels
+        self._carriers = carriers
 
-        if not self._labels:
-            self.combo_var.set("")
-            self.status_var.set("Aucune constellation disponible.")
-            self.show_placeholder("Aucun symbole démodulé disponible.")
-            return
-
-        target_label: Optional[str] = None
         if previous_id is not None:
-            for label, carrier in self._by_label.items():
+            ids = set()
+            for carrier in carriers:
                 try:
-                    if int(carrier.get("id", -1)) == previous_id:
-                        target_label = label
+                    ids.add(int(carrier.get("id", -1)))
+                except (TypeError, ValueError):
+                    continue
+            if previous_id not in ids:
+                previous_id = None
+        if previous_id is None:
+            for carrier in carriers:
+                try:
+                    if self._symbols_path(carrier) is not None:
+                        previous_id = int(carrier.get("id", 0))
                         break
                 except (TypeError, ValueError):
                     continue
-        if target_label is None:
-            target_label = self._labels[0]
-        self.combo_var.set(target_label)
-        self.status_var.set(
-            f"{len(self._carriers)} constellation(s) disponible(s)."
-        )
-        self.redraw()
+        self._selected_carrier_id = previous_id
 
-    def select_carrier(self, carrier_id: Optional[int]) -> None:
+        n_symbols = sum(
+            1 for c in carriers if self._symbols_path(c) is not None
+        )
+        if carriers:
+            self.status_var.set(
+                f"{n_symbols}/{len(carriers)} constellation(s) disponible(s)."
+            )
+        else:
+            self.status_var.set("Aucune constellation disponible.")
+        self._plot_all()
+        if self._selected_carrier_id is not None:
+            self._scroll_to(self._selected_carrier_id)
+
+    def set_selected(self, carrier_id: Optional[int]) -> None:
         if carrier_id is None:
+            if self._selected_carrier_id is None:
+                return
+            self._selected_carrier_id = None
+            self._plot_all()
             return
         try:
-            target = int(carrier_id)
+            cid = int(carrier_id)
         except (TypeError, ValueError):
             return
-        for label, carrier in self._by_label.items():
-            try:
-                if int(carrier.get("id", -1)) == target:
-                    self.combo_var.set(label)
-                    self.redraw()
-                    return
-            except (TypeError, ValueError):
-                continue
+        self._selected_carrier_id = cid
+        if self._axes_by_id:
+            self._plot_all()
+            self._scroll_to(cid)
 
-    def _on_select(self, _event: Any = None) -> None:
-        self.redraw()
+    def select_carrier(self, carrier_id: Optional[int]) -> None:
+        self.set_selected(carrier_id)
 
     def _on_refresh(self) -> None:
         if self.on_refresh is not None:
             self.on_refresh()
         else:
-            self.redraw()
+            self._plot_all()
 
-    def _symbols_path(
-        self, carrier: Dict[str, Any]
-    ) -> Optional[str]:
+    def _on_click(self, event: Any) -> None:
+        if event.inaxes is None:
+            return
+        carrier_id = self._axes_by_id.get(event.inaxes)
+        if carrier_id is None:
+            return
+        if self.on_carrier_selected is not None:
+            self.on_carrier_selected(int(carrier_id))
+        else:
+            self.set_selected(int(carrier_id))
+
+    def _symbols_path(self, carrier: Dict[str, Any]) -> Optional[str]:
         demod = carrier.get("demodulation") or {}
         rel = demod.get("symbols_file") or carrier.get("symbols_file")
         if not rel or not self._run_dir:
@@ -1259,45 +1344,91 @@ class ConstellationView(ttk.Frame):
         )
         return path if os.path.isfile(path) else None
 
-    def _label(self, carrier: Dict[str, Any]) -> str:
-        cid = int(carrier.get("id", 0))
-        demod = carrier.get("demodulation") or {}
-        modulation = (
-            demod.get("modulation")
-            or carrier.get("measured_modulation")
-            or "?"
-        )
-        evm = _float_or_none(demod.get("evm_percent"))
-        evm_text = f"EVM={evm:.1f}%" if evm is not None else "EVM=?"
-        return f"#{cid:02d}  {modulation}  {evm_text}"
-
-    def redraw(self) -> None:
-        carrier = self._by_label.get(self.combo_var.get())
-        if carrier is None:
-            return
+    def _load_symbols(
+        self, carrier: Dict[str, Any]
+    ) -> Optional[np.ndarray]:
+        try:
+            cid = int(carrier.get("id", -1))
+        except (TypeError, ValueError):
+            return None
+        if cid in self._symbol_cache:
+            return self._symbol_cache[cid]
         path = self._symbols_path(carrier)
         if path is None:
-            self.show_placeholder("Fichier de symboles introuvable.")
-            return
+            self._symbol_cache[cid] = np.array([], dtype=np.complex128)
+            return self._symbol_cache[cid]
         try:
             symbols = np.fromfile(path, dtype="<c8")
-        except Exception as exc:
-            self.show_placeholder(f"Lecture impossible : {exc}")
-            return
-        if symbols.size == 0:
-            self.show_placeholder("Fichier de symboles vide.")
+        except Exception:
+            symbols = np.array([], dtype=np.complex128)
+        if symbols.size > self.MAX_POINTS_PER_CARRIER:
+            idx = np.linspace(
+                0, symbols.size - 1, self.MAX_POINTS_PER_CARRIER
+            ).astype(np.int64)
+            symbols = symbols[idx]
+        self._symbol_cache[cid] = symbols
+        return symbols
+
+    def _plot_all(self) -> None:
+        n = len(self._carriers)
+        if n == 0:
+            self.show_placeholder("Aucun symbole démodulé disponible.")
             return
 
-        # Limite le nombre de points pour garder l'affichage fluide.
-        plot_symbols = symbols
-        if symbols.size > 20000:
-            idx = np.linspace(
-                0, symbols.size - 1, 20000
-            ).astype(np.int64)
-            plot_symbols = symbols[idx]
+        # 3 colonnes de 3,2 pouces : la grille tient dans la largeur
+        # visible de l'onglet ; le défilement reste vertical.
+        self._ncols = min(3, max(1, n))
+        self._nrows = int(np.ceil(n / self._ncols))
+        fig_w = 3.2 * self._ncols
+        fig_h = 3.0 * self._nrows + 0.8
 
         self.figure.clear()
-        ax = self.figure.add_subplot(111)
+        self.figure.set_size_inches(fig_w, fig_h)
+        self._axes_by_id = {}
+        self._subplot_positions = {}
+
+        for idx, carrier in enumerate(self._carriers):
+            row, col = divmod(idx, self._ncols)
+            ax = self.figure.add_subplot(
+                self._nrows, self._ncols, idx + 1
+            )
+            try:
+                cid = int(carrier.get("id", idx))
+            except (TypeError, ValueError):
+                cid = idx
+            selected = cid == self._selected_carrier_id
+            self._plot_one(ax, carrier, selected=selected)
+            self._axes_by_id[ax] = cid
+            self._subplot_positions[cid] = (row, col)
+
+        for idx in range(n, self._nrows * self._ncols):
+            ax = self.figure.add_subplot(
+                self._nrows, self._ncols, idx + 1
+            )
+            ax.axis("off")
+
+        self.figure.suptitle(
+            "Constellations après synchronisation",
+            fontsize=14,
+            fontweight="bold",
+        )
+        self.figure.tight_layout(rect=(0.0, 0.0, 1.0, 0.965))
+        self._set_figure_size(fig_w, fig_h)
+        self.canvas.draw_idle()
+
+    def _plot_one(
+        self, ax: Any, carrier: Dict[str, Any], *, selected: bool
+    ) -> None:
+        symbols = self._load_symbols(carrier)
+        if symbols is None or symbols.size == 0:
+            ax.text(
+                0.5, 0.5, "symboles\nindisponibles",
+                ha="center", va="center", fontsize=9, color="#9ca3af",
+                transform=ax.transAxes,
+            )
+            ax.set_axis_off()
+            return
+
         demod = carrier.get("demodulation") or {}
         modulation = (
             demod.get("modulation")
@@ -1305,7 +1436,7 @@ class ConstellationView(ttk.Frame):
             or ""
         )
         ax.scatter(
-            plot_symbols.real, plot_symbols.imag, s=4, alpha=0.35,
+            symbols.real, symbols.imag, s=2.2, alpha=0.35,
             color="#2563eb", linewidths=0, label="symboles",
         )
         points = np.array([], dtype=np.complex128)
@@ -1315,44 +1446,57 @@ class ConstellationView(ttk.Frame):
             points = np.array([], dtype=np.complex128)
         if points.size:
             ax.scatter(
-                points.real, points.imag, s=55, marker="x",
-                color="#dc2626", linewidths=1.5,
+                points.real, points.imag, s=24, marker="x",
+                color="#dc2626", linewidths=1.2,
                 label="constellation",
             )
             rmax = float(np.max(np.abs(points)))
         else:
             rmax = 1.0
-        amp = (
-            float(np.percentile(np.abs(symbols), 99))
-            if symbols.size else 1.0
-        )
+        amp = float(np.percentile(np.abs(symbols), 99))
         lim = min(2.2, max(1.15, 1.15 * max(rmax, amp)))
         ax.set_xlim(-lim, lim)
         ax.set_ylim(-lim, lim)
         ax.set_aspect("equal", adjustable="box")
-        ax.grid(alpha=0.25)
-        ax.set_xlabel("I", fontsize=9)
-        ax.set_ylabel("Q", fontsize=9)
-        ax.tick_params(labelsize=9)
+        ax.grid(alpha=0.20)
+        ax.set_xlabel("I", fontsize=7)
+        ax.set_ylabel("Q", fontsize=7)
+        ax.tick_params(labelsize=7)
 
         cid = int(carrier.get("id", 0))
-        extra = []
         evm = _float_or_none(demod.get("evm_percent"))
-        cfo = _float_or_none(demod.get("frequency_offset_hz"))
-        phase = _float_or_none(demod.get("carrier_phase_rad"))
-        if evm is not None:
-            extra.append(f"EVM={evm:.1f}%")
-        if cfo is not None:
-            extra.append(f"CFO={cfo:.1f} Hz")
-        if phase is not None:
-            extra.append(f"φ={phase:+.2f} rad")
         title = f"#{cid:02d}  {modulation}"
-        if extra:
-            title += "\n" + "  ·  ".join(extra)
-        ax.set_title(title, fontsize=11, fontweight="bold")
-        ax.legend(fontsize=8, loc="upper right")
-        self.figure.tight_layout()
-        self.canvas.draw_idle()
+        if evm is not None:
+            title += f"\nEVM={evm:.1f}%"
+        ax.set_title(
+            title,
+            fontsize=8.5,
+            fontweight="bold" if selected else "normal",
+            color="#b45309" if selected else "#111827",
+        )
+        if selected:
+            ax.set_facecolor("#fff7ed")
+            for spine in ax.spines.values():
+                spine.set_color("#f59e0b")
+                spine.set_linewidth(2.4)
+        else:
+            for spine in ax.spines.values():
+                spine.set_color("#cbd5e1")
+                spine.set_linewidth(0.8)
+
+    def _scroll_to(self, carrier_id: int) -> None:
+        pos = self._subplot_positions.get(carrier_id)
+        if pos is None:
+            return
+        row, col = pos
+        fig_w_px = max(1.0, self.figure.get_figwidth() * self.figure.dpi)
+        fig_h_px = max(1.0, self.figure.get_figheight() * self.figure.dpi)
+        row_h = fig_h_px / max(1, self._nrows)
+        col_w = fig_w_px / max(1, self._ncols)
+        y_fraction = max(0.0, (row * row_h - 0.10 * fig_h_px) / fig_h_px)
+        x_fraction = max(0.0, (col * col_w - 0.10 * fig_w_px) / fig_w_px)
+        self._viewport.yview_moveto(min(1.0, y_fraction))
+        self._viewport.xview_moveto(min(1.0, x_fraction))
 
 
 # ---------------------------------------------------------------------------
@@ -1402,6 +1546,7 @@ class CharacterizationApp(tk.Tk):
     def _build_ui(self) -> None:
         notebook = ttk.Notebook(self)
         notebook.pack(fill="both", expand=True, padx=6, pady=6)
+        self.notebook = notebook
 
         self.processing_tab = ttk.Frame(notebook, padding=6)
         self.constellation_tab = ttk.Frame(notebook, padding=6)
@@ -1415,6 +1560,9 @@ class CharacterizationApp(tk.Tk):
         self.constellation_view.pack(fill="both", expand=True)
         self.constellation_view.on_refresh = (
             self._refresh_constellations
+        )
+        self.constellation_view.on_carrier_selected = (
+            self._on_constellation_carrier_selected
         )
 
     def _build_processing(self, parent: ttk.Frame) -> None:
@@ -1582,6 +1730,16 @@ class CharacterizationApp(tk.Tk):
             self.constellation_view.update_run(
                 event.get("run_dir"), event.get("data") or {}
             )
+            if self._selected_carrier_id is not None:
+                self.constellation_view.set_selected(
+                    self._selected_carrier_id
+                )
+            else:
+                selected = self.constellation_view.selected_carrier_id
+                if selected is not None:
+                    self._selected_carrier_id = selected
+                    self.table.select_carrier(selected)
+                    self.spectrum_view.set_selected(selected)
         elif kind == "done":
             self._finish_run(True, "Traitement terminé.")
             if event.get("open_folder"):
@@ -1634,6 +1792,15 @@ class CharacterizationApp(tk.Tk):
         self.spectrum_view.set_selected(carrier_id)
         self.constellation_view.select_carrier(carrier_id)
 
+    def _on_constellation_carrier_selected(
+        self, carrier_id: Optional[int]
+    ) -> None:
+        """Une constellation a été cliquée : sélectionner partout."""
+        self._selected_carrier_id = carrier_id
+        self.table.select_carrier(carrier_id)
+        self.spectrum_view.set_selected(carrier_id)
+        self.constellation_view.set_selected(carrier_id)
+
     def _refresh_constellations(self) -> None:
         if not self._run_dir:
             return
@@ -1642,6 +1809,16 @@ class CharacterizationApp(tk.Tk):
         )
         if data is not None:
             self.constellation_view.update_run(self._run_dir, data)
+            if self._selected_carrier_id is not None:
+                self.constellation_view.set_selected(
+                    self._selected_carrier_id
+                )
+            else:
+                selected = self.constellation_view.selected_carrier_id
+                if selected is not None:
+                    self._selected_carrier_id = selected
+                    self.table.select_carrier(selected)
+                    self.spectrum_view.set_selected(selected)
 
     # -- lancement -------------------------------------------------------
 
@@ -2096,8 +2273,16 @@ class CharacterizationApp(tk.Tk):
             "--output", "carriers.json",
             "--plot", "detection.png",
             "--no-show",
+            "--cfar-mode", params["cfar_mode"],
             "--threshold-db", _g(params["threshold_db"]),
             "--cfar-percentile", _g(params["cfar_percentile"]),
+            "--coarse-threshold-db", _g(
+                params["coarse_threshold_db"]
+            ),
+            "--merge-dip-db", _g(params["merge_dip_db"]),
+            "--merge-max-gap-ratio", _g(
+                params["merge_max_gap_ratio"]
+            ),
             "--prominence-db", _g(params["prominence_db"]),
             "--edge-drop-db", _g(params["edge_drop_db"]),
             "--edge-floor-db", _g(params["edge_floor_db"]),

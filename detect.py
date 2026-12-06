@@ -50,7 +50,12 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d, percentile_filter
+from scipy.ndimage import (
+    binary_closing,
+    binary_dilation,
+    gaussian_filter1d,
+    percentile_filter,
+)
 from scipy.signal import find_peaks, welch
 
 from acquisition import (
@@ -79,6 +84,16 @@ TARGET_DF_HZ = 6.0e3
 # Paramètres du CFAR.
 DEFAULT_CFAR_PERCENTILE = 20.0       # percentile du filtre OS-CFAR
 DEFAULT_CFAR_WINDOW_HZ = 8.0e6       # fenêtre de référence glissante
+DEFAULT_CFAR_MODE = "auto"           # "auto" (masqué) ou "fixed"
+DEFAULT_COARSE_THRESHOLD_DB = 4.0    # seuil de la passe d'occupation
+DEFAULT_COARSE_PERCENTILE = 10.0     # percentile de la passe grossière
+DEFAULT_COARSE_WINDOW_FRACTION = 0.50
+DEFAULT_MAX_WINDOW_FRACTION = 0.75
+DEFAULT_MASK_CLOSING_HZ = 0.50e6     # fermeture des trous dans une porteuse
+DEFAULT_MASK_GUARD_HZ = 0.25e6       # garde autour du masque d'occupation
+DEFAULT_MERGE_DIP_DB = 3.0           # fusion si le creux reste > seuil + 3 dB
+DEFAULT_MERGE_RELATIVE = 0.40        # ... et > 40 % du plus petit pic
+DEFAULT_MERGE_MAX_GAP_RATIO = 0.30   # ... et creux < 30 % de la largeur min
 DEFAULT_THRESHOLD_DB = 1.0           # seuil CFAR (au-dessus du plancher)
 DEFAULT_PROMINENCE_DB = 1.0          # proéminence minimale d'un pic
 DEFAULT_EDGE_DROP_DB = 15.0          # descente sous le pic pour les bords
@@ -348,6 +363,176 @@ def refine_noise_floor(
     return out
 
 
+def _mask_from_floor(
+    psd_db: np.ndarray,
+    floor: np.ndarray,
+    valid: np.ndarray,
+    df: float,
+    threshold_db: float,
+    closing_hz: float,
+    guard_hz: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Construit le masque d'occupation et sa version dilatée."""
+    statistic = psd_db - floor
+    mask = (statistic > threshold_db) & valid
+
+    size = max(1, int(round(closing_hz / df)))
+    if size > 1 and size < mask.size:
+        mask = binary_closing(mask, structure=np.ones(size, dtype=bool))
+    mask &= valid
+
+    guard = max(1, int(round(guard_hz / df)))
+    if guard > 1:
+        guarded = binary_dilation(
+            mask, structure=np.ones(2 * guard + 1, dtype=bool)
+        )
+    else:
+        guarded = mask.copy()
+    return mask, guarded
+
+
+def estimate_masked_floor(
+    psd_db: np.ndarray,
+    f: np.ndarray,
+    df: float,
+    valid: np.ndarray,
+    guard: np.ndarray,
+    fallback: np.ndarray,
+    *,
+    max_gap_hz: float,
+    smooth_hz: float = 0.20e6,
+) -> np.ndarray:
+    """Estime le plancher uniquement sur les bins non masqués.
+
+    Les bins masqués sont interpolés depuis les bins bruit ; si le trou est
+    trop large, on reprend le plancher grossier (``fallback``).
+    """
+    noise = valid & ~guard
+    if int(noise.sum()) < max(10, int(0.02 * valid.sum())):
+        return fallback.copy()
+
+    f_noise = f[noise]
+    p_noise = psd_db[noise]
+    out = np.interp(f, f_noise, p_noise)
+
+    left = np.searchsorted(f_noise, f, side="right") - 1
+    right = np.searchsorted(f_noise, f, side="left")
+    left = np.clip(left, 0, f_noise.size - 1)
+    right = np.clip(right, 0, f_noise.size - 1)
+    dist = np.maximum(np.abs(f - f_noise[left]), np.abs(f - f_noise[right]))
+    bad = dist > max_gap_hz / 2.0
+    out[bad] = fallback[bad]
+
+    sigma = max(1.0, smooth_hz / df)
+    out = gaussian_filter1d(out, sigma=sigma, mode="nearest")
+    return out
+
+
+def estimate_adaptive_floor(
+    psd_db: np.ndarray,
+    f: np.ndarray,
+    df: float,
+    valid: np.ndarray,
+    band_bw: float,
+    *,
+    cfar_window_hz: Optional[float] = None,
+    threshold_db: float = DEFAULT_THRESHOLD_DB,
+    coarse_threshold_db: float = DEFAULT_COARSE_THRESHOLD_DB,
+    coarse_percentile: float = DEFAULT_COARSE_PERCENTILE,
+    coarse_window_fraction: float = DEFAULT_COARSE_WINDOW_FRACTION,
+    closing_hz: float = DEFAULT_MASK_CLOSING_HZ,
+    guard_hz: float = DEFAULT_MASK_GUARD_HZ,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Plancher multi-passes adapté aux porteuses larges.
+
+    1. Passe grossière avec une grande fenêtre et un percentile bas.
+    2. Masquage des zones occupées, puis estimation sur les bins bruit.
+    3. Répétition une fois pour nettoyer le masque.
+
+    Retourne ``(floor, metadata)``.
+    """
+    coarse_window = max(
+        DEFAULT_CFAR_WINDOW_HZ,
+        coarse_window_fraction * band_bw,
+    )
+    if cfar_window_hz is not None:
+        coarse_window = max(coarse_window, float(cfar_window_hz))
+    coarse_window = min(coarse_window, band_bw)
+
+    coarse_floor = estimate_noise_floor(
+        psd_db=psd_db,
+        f=f,
+        df=df,
+        valid=valid,
+        window_hz=coarse_window,
+        percentile=coarse_percentile,
+        smooth_hz=max(0.5e6, 0.02 * band_bw),
+    )
+
+    mask, guard = _mask_from_floor(
+        psd_db, coarse_floor, valid, df,
+        threshold_db=coarse_threshold_db,
+        closing_hz=closing_hz,
+        guard_hz=guard_hz,
+    )
+    floor = estimate_masked_floor(
+        psd_db, f, df, valid, guard, coarse_floor,
+        max_gap_hz=band_bw,
+    )
+
+    # Deuxième passe : le masque est recalculé avec le plancher nettoyé.
+    mask, guard = _mask_from_floor(
+        psd_db, floor, valid, df,
+        threshold_db=coarse_threshold_db,
+        closing_hz=closing_hz,
+        guard_hz=guard_hz,
+    )
+    floor = estimate_masked_floor(
+        psd_db, f, df, valid, guard, coarse_floor,
+        max_gap_hz=band_bw,
+    )
+
+    # Fenêtre adaptative : au moins 2,5 fois la plus grande zone occupée.
+    regions = _contiguous_regions(mask)
+    max_width_hz = 0.0
+    if regions:
+        max_width_hz = max(
+            (hi - lo + 1) * df for lo, hi in regions
+        )
+    effective_window = max(
+        float(cfar_window_hz or DEFAULT_CFAR_WINDOW_HZ),
+        2.5 * max_width_hz,
+    )
+    effective_window = min(
+        max(effective_window, 1.0e6),
+        DEFAULT_MAX_WINDOW_FRACTION * band_bw,
+    )
+
+    metadata = {
+        "mode": "auto",
+        "coarse_window_hz": float(coarse_window),
+        "effective_window_hz": float(effective_window),
+        "coarse_percentile": float(coarse_percentile),
+        "coarse_threshold_db": float(coarse_threshold_db),
+        "mask_fraction": float(mask.mean()) if mask.size else 0.0,
+        "guard_fraction": float(guard.mean()) if guard.size else 0.0,
+        "max_occupied_width_hz": float(max_width_hz),
+    }
+    return floor, metadata
+
+
+def _contiguous_regions(mask: np.ndarray) -> List[Tuple[int, int]]:
+    """Retourne les intervalles contigus où ``mask`` vaut True."""
+    if not np.any(mask):
+        return []
+    idx = np.flatnonzero(mask)
+    splits = np.where(np.diff(idx) > 1)[0] + 1
+    return [
+        (int(part[0]), int(part[-1]))
+        for part in np.split(idx, splits)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Détection et caractérisation des porteuses
 # ---------------------------------------------------------------------------
@@ -370,14 +555,144 @@ def _support_edges(
     return lo, hi
 
 
+def _peaks_and_supports(
+    smooth_stat: np.ndarray,
+    *,
+    threshold_db: float,
+    prominence_db: float,
+    min_distance: int,
+    edge_guard: int,
+    edge_drop_db: float,
+    edge_floor_db: float,
+) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+    """Trouve les pics et leurs supports dans la statistique CFAR."""
+    peaks, _ = find_peaks(
+        smooth_stat,
+        height=threshold_db,
+        prominence=prominence_db,
+        distance=min_distance,
+    )
+    supports: List[Tuple[int, int]] = []
+    for j, peak in enumerate(peaks):
+        left_bound = (
+            0
+            if j == 0
+            else int(
+                peaks[j - 1]
+                + np.argmin(smooth_stat[peaks[j - 1]: peak + 1])
+            )
+        )
+        right_bound = (
+            smooth_stat.size - 1
+            if j == len(peaks) - 1
+            else int(
+                peak
+                + np.argmin(smooth_stat[peak: peaks[j + 1] + 1])
+            )
+        )
+        left_bound = max(left_bound, edge_guard)
+        right_bound = min(right_bound, smooth_stat.size - 1 - edge_guard)
+        level = max(
+            float(smooth_stat[peak]) - edge_drop_db,
+            edge_floor_db,
+        )
+        supports.append(
+            _support_edges(
+                smooth_stat, int(peak), left_bound, right_bound, level
+            )
+        )
+    return peaks, supports
+
+
+def merge_supports(
+    peaks: np.ndarray,
+    supports: Sequence[Tuple[int, int]],
+    smooth_stat: np.ndarray,
+    *,
+    df: float,
+    threshold_db: float,
+    merge_dip_db: float,
+    merge_relative: float,
+    merge_max_gap_ratio: float,
+) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
+    """Fusionne les supports adjacents séparés par un creux trop faible.
+
+    Deux détections appartenant au même plateau large ne doivent pas être
+    comptées deux fois.  Le creux est jugé « faible » s'il reste au-dessus
+    de ``seuil + merge_dip_db`` et représente plus de ``merge_relative``
+    fois le plus petit des deux pics.
+    """
+    if len(supports) <= 1:
+        return np.asarray(peaks, dtype=int), list(supports)
+
+    merged_peaks: List[int] = [int(peaks[0])]
+    merged_supports: List[Tuple[int, int]] = [
+        (int(supports[0][0]), int(supports[0][1]))
+    ]
+
+    for peak, support in zip(peaks[1:], supports[1:]):
+        prev_lo, prev_hi = merged_supports[-1]
+        lo, hi = int(support[0]), int(support[1])
+
+        gap_lo = min(prev_hi, lo)
+        gap_hi = max(prev_hi, lo)
+        if gap_hi <= gap_lo:
+            valley = -np.inf
+        else:
+            valley = float(np.max(smooth_stat[gap_lo: gap_hi + 1]))
+
+        prev_peak = merged_peaks[-1]
+        h_prev = float(smooth_stat[prev_peak])
+        h_curr = float(smooth_stat[int(peak)])
+        small_peak = max(min(h_prev, h_curr), EPS)
+        relative = valley / small_peak if np.isfinite(valley) else 0.0
+
+        gap_width = max(0.0, (gap_hi - gap_lo) * df)
+        min_width = max(
+            1.0,
+            min(
+                (prev_hi - prev_lo + 1) * df,
+                (hi - lo + 1) * df,
+            ),
+        )
+        gap_ok = gap_width <= max(
+            0.20e6, merge_max_gap_ratio * min_width
+        )
+
+        should_merge = (
+            lo <= prev_hi
+            or (
+                gap_ok
+                and valley > threshold_db + merge_dip_db
+                and relative > merge_relative
+            )
+        )
+        if should_merge:
+            new_lo = min(prev_lo, lo)
+            new_hi = max(prev_hi, hi)
+            segment = smooth_stat[new_lo: new_hi + 1]
+            new_peak = int(new_lo + np.argmax(segment))
+            merged_peaks[-1] = new_peak
+            merged_supports[-1] = (new_lo, new_hi)
+        else:
+            merged_peaks.append(int(peak))
+            merged_supports.append((lo, hi))
+
+    return np.asarray(merged_peaks, dtype=int), merged_supports
+
+
 def detect_carriers(
     f: np.ndarray,
     psd: np.ndarray,
     params: Dict[str, Any],
     *,
     threshold_db: float = DEFAULT_THRESHOLD_DB,
+    cfar_mode: str = DEFAULT_CFAR_MODE,
     cfar_percentile: float = DEFAULT_CFAR_PERCENTILE,
     cfar_window_hz: Optional[float] = None,
+    coarse_threshold_db: float = DEFAULT_COARSE_THRESHOLD_DB,
+    merge_dip_db: float = DEFAULT_MERGE_DIP_DB,
+    merge_max_gap_ratio: float = DEFAULT_MERGE_MAX_GAP_RATIO,
     prominence_db: float = DEFAULT_PROMINENCE_DB,
     edge_drop_db: float = DEFAULT_EDGE_DROP_DB,
     edge_floor_db: float = DEFAULT_EDGE_FLOOR_DB,
@@ -394,11 +709,22 @@ def detect_carriers(
         Dictionnaire des paramètres de simulation (utilisé pour ``BW``).
     threshold_db
         Seuil CFAR en dB au-dessus du plancher de bruit estimé.
+    cfar_mode
+        ``auto`` : masque d'occupation + plancher sur bins non masqués +
+        fusion des supports (adapté aux porteuses larges).
+        ``fixed`` : ancien OS-CFAR à fenêtre fixe.
     cfar_percentile
         Percentile du filtre glissant OS-CFAR.
     cfar_window_hz
         Fenêtre de référence du CFAR.  ``None`` choisit automatiquement
         ``min(8 MHz, 0.35 * BW)``.
+    coarse_threshold_db
+        Seuil de la passe grossière d'occupation en mode ``auto``.
+    merge_dip_db
+        Profondeur maximale du creux entre deux supports pour les fusionner.
+    merge_max_gap_ratio
+        Largeur maximale du creux, en fraction de la plus petite largeur de
+        support, pour autoriser une fusion.
     prominence_db
         Proéminence minimale d'un pic pour être retenu.
     edge_drop_db
@@ -440,68 +766,107 @@ def detect_carriers(
     if int(valid.sum()) < 32:
         valid = np.abs(fb) <= 0.98 * band_bw / 2.0
 
+    cfar_mode = str(cfar_mode).lower()
+    if cfar_mode not in ("auto", "fixed"):
+        raise ValueError("cfar_mode doit valoir 'auto' ou 'fixed'.")
+
     if cfar_window_hz is None:
         cfar_window_hz = min(DEFAULT_CFAR_WINDOW_HZ, 0.35 * band_bw)
     cfar_window_hz = float(max(1.0e6, cfar_window_hz))
 
-    floor = estimate_noise_floor(
-        psd_db=psd_db,
-        f=fb,
-        df=df,
-        valid=valid,
-        window_hz=cfar_window_hz,
-        percentile=cfar_percentile,
-    )
+    adaptive_meta: Dict[str, Any]
+    if cfar_mode == "auto":
+        floor, adaptive_meta = estimate_adaptive_floor(
+            psd_db=psd_db,
+            f=fb,
+            df=df,
+            valid=valid,
+            band_bw=band_bw,
+            cfar_window_hz=cfar_window_hz,
+            threshold_db=threshold_db,
+            coarse_threshold_db=coarse_threshold_db,
+            coarse_percentile=min(
+                float(cfar_percentile), DEFAULT_COARSE_PERCENTILE
+            ),
+            coarse_window_fraction=DEFAULT_COARSE_WINDOW_FRACTION,
+            closing_hz=DEFAULT_MASK_CLOSING_HZ,
+            guard_hz=DEFAULT_MASK_GUARD_HZ,
+        )
+    else:
+        floor = estimate_noise_floor(
+            psd_db=psd_db,
+            f=fb,
+            df=df,
+            valid=valid,
+            window_hz=cfar_window_hz,
+            percentile=cfar_percentile,
+        )
+        adaptive_meta = {
+            "mode": "fixed",
+            "coarse_window_hz": None,
+            "effective_window_hz": float(cfar_window_hz),
+            "coarse_percentile": None,
+            "coarse_threshold_db": None,
+            "mask_fraction": 0.0,
+            "guard_fraction": 0.0,
+            "max_occupied_width_hz": None,
+        }
 
     # Garde vis-à-vis des bords de bande pour la recherche des pics.
-    edge_guard = max(1, int(round(min(DEFAULT_EDGE_GUARD_HZ, 0.02 * band_bw) / df)))
+    edge_guard = max(
+        1, int(round(min(DEFAULT_EDGE_GUARD_HZ, 0.02 * band_bw) / df))
+    )
     min_distance = max(1, int(round(0.1e6 / df)))
     smooth_sigma = 2.0
 
-    peaks = np.array([], dtype=int)
-    supports: List[Tuple[int, int]] = []
+    def current_peaks(
+        floor_curve: np.ndarray,
+        merge: bool,
+    ) -> Tuple[np.ndarray, List[Tuple[int, int]], np.ndarray]:
+        statistic = psd_db - floor_curve
+        smooth = gaussian_filter1d(
+            statistic, sigma=smooth_sigma, mode="nearest"
+        )
+        p, s = _peaks_and_supports(
+            smooth,
+            threshold_db=threshold_db,
+            prominence_db=prominence_db,
+            min_distance=min_distance,
+            edge_guard=edge_guard,
+            edge_drop_db=edge_drop_db,
+            edge_floor_db=edge_floor_db,
+        )
+        if merge:
+            p, s = merge_supports(
+                p, s, smooth,
+                df=df,
+                threshold_db=threshold_db,
+                merge_dip_db=merge_dip_db,
+                merge_relative=DEFAULT_MERGE_RELATIVE,
+                merge_max_gap_ratio=merge_max_gap_ratio,
+            )
+        return p, s, smooth
 
-    # Deux passes : la seconde utilise le plancher raffiné.
-    n_passes = 2 if refine else 1
-    for pass_index in range(n_passes):
-        statistic = psd_db - floor
-        smooth_stat = gaussian_filter1d(statistic, sigma=smooth_sigma, mode="nearest")
+    peaks, supports, smooth_stat = current_peaks(
+        floor, merge=(cfar_mode == "auto")
+    )
 
-        peaks, _ = find_peaks(
-            smooth_stat,
-            height=threshold_db,
-            prominence=prominence_db,
-            distance=min_distance,
+    # Deuxième passe : plancher raffiné avec les supports consolidés.
+    if refine and supports:
+        floor = refine_noise_floor(
+            psd_db=psd_db,
+            f=fb,
+            df=df,
+            valid=valid,
+            floor=floor,
+            supports=supports,
+            max_gap_hz=band_bw,
+        )
+        peaks, supports, smooth_stat = current_peaks(
+            floor, merge=(cfar_mode == "auto")
         )
 
-        supports = []
-        for j, peak in enumerate(peaks):
-            left_bound = (
-                0
-                if j == 0
-                else int(peaks[j - 1] + np.argmin(smooth_stat[peaks[j - 1]: peak + 1]))
-            )
-            right_bound = (
-                smooth_stat.size - 1
-                if j == len(peaks) - 1
-                else int(peak + np.argmin(smooth_stat[peak: peaks[j + 1] + 1]))
-            )
-            left_bound = max(left_bound, edge_guard)
-            right_bound = min(right_bound, smooth_stat.size - 1 - edge_guard)
-
-            level = max(float(smooth_stat[peak]) - edge_drop_db, edge_floor_db)
-            lo, hi = _support_edges(smooth_stat, int(peak), left_bound, right_bound, level)
-            supports.append((lo, hi))
-
-        if refine and pass_index == 0 and supports:
-            floor = refine_noise_floor(
-                psd_db=psd_db,
-                f=fb,
-                df=df,
-                valid=valid,
-                floor=floor,
-                supports=supports,
-            )
+    statistic = psd_db - floor
 
     # Caractérisation finale.
     statistic = psd_db - floor
@@ -554,7 +919,11 @@ def detect_carriers(
         "noise_guard_hz": float(noise_guard),
         "edge_guard_hz": float(edge_guard * df),
         "cfar": {
-            "method": "OS-CFAR (filtre de percentile glissant)",
+            "method": (
+                "OS-CFAR masqué multi-passes"
+                if cfar_mode == "auto"
+                else "OS-CFAR à fenêtre fixe"
+            ),
             "window_hz": float(cfar_window_hz),
             "percentile": float(cfar_percentile),
             "threshold_db": float(threshold_db),
@@ -562,6 +931,9 @@ def detect_carriers(
             "edge_drop_db": float(edge_drop_db),
             "edge_floor_db": float(edge_floor_db),
             "refinement": bool(refine),
+            "merge_dip_db": float(merge_dip_db),
+            "merge_max_gap_ratio": float(merge_max_gap_ratio),
+            **adaptive_meta,
         },
         "noise_floor": {
             "median_psd_db": float(np.median(floor_valid)),
@@ -865,11 +1237,19 @@ def print_summary(
         f"  Plancher de bruit   : {nf['median_psd_db']:10.2f} dB/Hz "
         f"(ondulation estimée {nf['ripple_pp_db']:.2f} dB crête-à-crête)"
     )
+    cfar_info = info["cfar"]
     print(
-        f"  Seuil CFAR          : {info['cfar']['threshold_db']:10.2f} dB "
-        f"(OS-CFAR, percentile {info['cfar']['percentile']:.0f} %, "
-        f"fenêtre {info['cfar']['window_hz']/1e6:.1f} MHz)"
+        f"  Seuil CFAR          : {cfar_info['threshold_db']:10.2f} dB "
+        f"({cfar_info.get('method', 'OS-CFAR')}, "
+        f"percentile {cfar_info['percentile']:.0f} %, "
+        f"fenêtre {cfar_info.get('effective_window_hz', cfar_info['window_hz'])/1e6:.1f} MHz)"
     )
+    if cfar_info.get("mode") == "auto":
+        print(
+            f"  Masque occupation   : "
+            f"{100.0 * cfar_info.get('mask_fraction', 0.0):10.1f} % "
+            f"(fusion creux ≤ {cfar_info.get('merge_dip_db', 0.0):.1f} dB)"
+        )
     print(f"  Porteuses détectées : {len(carriers):10d}")
     print()
     if carriers:
@@ -929,11 +1309,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Longueur de segment Welch (défaut : automatique ~6 kHz)")
     parser.add_argument("--threshold-db", type=float, default=DEFAULT_THRESHOLD_DB,
                         help=f"Seuil CFAR en dB (défaut : {DEFAULT_THRESHOLD_DB})")
+    parser.add_argument("--cfar-mode", choices=("auto", "fixed"),
+                        default=DEFAULT_CFAR_MODE,
+                        help=(
+                            "Mode CFAR : auto = masque d'occupation et "
+                            "plancher multi-passes (défaut), fixed = "
+                            "ancienne fenêtre fixe."
+                        ))
     parser.add_argument("--cfar-percentile", type=float,
                         default=DEFAULT_CFAR_PERCENTILE,
                         help=f"Percentile OS-CFAR (défaut : {DEFAULT_CFAR_PERCENTILE})")
     parser.add_argument("--cfar-window-mhz", type=float, default=None,
                         help="Fenêtre CFAR en MHz (défaut : min(8, 0.35*BW))")
+    parser.add_argument("--coarse-threshold-db", type=float,
+                        default=DEFAULT_COARSE_THRESHOLD_DB,
+                        help=(
+                            "Seuil de la passe grossière en mode auto "
+                            f"(défaut : {DEFAULT_COARSE_THRESHOLD_DB})"
+                        ))
+    parser.add_argument("--merge-dip-db", type=float,
+                        default=DEFAULT_MERGE_DIP_DB,
+                        help=(
+                            "Creux maximal pour fusionner deux supports "
+                            f"(défaut : {DEFAULT_MERGE_DIP_DB} dB)"
+                        ))
+    parser.add_argument("--merge-max-gap-ratio", type=float,
+                        default=DEFAULT_MERGE_MAX_GAP_RATIO,
+                        help=(
+                            "Largeur maximale du creux, en fraction de la "
+                            "plus petite largeur de support, pour fusionner "
+                            f"(défaut : {DEFAULT_MERGE_MAX_GAP_RATIO})"
+                        ))
     parser.add_argument("--prominence-db", type=float, default=DEFAULT_PROMINENCE_DB,
                         help=f"Proéminence minimale des pics (défaut : {DEFAULT_PROMINENCE_DB})")
     parser.add_argument("--edge-drop-db", type=float, default=DEFAULT_EDGE_DROP_DB,
@@ -981,8 +1387,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             psd,
             params,
             threshold_db=args.threshold_db,
+            cfar_mode=args.cfar_mode,
             cfar_percentile=args.cfar_percentile,
             cfar_window_hz=cfar_window,
+            coarse_threshold_db=args.coarse_threshold_db,
+            merge_dip_db=args.merge_dip_db,
+            merge_max_gap_ratio=args.merge_max_gap_ratio,
             prominence_db=args.prominence_db,
             edge_drop_db=args.edge_drop_db,
             edge_floor_db=args.edge_floor_db,

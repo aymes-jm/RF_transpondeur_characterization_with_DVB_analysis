@@ -58,6 +58,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from acquisition import DEFAULT_FORMAT, FORMAT_FLOAT32, FORMAT_INT16
+from detect import (
+    DEFAULT_CFAR_MODE,
+    DEFAULT_COARSE_THRESHOLD_DB,
+    DEFAULT_MERGE_DIP_DB,
+    DEFAULT_MERGE_MAX_GAP_RATIO,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes
@@ -232,6 +238,10 @@ def build_commands(
     qpsk_mode: Optional[str] = None,
     iq_format: str = DEFAULT_IQ_FORMAT,
     peak_fraction: float = DEFAULT_PEAK_FRACTION,
+    cfar_mode: str = DEFAULT_CFAR_MODE,
+    coarse_threshold_db: float = DEFAULT_COARSE_THRESHOLD_DB,
+    merge_dip_db: float = DEFAULT_MERGE_DIP_DB,
+    merge_max_gap_ratio: float = DEFAULT_MERGE_MAX_GAP_RATIO,
 ) -> List[Tuple[str, str, str, List[str]]]:
     """Retourne la liste ``(nom, script, description, arguments)``."""
     sim_args = [
@@ -265,6 +275,10 @@ def build_commands(
         "--output", "carriers.json",
         "--plot", "detection.png",
         "--no-show",
+        "--cfar-mode", cfar_mode,
+        "--coarse-threshold-db", f"{coarse_threshold_db:g}",
+        "--merge-dip-db", f"{merge_dip_db:g}",
+        "--merge-max-gap-ratio", f"{merge_max_gap_ratio:g}",
     ]
 
     channelize_args = [
@@ -472,6 +486,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             f"(défaut : {DEFAULT_PEAK_FRACTION:g}, soit 6 dB "
                             "de recul pour int16_le)."
                         ))
+    parser.add_argument("--cfar-mode", choices=("auto", "fixed"),
+                        default=DEFAULT_CFAR_MODE,
+                        help=(
+                            "Mode CFAR de détection des porteuses "
+                            f"(défaut : {DEFAULT_CFAR_MODE})."
+                        ))
+    parser.add_argument("--coarse-threshold-db", type=float,
+                        default=DEFAULT_COARSE_THRESHOLD_DB,
+                        help=(
+                            "Seuil de la passe grossière CFAR "
+                            f"(défaut : {DEFAULT_COARSE_THRESHOLD_DB:g})."
+                        ))
+    parser.add_argument("--merge-dip-db", type=float,
+                        default=DEFAULT_MERGE_DIP_DB,
+                        help=(
+                            "Creux maximal de fusion des supports "
+                            f"(défaut : {DEFAULT_MERGE_DIP_DB:g} dB)."
+                        ))
+    parser.add_argument("--merge-max-gap-ratio", type=float,
+                        default=DEFAULT_MERGE_MAX_GAP_RATIO,
+                        help=(
+                            "Largeur maximale du creux relative à la plus "
+                            "petite largeur de support "
+                            f"(défaut : {DEFAULT_MERGE_MAX_GAP_RATIO:g})."
+                        ))
     parser.add_argument("--carriers", type=int, default=None,
                         help=(
                             "Nombre de porteuses (10 à 30). "
@@ -544,6 +583,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
     if not (0.0 < args.peak_fraction <= 1.0):
         print("[erreur] --peak-fraction doit être dans ]0, 1].", file=sys.stderr)
+        return 2
+    if (
+        args.coarse_threshold_db < 0.0
+        or args.merge_dip_db < 0.0
+        or args.merge_max_gap_ratio < 0.0
+    ):
+        print(
+            "[erreur] les paramètres CFAR de fusion/occupation doivent "
+            "être positifs ou nuls.",
+            file=sys.stderr,
+        )
         return 2
     if args.carriers is not None and not (MIN_CARRIERS <= args.carriers <= MAX_CARRIERS):
         print(
@@ -626,6 +676,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "bandwidth_hz": float(args.bandwidth),
             "iq_format": args.iq_format,
             "peak_fraction": float(args.peak_fraction),
+            "cfar_mode": args.cfar_mode,
+            "coarse_threshold_db": float(args.coarse_threshold_db),
+            "merge_dip_db": float(args.merge_dip_db),
+            "merge_max_gap_ratio": float(args.merge_max_gap_ratio),
             "carriers_requested": args.carriers,
             "modulations_requested": args.modulations,
             "dvb_share_requested": args.dvb_share,
@@ -654,6 +708,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log_line(f"Bande             : {_fmt_mhz(args.bandwidth)}")
     log_line(f"Format I/Q        : {args.iq_format}")
     log_line(f"Pic / pleine éch. : {args.peak_fraction:g}")
+    log_line(f"Mode CFAR         : {args.cfar_mode}")
+    log_line(
+        f"Fusion CFAR       : creux ≤ {args.merge_dip_db:g} dB, "
+        f"largeur ≤ {args.merge_max_gap_ratio:g} × support"
+    )
     if args.carriers is None:
         log_line("Porteuses         : aléatoire 10–30 (généré par transponder.py)")
     else:
@@ -692,6 +751,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         qpsk_mode=args.qpsk_mode,
         iq_format=args.iq_format,
         peak_fraction=args.peak_fraction,
+        cfar_mode=args.cfar_mode,
+        coarse_threshold_db=args.coarse_threshold_db,
+        merge_dip_db=args.merge_dip_db,
+        merge_max_gap_ratio=args.merge_max_gap_ratio,
     )
 
     # Vérifie la présence des scripts avant de démarrer.
@@ -893,6 +956,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--bandwidth", f"{args.bandwidth:g}",
         "--format", args.iq_format,
         "--peak-fraction", f"{args.peak_fraction:g}",
+        "--cfar-mode", args.cfar_mode,
+        "--coarse-threshold-db", f"{args.coarse_threshold_db:g}",
+        "--merge-dip-db", f"{args.merge_dip_db:g}",
+        "--merge-max-gap-ratio", f"{args.merge_max_gap_ratio:g}",
     ]
     if args.carriers is not None:
         replay.extend(["--carriers", str(args.carriers)])

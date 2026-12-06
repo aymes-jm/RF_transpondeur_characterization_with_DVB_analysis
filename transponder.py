@@ -1348,7 +1348,6 @@ def plot_averaged_spectrum(
         f"{params['duration_s'] * 1e3:.1f} ms"
     )
     ax.grid(True, which="both", alpha=0.25)
-    ax.legend(loc="upper right")
     fig.tight_layout()
 
     _ensure_parent(output_png)

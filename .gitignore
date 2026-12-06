@@ -11,6 +11,7 @@ channels/
 symbols/
 *.png
 !docs/summary_example.png
+!docs/gui_*.png
 *.log
 *.bin
 *_extrait.ts

@@ -437,14 +437,6 @@ def plot_spectrum_panel(
             lw=1.35,
             ls="--",
             zorder=6,
-            label="Plancher de bruit estimé (OS-CFAR)",
-        )
-        ax.legend(
-            loc="lower left",
-            fontsize=8,
-            framealpha=0.92,
-            facecolor="white",
-            edgecolor="#d1d5db",
         )
 
 

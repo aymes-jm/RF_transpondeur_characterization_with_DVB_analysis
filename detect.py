@@ -1572,11 +1572,7 @@ def plot_detection(
         title_fontsize=8.5,
     )
     ax1.add_artist(legend1)
-    line_handles = [
-        plt.Line2D([], [], color="#5b7db1", lw=0.8, label="PSD Welch"),
-        plt.Line2D([], [], color="#d97706", lw=1.4, ls="--", label="Plancher CFAR"),
-    ]
-    ax1.legend(handles=line_handles, loc="lower left", fontsize=8, framealpha=0.9)
+    # Pas de légende PSD/CFAR : elle alourdit l'affichage spectral.
 
     # --- Panneau inférieur : statistique CFAR -------------------------------
     ax2.plot(f_mhz, stat_db, color="#9ca3af", lw=0.7, label="D = PSD − plancher")
@@ -1597,7 +1593,7 @@ def plot_detection(
         max(threshold + 2.0, float(np.max(smooth_stat)) + 2.0),
     )
     ax2.grid(alpha=0.25)
-    ax2.legend(loc="upper left", fontsize=8, framealpha=0.9)
+    # Pas de légende sur le panneau CFAR non plus.
 
     fig.subplots_adjust(left=0.065, right=0.73, top=0.94, bottom=0.075)
     fig.savefig(output_png, dpi=150)

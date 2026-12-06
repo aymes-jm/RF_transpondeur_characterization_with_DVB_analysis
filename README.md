@@ -279,6 +279,24 @@ et espace de travail. Les runs sont créés sous `runs/gui_*/`. Les champs
 une saisie invalide produit une boîte de dialogue explicite au lieu d'un
 run vide.
 
+### Captures d'écran
+
+Les trois onglets, sur la configuration du run de référence
+`runs/gui_sim_20261206_184811` (40 MHz, 20 porteuses, SNR 2–15 dB) :
+
+**Processing** — spectre, porteuses détectées et journal du run :
+
+![Onglet Processing](docs/gui_processing.png)
+
+**IQ Constellation** — grille 6 × N des constellations après synchronisation :
+
+![Onglet IQ Constellation](docs/gui_constellation.png)
+
+**Parameters** — configuration de simulation, détection, analyse,
+démodulation, DVB et espace de travail :
+
+![Onglet Parameters](docs/gui_parameters.png)
+
 Le traitement s'exécute dans un thread séparé ; l'interface reste réactive
 et le bouton **Arrêter** interrompt le sous-processus en cours.
 

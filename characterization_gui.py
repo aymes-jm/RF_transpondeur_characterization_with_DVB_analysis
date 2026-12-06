@@ -1325,6 +1325,12 @@ class ConstellationView(ttk.Frame):
         width_px = max(1, int(width_in * self.figure.dpi))
         height_px = max(1, int(height_in * self.figure.dpi))
         self._canvas_widget.configure(width=width_px, height=height_px)
+        # L'élément canvas doit lui aussi être dimensionné explicitement :
+        # sinon il conserve la taille demandée à la création (10 × 6 pouces)
+        # et coupe les colonnes situées au-delà.
+        self._viewport.itemconfigure(
+            self._window_id, width=width_px, height=height_px
+        )
         self._viewport.configure(
             scrollregion=(0, 0, width_px, height_px)
         )
@@ -1463,12 +1469,12 @@ class ConstellationView(ttk.Frame):
             self.show_placeholder("Aucun symbole démodulé disponible.")
             return
 
-        # 3 colonnes de 3,2 pouces : la grille tient dans la largeur
-        # visible de l'onglet ; le défilement reste vertical.
-        self._ncols = min(3, max(1, n))
+        # Tableau 6 × N de vignettes : une constellation par cellule.
+        # Les cellules de 2,2 pouces tiennent dans la largeur de l'onglet.
+        self._ncols = min(6, max(1, n))
         self._nrows = int(np.ceil(n / self._ncols))
-        fig_w = 3.2 * self._ncols
-        fig_h = 3.0 * self._nrows + 0.8
+        fig_w = 2.2 * self._ncols
+        fig_h = 2.2 * self._nrows + 0.8
 
         self.figure.clear()
         self.figure.set_size_inches(fig_w, fig_h)
@@ -1524,7 +1530,7 @@ class ConstellationView(ttk.Frame):
             or ""
         )
         ax.scatter(
-            symbols.real, symbols.imag, s=2.2, alpha=0.35,
+            symbols.real, symbols.imag, s=1.5, alpha=0.35,
             color="#2563eb", linewidths=0, label="symboles",
         )
         points = np.array([], dtype=np.complex128)
@@ -1534,8 +1540,8 @@ class ConstellationView(ttk.Frame):
             points = np.array([], dtype=np.complex128)
         if points.size:
             ax.scatter(
-                points.real, points.imag, s=24, marker="x",
-                color="#dc2626", linewidths=1.2,
+                points.real, points.imag, s=16, marker="x",
+                color="#dc2626", linewidths=1.0,
                 label="constellation",
             )
             rmax = float(np.max(np.abs(points)))
@@ -1547,9 +1553,9 @@ class ConstellationView(ttk.Frame):
         ax.set_ylim(-lim, lim)
         ax.set_aspect("equal", adjustable="box")
         ax.grid(alpha=0.20)
-        ax.set_xlabel("I", fontsize=7)
-        ax.set_ylabel("Q", fontsize=7)
-        ax.tick_params(labelsize=7)
+        ax.set_xlabel("I", fontsize=6)
+        ax.set_ylabel("Q", fontsize=6)
+        ax.tick_params(labelsize=6)
 
         cid = int(carrier.get("id", 0))
         evm = _float_or_none(demod.get("evm_percent"))
@@ -1558,7 +1564,7 @@ class ConstellationView(ttk.Frame):
             title += f"\nEVM={evm:.1f}%"
         ax.set_title(
             title,
-            fontsize=8.5,
+            fontsize=7.2,
             fontweight="bold" if selected else "normal",
             color="#b45309" if selected else "#111827",
         )

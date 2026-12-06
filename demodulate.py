@@ -1127,11 +1127,12 @@ def plot_constellations(
     if n == 0:
         return
 
-    ncols = min(4, n)
+    # Tableau 6 × N : une vignette par porteuse, plus compact en hauteur.
+    ncols = min(6, n)
     nrows = int(np.ceil(n / ncols))
     fig, axes = plt.subplots(
         nrows, ncols,
-        figsize=(4.2 * ncols, 3.0 * nrows + 0.8),
+        figsize=(3.0 * ncols, 2.8 * nrows + 0.8),
         squeeze=False,
     )
 

@@ -1333,6 +1333,26 @@ def detect_carriers(
         "smooth_statistic_db": smooth_stat,
         "peaks": peaks,
     }
+
+    # Repli automatique : si le CFAR local ne trouve rien (cas d'une
+    # porteuse unique très large), tenter le radiomètre avant de conclure.
+    if cfar_mode == "auto" and not carriers:
+        radio_carriers, radio_info = detect_carriers_radiometer(
+            f,
+            psd,
+            params,
+            threshold_db=threshold_db,
+            min_bandwidth_hz=min_bandwidth_hz,
+            psd_segments=psd_segments,
+            radiometer_sigma=radiometer_sigma,
+            radiometer_min_snr_db=radiometer_min_snr_db,
+            radiometer_max_bw_fraction=radiometer_max_bw_fraction,
+            radiometer_bw_steps=radiometer_bw_steps,
+            radiometer_quantile=radiometer_quantile,
+        )
+        if radio_carriers:
+            radio_info["cfar"]["fallback_from"] = "auto"
+            return radio_carriers, radio_info
     return carriers, info
 
 

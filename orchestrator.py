@@ -64,6 +64,14 @@ from detect import (
     DEFAULT_MERGE_DIP_DB,
     DEFAULT_MERGE_MAX_GAP_RATIO,
 )
+from transponder import (
+    ABSOLUTE_MAX_CARRIERS,
+    ABSOLUTE_MIN_CARRIERS,
+    DEFAULT_SNR_MAX_DB,
+    DEFAULT_SNR_MIN_DB,
+    MAX_CARRIERS,
+    MIN_CARRIERS,
+)
 
 # ---------------------------------------------------------------------------
 # Constantes
@@ -79,9 +87,6 @@ DEFAULT_FS = 40.0e6
 DEFAULT_BANDWIDTH = 40.0e6
 DEFAULT_IQ_FORMAT = DEFAULT_FORMAT
 DEFAULT_PEAK_FRACTION = 0.5
-
-MIN_CARRIERS = 10
-MAX_CARRIERS = 30
 
 LOG_NAME = "orchestrator.log"
 MANIFEST_NAME = "orchestrator_run.json"
@@ -242,6 +247,10 @@ def build_commands(
     coarse_threshold_db: float = DEFAULT_COARSE_THRESHOLD_DB,
     merge_dip_db: float = DEFAULT_MERGE_DIP_DB,
     merge_max_gap_ratio: float = DEFAULT_MERGE_MAX_GAP_RATIO,
+    min_carriers: int = MIN_CARRIERS,
+    max_carriers: int = MAX_CARRIERS,
+    snr_min_db: float = DEFAULT_SNR_MIN_DB,
+    snr_max_db: float = DEFAULT_SNR_MAX_DB,
 ) -> List[Tuple[str, str, str, List[str]]]:
     """Retourne la liste ``(nom, script, description, arguments)``."""
     sim_args = [
@@ -260,6 +269,12 @@ def build_commands(
     ]
     if n_carriers is not None:
         sim_args.extend(["--carriers", str(n_carriers)])
+    sim_args.extend([
+        "--carriers-min", str(min_carriers),
+        "--carriers-max", str(max_carriers),
+        "--snr-min-db", f"{snr_min_db:g}",
+        "--snr-max-db", f"{snr_max_db:g}",
+    ])
     if modulations:
         sim_args.extend(["--modulations", modulations])
     if dvb_share is not None:
@@ -515,8 +530,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         ))
     parser.add_argument("--carriers", type=int, default=None,
                         help=(
-                            "Nombre de porteuses (10 à 30). "
-                            "Si absent, le simulateur en tire un au hasard."
+                            f"Nombre exact de porteuses "
+                            f"({ABSOLUTE_MIN_CARRIERS} à "
+                            f"{ABSOLUTE_MAX_CARRIERS}). Si absent, le "
+                            "simulateur en tire un au hasard entre "
+                            "--carriers-min et --carriers-max."
+                        ))
+    parser.add_argument("--carriers-min", type=int, default=MIN_CARRIERS,
+                        help=(
+                            "Nombre minimal de porteuses tiré lorsque "
+                            f"--carriers est absent (défaut : {MIN_CARRIERS})."
+                        ))
+    parser.add_argument("--carriers-max", type=int, default=MAX_CARRIERS,
+                        help=(
+                            "Nombre maximal de porteuses tiré lorsque "
+                            f"--carriers est absent (défaut : {MAX_CARRIERS})."
+                        ))
+    parser.add_argument("--snr-min-db", type=float, default=DEFAULT_SNR_MIN_DB,
+                        help=(
+                            "Borne inférieure globale de SNR en dB "
+                            f"(défaut : {DEFAULT_SNR_MIN_DB:g})."
+                        ))
+    parser.add_argument("--snr-max-db", type=float, default=DEFAULT_SNR_MAX_DB,
+                        help=(
+                            "Borne supérieure globale de SNR en dB "
+                            f"(défaut : {DEFAULT_SNR_MAX_DB:g})."
                         ))
     parser.add_argument("--modulations", type=str, default=None,
                         help=(
@@ -597,10 +635,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
         return 2
-    if args.carriers is not None and not (MIN_CARRIERS <= args.carriers <= MAX_CARRIERS):
+    if args.carriers is not None and not (
+        ABSOLUTE_MIN_CARRIERS <= args.carriers <= ABSOLUTE_MAX_CARRIERS
+    ):
         print(
-            f"[erreur] --carriers doit être compris entre {MIN_CARRIERS} "
-            f"et {MAX_CARRIERS}.",
+            f"[erreur] --carriers doit être compris entre "
+            f"{ABSOLUTE_MIN_CARRIERS} et {ABSOLUTE_MAX_CARRIERS}.",
+            file=sys.stderr,
+        )
+        return 2
+    if not (
+        ABSOLUTE_MIN_CARRIERS
+        <= args.carriers_min
+        <= args.carriers_max
+        <= ABSOLUTE_MAX_CARRIERS
+    ):
+        print(
+            "[erreur] --carriers-min/--carriers-max doivent vérifier "
+            f"{ABSOLUTE_MIN_CARRIERS} ≤ min ≤ max ≤ "
+            f"{ABSOLUTE_MAX_CARRIERS}.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.snr_max_db < args.snr_min_db:
+        print(
+            "[erreur] --snr-min-db doit être inférieur ou égal à "
+            "--snr-max-db.",
             file=sys.stderr,
         )
         return 2
@@ -757,6 +817,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         coarse_threshold_db=args.coarse_threshold_db,
         merge_dip_db=args.merge_dip_db,
         merge_max_gap_ratio=args.merge_max_gap_ratio,
+        min_carriers=args.carriers_min,
+        max_carriers=args.carriers_max,
+        snr_min_db=args.snr_min_db,
+        snr_max_db=args.snr_max_db,
     )
 
     # Vérifie la présence des scripts avant de démarrer.
@@ -962,6 +1026,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--coarse-threshold-db", f"{args.coarse_threshold_db:g}",
         "--merge-dip-db", f"{args.merge_dip_db:g}",
         "--merge-max-gap-ratio", f"{args.merge_max_gap_ratio:g}",
+        "--carriers-min", str(args.carriers_min),
+        "--carriers-max", str(args.carriers_max),
+        "--snr-min-db", f"{args.snr_min_db:g}",
+        "--snr-max-db", f"{args.snr_max_db:g}",
     ]
     if args.carriers is not None:
         replay.extend(["--carriers", str(args.carriers)])

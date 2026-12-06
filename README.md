@@ -249,10 +249,14 @@ Cliquer hors des bandes désélectionne la porteuse.
 
 L'onglet **IQ Constellation** affiche une **grille défilable de toutes les
 constellations** après synchronisation, à partir des fichiers
-`symbols/carrier_XX.iq` produits par `demodulate.py`. La porteuse
-sélectionnée dans le tableau ou le spectre est encadrée en orange et la
-grille défile automatiquement jusqu'à elle. Inversement, cliquer une
-constellation sélectionne la ligne du tableau et la bande du spectre.
+`symbols/carrier_XX.iq` produits par `demodulate.py`. Les vignettes sont
+disposées en **tableau 6 × N** : six constellations par ligne, autant de
+lignes que nécessaire, une vignette par porteuse. La porteuse sélectionnée
+dans le tableau ou le spectre est encadrée en orange et la grille défile
+automatiquement jusqu'à elle. Inversement, cliquer une constellation
+sélectionne la ligne du tableau et la bande du spectre. Le fichier
+`constellations.png` produit par `demodulate.py` utilise la même grille
+6 × N.
 
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
 `F0`, `Fs`, bande, débits symboles min/max en kBd, nombre de porteuses
@@ -478,7 +482,11 @@ Deux modes CFAR sont disponibles :
 - **`auto`** (défaut) : passe grossière d'occupation, masque des porteuses,
   recalcul du plancher sur les bins non masqués, puis fusion des supports
   séparés par un creux trop faible. Ce mode est conçu pour les porteuses
-  larges (5, 10, 15 MHz) et les plateaux peu contrastés.
+  larges (5, 10, 15 MHz) et les plateaux peu contrastés. Si `auto` ne
+  détecte **aucune** porteuse, `detect.py` retente automatiquement en mode
+  `radiometer` : cela couvre le cas d'une porteuse unique très large à
+  faible SNR, où le CFAR local n'a plus de référence de bruit. Le repli est
+  signalé par `fallback_from = "auto"` dans le JSON de détection.
 - **`radiometer`** : plancher global robuste (bords de bande / queue basse),
   puis intégration de l'énergie sur un banc de largeurs. Ce mode cible les
   cas difficiles : une seule porteuse occupant jusqu'à **80–90 % de la

@@ -99,6 +99,10 @@ DEFAULT_IQ_FORMAT = DEFAULT_FORMAT  # int16_le ou float32_le
 # 0.5 laisse 6 dB de recul, ce qui évite toute saturation lors des
 # traitements ultérieurs (filtrage, démodulation, etc.).
 DEFAULT_PEAK_FRACTION = 0.5
+# Marge utile minimale (en symboles) pour une détection DVB-S fiable après
+# le démarrage de l'entrelaceur convolutif.  Il s'agit d'un seuil indicatif :
+# en dessous, la détection peut échouer même si le signal est correct.
+DVBS_MIN_USEFUL_SYMBOLS = 45000
 MIN_CARRIERS = 10
 MAX_CARRIERS = 30
 MIN_CARRIER_BW = 0.1e6          # Hz
@@ -859,6 +863,53 @@ def generate_noise(
     return noise.astype(np.complex128, copy=False)
 
 
+def dvbs_duration_warnings(
+    carriers: Sequence[Dict[str, Any]],
+    duration: float,
+) -> List[str]:
+    """Avertit si des porteuses DVB-S sont trop courtes pour la détection.
+
+    Le démarrage de l'entrelaceur convolutif DVB-S consomme environ
+    ``DEINT_DELAY`` octets, soit plusieurs dizaines de milliers de symboles.
+    Si la capture est trop courte, il ne reste pas assez de symboles utiles
+    pour que le détecteur DVB-S trouve plusieurs paquets TS consécutifs.
+    On conseille alors d'allonger la durée plutôt que de filtrer le signal.
+    """
+    if not any(c.get("dvbs") for c in carriers):
+        return []
+
+    from simulateur_dvbs import DEINT_DELAY
+
+    warnings: List[str] = []
+    for carrier in carriers:
+        spec = carrier.get("dvbs")
+        if not spec:
+            continue
+        try:
+            rate = Fraction(str(spec.get("code_rate", "1/2")))
+        except (ValueError, ZeroDivisionError):
+            continue
+        symbol_rate = float(carrier.get("symbol_rate_hz") or 0.0)
+        if symbol_rate <= 0.0:
+            continue
+
+        n_symbols = float(duration) * symbol_rate
+        startup = float(DEINT_DELAY) * 4.0 / float(rate)
+        usable = n_symbols - startup
+        if usable < DVBS_MIN_USEFUL_SYMBOLS:
+            cid = int(carrier.get("id", -1))
+            warnings.append(
+                f"Porteuse DVB-S #{cid:02d} ({rate}) : "
+                f"~{n_symbols:,.0f} symboles, dont ~{startup:,.0f} "
+                f"consommés par le démarrage de l'entrelaceur ; "
+                f"marge utile ~{usable:,.0f} < "
+                f"{DVBS_MIN_USEFUL_SYMBOLS:,.0f} symboles. "
+                "Augmentez --duration (0,3 s ou plus conseillé) pour "
+                "fiabiliser la détection DVB-S."
+            )
+    return warnings
+
+
 # ---------------------------------------------------------------------------
 # Simulation complète
 # ---------------------------------------------------------------------------
@@ -997,6 +1048,8 @@ def simulate_transponder(
         c["noise_power_in_band_lin"] = noise_power_in_band
         c["local_noise_shape"] = local_shape
 
+    dvbs_warnings = dvbs_duration_warnings(carriers, duration)
+
     # 5) Mise à l'échelle et encodage dans le format demandé.
     peak = float(max(np.max(np.abs(x.real)), np.max(np.abs(x.imag))))
     if peak <= 0.0:
@@ -1025,6 +1078,7 @@ def simulate_transponder(
         "f0_hz": float(f0),
         "sample_rate_hz": fs,
         "n_samples": n_samples,
+        "warnings": dvbs_warnings,
         "transponder": {
             "bandwidth_hz": band_bw,
             "band_start_hz": -band_bw / 2.0,
@@ -1055,6 +1109,7 @@ def simulate_transponder(
             "n_carriers_dvbs": sum(
                 1 for c in carriers if c.get("dvbs") is not None
             ),
+            "warnings": dvbs_warnings,
         },
         "min_snr_db_by_modulation": dict(MIN_SNR_DB_BY_MODULATION),
         "max_snr_db_by_modulation": {
@@ -1081,6 +1136,9 @@ def simulate_transponder(
             "elapsed_s": float(time.time() - t0),
         },
     }
+
+    for warning in dvbs_warnings:
+        print(f"[avertissement] {warning}", file=sys.stderr)
 
     return x, params, iq
 

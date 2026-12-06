@@ -693,6 +693,11 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   élevés (5/6, 7/8), ou sur les porteuses très courtes, elle peut échouer
   même si le signal est bien DVB-S. La probabilité de détection augmente avec
   la durée du signal et avec les rendements 1/2 à 3/4.
+- Le démarrage de l'entrelaceur convolutif DVB-S consomme plusieurs dizaines
+  de milliers de symboles. Le simulateur avertit lorsqu'une porteuse DVB-S
+  est trop courte pour que la détection dispose d'une marge utile suffisante
+  après ce transitoire. Le remède recommandé est d'augmenter `--duration`
+  (0,3 s ou plus), sans filtrer ni altérer le signal simulé.
 - Les détecteurs supposent des symboles à l'instant de décision, à un
   échantillon par symbole : c'est le format produit par `demodulate.py`.
 - Une erreur importante de rythme symbole ou de calage temporel en amont

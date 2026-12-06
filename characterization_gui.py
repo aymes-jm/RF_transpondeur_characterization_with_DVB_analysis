@@ -396,10 +396,20 @@ class ParameterPanel(ttk.Frame):
             frame, row, "Format I/Q", "sim_format",
             DEFAULT_FORMAT, (FORMAT_INT16, FORMAT_FLOAT32),
         )
-        self._entry(
+        row = self._entry(
             frame, row, "Pic / pleine échelle", "sim_peak_fraction",
             DEFAULT_PEAK_FRACTION,
         )
+        ttk.Label(
+            frame,
+            text=(
+                "DVB-S : une durée ≥ 0,3 s est conseillée pour laisser "
+                "assez de symboles après le démarrage de l'entrelaceur."
+            ),
+            foreground="#6b7280",
+            wraplength=420,
+            justify="left",
+        ).grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
     def _build_detection(self, parent: ttk.Frame) -> None:
         frame = self._section(parent, "Détection CFAR")
@@ -1141,6 +1151,7 @@ class CharacterizationApp(tk.Tk):
             value="Prêt. Chargez un descripteur ou lancez une simulation."
         )
         self.source_var = tk.StringVar(value="Source : —")
+        self.warning_var = tk.StringVar(value="")
         ttk.Label(
             status, textvariable=self.status_var, style="Status.TLabel"
         ).grid(row=0, column=0, sticky="w")
@@ -1151,6 +1162,14 @@ class CharacterizationApp(tk.Tk):
         ttk.Label(
             status, textvariable=self.source_var, style="Source.TLabel"
         ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(2, 0))
+        ttk.Label(
+            status,
+            textvariable=self.warning_var,
+            foreground="#b45309",
+            font=("", 9, "bold"),
+            wraplength=1250,
+            justify="left",
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
         spectrum_frame = ttk.LabelFrame(
             parent, text="Spectre du transpondeur", padding=4
@@ -1227,6 +1246,8 @@ class CharacterizationApp(tk.Tk):
             self.progress["value"] = 100.0 * (index - 1) / total
         elif kind == "progress":
             self.progress["value"] = float(event.get("value", 0.0))
+        elif kind == "warning":
+            self.warning_var.set(str(event.get("text", "")))
         elif kind == "source":
             self._signal_path = event.get("signal_path")
             self._descriptor_path = event.get("descriptor_path")
@@ -1417,6 +1438,7 @@ class CharacterizationApp(tk.Tk):
         self.btn_stop.configure(state="normal")
         self.progress["value"] = 0.0
         self.status_var.set("Démarrage du traitement…")
+        self.warning_var.set("")
         self.source_var.set(f"Run : {run_dir}")
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
@@ -1508,6 +1530,23 @@ class CharacterizationApp(tk.Tk):
                 descriptor_path = os.path.join(run_dir, "acquisition.json")
                 is_descriptor = True
                 self._emit("progress", value=100.0 / total)
+
+                sim_params = _safe_read_json(
+                    os.path.join(run_dir, "signal_params.json")
+                )
+                warnings = (
+                    sim_params.get("warnings", []) if sim_params else []
+                )
+                if warnings:
+                    self._emit(
+                        "warning",
+                        text=(
+                            f"Attention : {len(warnings)} porteuse(s) DVB-S "
+                            "ont une marge utile insuffisante pour la "
+                            "détection. Détail dans le journal ; augmentez "
+                            "la durée de simulation (0,3 s ou plus conseillé)."
+                        ),
+                    )
 
                 self._emit(
                     "source",

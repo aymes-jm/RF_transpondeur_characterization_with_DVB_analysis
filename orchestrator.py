@@ -736,6 +736,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 params = _read_json(os.path.join(workdir, "signal_params.json"))
                 if params:
                     manifest["parameters"]["n_carriers_simulated"] = params.get("n_carriers")
+                    for warning in params.get("warnings", []) or []:
+                        manifest["warnings"].append(str(warning))
                 acquisition = _read_json(
                     os.path.join(workdir, "acquisition.json")
                 )

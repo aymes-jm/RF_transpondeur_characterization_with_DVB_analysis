@@ -1,5 +1,17 @@
 # RF Transpondeur Characterization with DVB Analysis
 
+<p align="center">
+  <img src="docs/summary_example.png"
+       alt="Exemple de synthèse summary.png : spectre et vignettes des porteuses"
+       width="100%">
+</p>
+
+<p align="center">
+  <em>Exemple de sortie <code>summary.png</code> : spectre du transpondeur,
+  plancher de bruit estimé et vignettes de caractérisation par porteuse,
+  avec identification DVB-S, DVB-S2 et DVB-S2X.</em>
+</p>
+
 Simulation et caractérisation automatique d'un **transpondeur satellite
 multi-porteuses**, avec identification **DVB-S / DVB-S2 / DVB-S2X** des
 porteuses.

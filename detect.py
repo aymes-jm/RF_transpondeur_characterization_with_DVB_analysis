@@ -94,6 +94,14 @@ DEFAULT_MASK_GUARD_HZ = 0.25e6       # garde autour du masque d'occupation
 DEFAULT_MERGE_DIP_DB = 3.0           # fusion si le creux reste > seuil + 3 dB
 DEFAULT_MERGE_RELATIVE = 0.40        # ... et > 40 % du plus petit pic
 DEFAULT_MERGE_MAX_GAP_RATIO = 0.30   # ... et creux < 30 % de la largeur min
+# Radiomètre multi-échelles (porteuses très larges et/ou faibles SNR).
+DEFAULT_RADIOMETER_SIGMA = 8.0
+DEFAULT_RADIOMETER_MIN_SNR_DB = 0.0
+DEFAULT_RADIOMETER_MAX_BW_FRACTION = 0.90
+DEFAULT_RADIOMETER_BW_STEPS = 48
+DEFAULT_RADIOMETER_QUANTILE = 0.10
+DEFAULT_RADIOMETER_POLY_DEGREE = 2
+DEFAULT_PSD_SEGMENTS = 100
 DEFAULT_THRESHOLD_DB = 1.0           # seuil CFAR (au-dessus du plancher)
 DEFAULT_PROMINENCE_DB = 1.0          # proéminence minimale d'un pic
 DEFAULT_EDGE_DROP_DB = 15.0          # descente sous le pic pour les bords
@@ -428,6 +436,64 @@ def estimate_masked_floor(
     return out
 
 
+def estimate_global_floor(
+    psd_db: np.ndarray,
+    f: np.ndarray,
+    valid: np.ndarray,
+    band_bw: float,
+    *,
+    quantile: float = DEFAULT_RADIOMETER_QUANTILE,
+    degree: int = DEFAULT_RADIOMETER_POLY_DEGREE,
+    n_segments: int = DEFAULT_PSD_SEGMENTS,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Plancher global robuste pour forte occupation ou faible SNR.
+
+    Le percentile bas est estimé sur toute la bande : si la porteuse occupe
+    jusqu'à 80-90 % de la bande, les bins de bruit restent dans la queue
+    basse de la distribution.  Un polynôme de faible degré ajuste ensuite
+    les ondulations lentes du plancher.
+
+    Le percentile ``q`` d'une PSD de Welch est décalé sous la médiane du
+    bruit ; on compense ce biais à partir du nombre de segments moyennés.
+    """
+    values = psd_db[valid]
+    if values.size == 0:
+        raise ValueError("Aucune case valide pour le plancher global.")
+
+    quantile = float(np.clip(quantile, 0.01, 0.45))
+    level = float(np.quantile(values, quantile))
+    noise_mask = valid & (psd_db <= level + 0.75)
+
+    floor = np.full(psd_db.shape, level, dtype=float)
+    if int(noise_mask.sum()) >= max(20, int(0.02 * values.size)):
+        x = f[noise_mask] / max(band_bw, 1.0)
+        y = psd_db[noise_mask]
+        try:
+            coeffs = np.polyfit(x, y, deg=min(max(1, degree), 3))
+            fit = np.polyval(coeffs, f / max(band_bw, 1.0))
+            floor = np.clip(fit, level - 2.5, level + 3.5)
+        except Exception:  # pragma: no cover - garde-fou
+            floor = np.full(psd_db.shape, level, dtype=float)
+
+    # q-quantile -> médiane d'un bruit de Welch.
+    nseg = max(1, int(n_segments))
+    sigma_db = 4.343 / np.sqrt(float(nseg))
+    z_q = 1.2816 if abs(quantile - 0.10) < 0.05 else 0.0
+    offset = max(0.20, z_q * sigma_db)
+    floor = floor + offset
+
+    metadata = {
+        "quantile": quantile,
+        "level_db": level,
+        "offset_db": float(offset),
+        "constant_floor_db": float(level + offset),
+        "noise_bins": int(noise_mask.sum()),
+        "n_segments": nseg,
+        "degree": int(min(max(1, degree), 3)),
+    }
+    return floor, metadata
+
+
 def estimate_adaptive_floor(
     psd_db: np.ndarray,
     f: np.ndarray,
@@ -681,6 +747,298 @@ def merge_supports(
     return np.asarray(merged_peaks, dtype=int), merged_supports
 
 
+def detect_carriers_radiometer(
+    f: np.ndarray,
+    psd: np.ndarray,
+    params: Dict[str, Any],
+    *,
+    threshold_db: float = DEFAULT_THRESHOLD_DB,
+    min_bandwidth_hz: float = DEFAULT_MIN_BANDWIDTH_HZ,
+    psd_segments: int = DEFAULT_PSD_SEGMENTS,
+    radiometer_sigma: float = DEFAULT_RADIOMETER_SIGMA,
+    radiometer_min_snr_db: float = DEFAULT_RADIOMETER_MIN_SNR_DB,
+    radiometer_max_bw_fraction: float = DEFAULT_RADIOMETER_MAX_BW_FRACTION,
+    radiometer_bw_steps: int = DEFAULT_RADIOMETER_BW_STEPS,
+    radiometer_quantile: float = DEFAULT_RADIOMETER_QUANTILE,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Détection radiométrique multi-échelles.
+
+    Adaptée aux cas difficiles :
+
+      * plancher global robuste (bords de bande / queue basse) ;
+      * intégration de l'énergie sur un banc de largeurs ;
+      * score de signification tenant compte du nombre de segments Welch ;
+      * suppression des détections redondantes.
+
+    Ce mode complète ``auto`` pour les porteuses très larges (jusqu'à 80-90 %
+    de la bande) et les faibles SNR.
+    """
+    f = np.asarray(f, dtype=np.float64)
+    psd = np.maximum(np.asarray(psd, dtype=np.float64), EPS)
+
+    transponder = params.get("transponder", {})
+    band_bw = float(transponder.get("bandwidth_hz", 0.0))
+    if band_bw <= 0.0:
+        band_bw = float(f.max() - f.min())
+    if band_bw <= 0.0:
+        raise ValueError("Bande du transpondeur invalide.")
+
+    df = float(f[1] - f[0])
+    in_band = np.abs(f) <= band_bw / 2.0
+    if int(in_band.sum()) < 8:
+        raise ValueError("Pas assez de cases dans la bande du transpondeur.")
+
+    fb = f[in_band]
+    pb = psd[in_band]
+    psd_db = 10.0 * np.log10(pb)
+
+    noise_guard = min(DEFAULT_NOISE_GUARD_HZ, 0.05 * band_bw)
+    valid = np.abs(fb) <= (band_bw / 2.0 - noise_guard)
+    if int(valid.sum()) < 32:
+        valid = np.abs(fb) <= 0.98 * band_bw / 2.0
+
+    floor_global, floor_meta = estimate_global_floor(
+        psd_db, fb, valid, band_bw,
+        quantile=radiometer_quantile,
+        n_segments=psd_segments,
+    )
+    floor_constant = np.full_like(
+        psd_db, float(floor_meta["constant_floor_db"])
+    )
+    local_window = max(DEFAULT_CFAR_WINDOW_HZ, 0.5 * band_bw)
+    floor_local = estimate_noise_floor(
+        psd_db=psd_db,
+        f=fb,
+        df=df,
+        valid=valid,
+        window_hz=local_window,
+        percentile=10.0,
+        smooth_hz=0.5e6,
+    )
+    occupancy = float(
+        np.mean((psd_db - floor_constant > 2.0) & valid)
+    )
+    if occupancy > 0.5:
+        floor = floor_constant
+        floor_source = "global_constant"
+    else:
+        floor = floor_local
+        floor_source = "local_large_window"
+    floor_meta["occupancy"] = occupancy
+    floor_meta["floor_source"] = floor_source
+    floor_meta["local_window_hz"] = float(local_window)
+
+    floor_lin = 10.0 ** (floor / 10.0)
+    excess = pb - floor_lin
+
+    cumulative_excess = np.concatenate(([0.0], np.cumsum(excess)))
+    cumulative_noise = np.concatenate(([0.0], np.cumsum(floor_lin)))
+
+    n = int(fb.size)
+    min_bw = max(float(min_bandwidth_hz), 4.0 * df)
+    max_bw = min(
+        float(band_bw) * float(radiometer_max_bw_fraction),
+        float(band_bw),
+    )
+    if max_bw < min_bw:
+        max_bw = min_bw
+    bandwidths = np.geomspace(
+        min_bw, max_bw, num=max(8, int(radiometer_bw_steps))
+    )
+    m_values = np.unique(np.round(bandwidths / df).astype(int))
+    m_values = m_values[(m_values >= 2) & (m_values < n)]
+
+    min_snr_lin = 10.0 ** (float(radiometer_min_snr_db) / 10.0)
+    nseg = max(1, int(psd_segments))
+    candidates: List[Tuple[float, int, int, float]] = []
+
+    for m in m_values:
+        signal_sum = cumulative_excess[m:] - cumulative_excess[:-m]
+        noise_sum = cumulative_noise[m:] - cumulative_noise[:-m]
+        if noise_sum.size == 0:
+            continue
+        # Écart-type du bruit intégré sur m bins Welch.
+        sigma = noise_sum / np.sqrt(float(m) * float(nseg))
+        score = signal_sum / np.maximum(sigma, EPS)
+        snr_lin = signal_sum / np.maximum(noise_sum, EPS)
+        peaks, _ = find_peaks(
+            score,
+            height=float(radiometer_sigma),
+            distance=max(1, m // 4),
+        )
+        for p in peaks:
+            if snr_lin[p] < min_snr_lin:
+                continue
+            center = int(p + m // 2)
+            candidates.append((
+                float(score[p]),
+                center,
+                int(m),
+                float(10.0 * np.log10(max(float(snr_lin[p]), EPS))),
+            ))
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    chosen: List[Tuple[int, int, float, float]] = []
+    used = np.zeros(n, dtype=bool)
+    for score, center, m, snr_db in candidates:
+        lo = max(0, center - m // 2)
+        hi = min(n - 1, center + m // 2)
+        if hi <= lo:
+            continue
+        if float(used[lo: hi + 1].mean()) > 0.5:
+            continue
+
+        statistic = psd_db - floor
+        smooth_stat = gaussian_filter1d(
+            statistic, sigma=2.0, mode="nearest"
+        )
+        level = max(
+            0.5 * float(smooth_stat[center]),
+            float(radiometer_min_snr_db),
+            0.5,
+        )
+        lo2, hi2 = _support_edges(
+            smooth_stat, center, lo, hi, level
+        )
+        if hi2 - lo2 + 1 < max(2, int(round(min_bandwidth_hz / df))):
+            lo2, hi2 = lo, hi
+
+        chosen.append((lo2, hi2, snr_db, score))
+        used[lo2: hi2 + 1] = True
+
+    # Consolidation des supports qui se chevauchent encore.
+    chosen.sort(key=lambda item: item[0])
+    merged: List[Tuple[int, int, float, float]] = []
+    for lo, hi, snr_db, score in chosen:
+        if merged and lo <= merged[-1][1]:
+            plo, phi, psnr, pscore = merged[-1]
+            merged[-1] = (
+                min(plo, lo), max(phi, hi),
+                max(psnr, snr_db), max(pscore, score),
+            )
+        else:
+            merged.append((lo, hi, snr_db, score))
+
+    # Absorbe les petits artefacts de bord dans un support nettement plus
+    # large (cas d'une porteuse unique occupant presque toute la bande).
+    guard_bins = max(
+        1, int(round(max(0.5e6, 0.03 * band_bw) / df))
+    )
+    ordered = sorted(
+        merged, key=lambda item: item[1] - item[0], reverse=True
+    )
+    kept: List[Tuple[int, int, float, float]] = []
+    for candidate in ordered:
+        lo, hi, _snr, _score = candidate
+        width = hi - lo + 1
+        absorbed = False
+        for other in kept:
+            olo, ohi, _osnr, _oscore = other
+            if (
+                (ohi - olo + 1) >= 2 * width
+                and lo >= olo - guard_bins
+                and hi <= ohi + guard_bins
+            ):
+                absorbed = True
+                break
+        if not absorbed:
+            kept.append(candidate)
+    merged = sorted(kept, key=lambda item: item[0])
+
+    carriers: List[Dict[str, Any]] = []
+    peaks: List[int] = []
+    for lo, hi, _snr_db, _score in merged:
+        bw = float(fb[hi] - fb[lo])
+        if bw < min_bandwidth_hz:
+            continue
+        fc = 0.5 * (float(fb[lo]) + float(fb[hi]))
+        noise_power = float(np.sum(floor_lin[lo: hi + 1]))
+        excess_power = float(
+            np.sum(pb[lo: hi + 1] - floor_lin[lo: hi + 1])
+        )
+        if noise_power <= 0.0:
+            continue
+        snr_db = 10.0 * np.log10(max(excess_power / noise_power, EPS))
+        peak_psd_db = float(np.max(psd_db[lo: hi + 1]))
+        mean_noise_db = float(
+            10.0 * np.log10(np.mean(floor_lin[lo: hi + 1]))
+        )
+        peak = int(lo + np.argmax(psd_db[lo: hi + 1]))
+        peaks.append(peak)
+        carriers.append({
+            "center_freq_hz": fc,
+            "bandwidth_hz": bw,
+            "occupied_band_hz": [float(fb[lo]), float(fb[hi])],
+            "snr_db": float(snr_db),
+            "peak_psd_db": peak_psd_db,
+            "noise_psd_db": mean_noise_db,
+            "cfar_margin_db": float(snr_db),
+            "support_bins": int(hi - lo + 1),
+        })
+
+    carriers.sort(key=lambda c: c["center_freq_hz"])
+    for idx, carrier in enumerate(carriers):
+        carrier["id"] = idx
+
+    statistic = psd_db - floor
+    smooth_stat = gaussian_filter1d(
+        statistic, sigma=2.0, mode="nearest"
+    )
+    floor_valid = floor[valid]
+    info = {
+        "frequency_resolution_hz": df,
+        "n_bins_in_band": int(fb.size),
+        "n_valid_noise_bins": int(valid.sum()),
+        "noise_guard_hz": float(noise_guard),
+        "edge_guard_hz": 0.0,
+        "cfar": {
+            "method": "Radiomètre multi-échelles",
+            "mode": "radiometer",
+            "window_hz": float(band_bw),
+            "percentile": float(radiometer_quantile * 100.0),
+            "threshold_db": float(radiometer_min_snr_db),
+            "prominence_db": None,
+            "edge_drop_db": None,
+            "edge_floor_db": None,
+            "refinement": False,
+            "merge_dip_db": 0.0,
+            "merge_max_gap_ratio": 0.0,
+            "effective_window_hz": float(band_bw),
+            "coarse_window_hz": float(band_bw),
+            "coarse_percentile": float(radiometer_quantile * 100.0),
+            "coarse_threshold_db": float(threshold_db),
+            "mask_fraction": 0.0,
+            "guard_fraction": 0.0,
+            "max_occupied_width_hz": float(
+                max((c["bandwidth_hz"] for c in carriers), default=0.0)
+            ),
+            "radiometer_sigma": float(radiometer_sigma),
+            "radiometer_min_snr_db": float(radiometer_min_snr_db),
+            "radiometer_max_bw_fraction": float(
+                radiometer_max_bw_fraction
+            ),
+            "radiometer_bw_steps": int(len(m_values)),
+            **floor_meta,
+        },
+        "noise_floor": {
+            "median_psd_db": float(np.median(floor_valid)),
+            "min_psd_db": float(np.min(floor_valid)),
+            "max_psd_db": float(np.max(floor_valid)),
+            "ripple_pp_db": float(
+                np.max(floor_valid) - np.min(floor_valid)
+            ),
+        },
+        "n_detected": len(carriers),
+        "frequency_hz": fb,
+        "psd_db": psd_db,
+        "noise_floor_db": floor,
+        "statistic_db": statistic,
+        "smooth_statistic_db": smooth_stat,
+        "peaks": np.asarray(peaks, dtype=int),
+    }
+    return carriers, info
+
+
 def detect_carriers(
     f: np.ndarray,
     psd: np.ndarray,
@@ -698,6 +1056,12 @@ def detect_carriers(
     edge_floor_db: float = DEFAULT_EDGE_FLOOR_DB,
     refine: bool = True,
     min_bandwidth_hz: float = DEFAULT_MIN_BANDWIDTH_HZ,
+    psd_segments: int = DEFAULT_PSD_SEGMENTS,
+    radiometer_sigma: float = DEFAULT_RADIOMETER_SIGMA,
+    radiometer_min_snr_db: float = DEFAULT_RADIOMETER_MIN_SNR_DB,
+    radiometer_max_bw_fraction: float = DEFAULT_RADIOMETER_MAX_BW_FRACTION,
+    radiometer_bw_steps: int = DEFAULT_RADIOMETER_BW_STEPS,
+    radiometer_quantile: float = DEFAULT_RADIOMETER_QUANTILE,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Détecte les porteuses et estime leurs caractéristiques.
 
@@ -712,6 +1076,9 @@ def detect_carriers(
     cfar_mode
         ``auto`` : masque d'occupation + plancher sur bins non masqués +
         fusion des supports (adapté aux porteuses larges).
+        ``radiometer`` : plancher global + détection par intégration
+        d'énergie multi-échelles (porteuses jusqu'à 80-90 % de la bande,
+        faibles SNR).
         ``fixed`` : ancien OS-CFAR à fenêtre fixe.
     cfar_percentile
         Percentile du filtre glissant OS-CFAR.
@@ -741,6 +1108,26 @@ def detect_carriers(
     f = np.asarray(f, dtype=np.float64)
     psd = np.maximum(np.asarray(psd, dtype=np.float64), EPS)
 
+    cfar_mode = str(cfar_mode).lower()
+    if cfar_mode not in ("auto", "fixed", "radiometer"):
+        raise ValueError(
+            "cfar_mode doit valoir 'auto', 'fixed' ou 'radiometer'."
+        )
+    if cfar_mode == "radiometer":
+        return detect_carriers_radiometer(
+            f,
+            psd,
+            params,
+            threshold_db=threshold_db,
+            min_bandwidth_hz=min_bandwidth_hz,
+            psd_segments=psd_segments,
+            radiometer_sigma=radiometer_sigma,
+            radiometer_min_snr_db=radiometer_min_snr_db,
+            radiometer_max_bw_fraction=radiometer_max_bw_fraction,
+            radiometer_bw_steps=radiometer_bw_steps,
+            radiometer_quantile=radiometer_quantile,
+        )
+
     transponder = params.get("transponder", {})
     band_bw = float(transponder.get("bandwidth_hz", 0.0))
     if band_bw <= 0.0:
@@ -765,10 +1152,6 @@ def detect_carriers(
     valid = np.abs(fb) <= (band_bw / 2.0 - noise_guard)
     if int(valid.sum()) < 32:
         valid = np.abs(fb) <= 0.98 * band_bw / 2.0
-
-    cfar_mode = str(cfar_mode).lower()
-    if cfar_mode not in ("auto", "fixed"):
-        raise ValueError("cfar_mode doit valoir 'auto' ou 'fixed'.")
 
     if cfar_window_hz is None:
         cfar_window_hz = min(DEFAULT_CFAR_WINDOW_HZ, 0.35 * band_bw)
@@ -1250,6 +1633,14 @@ def print_summary(
             f"{100.0 * cfar_info.get('mask_fraction', 0.0):10.1f} % "
             f"(fusion creux ≤ {cfar_info.get('merge_dip_db', 0.0):.1f} dB)"
         )
+    elif cfar_info.get("mode") == "radiometer":
+        print(
+            f"  Radiomètre          : seuil "
+            f"{cfar_info.get('radiometer_sigma', 0.0):.1f} σ, "
+            f"SNR intégré ≥ "
+            f"{cfar_info.get('radiometer_min_snr_db', 0.0):.1f} dB, "
+            f"plancher {cfar_info.get('floor_source', '?')}"
+        )
     print(f"  Porteuses détectées : {len(carriers):10d}")
     print()
     if carriers:
@@ -1309,11 +1700,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Longueur de segment Welch (défaut : automatique ~6 kHz)")
     parser.add_argument("--threshold-db", type=float, default=DEFAULT_THRESHOLD_DB,
                         help=f"Seuil CFAR en dB (défaut : {DEFAULT_THRESHOLD_DB})")
-    parser.add_argument("--cfar-mode", choices=("auto", "fixed"),
+    parser.add_argument("--cfar-mode",
+                        choices=("auto", "radiometer", "fixed"),
                         default=DEFAULT_CFAR_MODE,
                         help=(
-                            "Mode CFAR : auto = masque d'occupation et "
-                            "plancher multi-passes (défaut), fixed = "
+                            "Mode de détection : auto = masque d'occupation "
+                            "et plancher multi-passes (défaut), radiometer = "
+                            "plancher global et intégration multi-échelles "
+                            "(porteuses très larges / faibles SNR), fixed = "
                             "ancienne fenêtre fixe."
                         ))
     parser.add_argument("--cfar-percentile", type=float,
@@ -1339,6 +1733,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             "Largeur maximale du creux, en fraction de la "
                             "plus petite largeur de support, pour fusionner "
                             f"(défaut : {DEFAULT_MERGE_MAX_GAP_RATIO})"
+                        ))
+    parser.add_argument("--radiometer-sigma", type=float,
+                        default=DEFAULT_RADIOMETER_SIGMA,
+                        help=(
+                            "Seuil de signification du radiomètre en sigmas "
+                            f"(défaut : {DEFAULT_RADIOMETER_SIGMA:g})"
+                        ))
+    parser.add_argument("--radiometer-min-snr-db", type=float,
+                        default=DEFAULT_RADIOMETER_MIN_SNR_DB,
+                        help=(
+                            "SNR intégré minimal du radiomètre en dB "
+                            f"(défaut : {DEFAULT_RADIOMETER_MIN_SNR_DB:g})"
+                        ))
+    parser.add_argument("--radiometer-max-bw-fraction", type=float,
+                        default=DEFAULT_RADIOMETER_MAX_BW_FRACTION,
+                        help=(
+                            "Largeur maximale explorée par le radiomètre, "
+                            "en fraction de la bande "
+                            f"(défaut : {DEFAULT_RADIOMETER_MAX_BW_FRACTION:g})"
                         ))
     parser.add_argument("--prominence-db", type=float, default=DEFAULT_PROMINENCE_DB,
                         help=f"Proéminence minimale des pics (défaut : {DEFAULT_PROMINENCE_DB})")
@@ -1397,6 +1810,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             edge_drop_db=args.edge_drop_db,
             edge_floor_db=args.edge_floor_db,
             refine=not args.no_refine,
+            psd_segments=int(psd_meta["n_segments"]),
+            radiometer_sigma=args.radiometer_sigma,
+            radiometer_min_snr_db=args.radiometer_min_snr_db,
+            radiometer_max_bw_fraction=args.radiometer_max_bw_fraction,
         )
 
         save_carriers(

@@ -256,7 +256,9 @@ constellation sélectionne la ligne du tableau et la bande du spectre.
 
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
 `F0`, `Fs`, bande, débits symboles min/max en kBd, porteuses, modulations,
-graine, DVB, format I/Q, headroom), détection CFAR, canalisation, analyse,
+graine, DVB, format I/Q, headroom), détection CFAR (mode `auto`,
+`radiometer` ou `fixed`, seuils de fusion, seuil et SNR minimal du
+radiomètre), canalisation (suréchantillonnage, marge de filtre), analyse,
 démodulation, détection DVB et espace de travail. Les runs sont créés sous
 `runs/gui_*/`.
 
@@ -468,12 +470,18 @@ Deux modes CFAR sont disponibles :
   recalcul du plancher sur les bins non masqués, puis fusion des supports
   séparés par un creux trop faible. Ce mode est conçu pour les porteuses
   larges (5, 10, 15 MHz) et les plateaux peu contrastés.
+- **`radiometer`** : plancher global robuste (bords de bande / queue basse),
+  puis intégration de l'énergie sur un banc de largeurs. Ce mode cible les
+  cas difficiles : une seule porteuse occupant jusqu'à **80–90 % de la
+  bande**, ou des porteuses à **2 dB de SNR**. Il n'est pas destiné aux
+  transpondeurs multi-porteuses, pour lesquels `auto` reste préférable.
 - **`fixed`** : ancien OS-CFAR à fenêtre fixe, conservé pour comparaison.
 
 Options associées : `--cfar-mode`, `--coarse-threshold-db`,
-`--merge-dip-db` et `--merge-max-gap-ratio`. Le mode auto est validé par
-`test_cfar_wide.py` sur des porteuses de 5, 10 et 15 MHz, seules ou
-mélangées à des porteuses étroites.
+`--merge-dip-db`, `--merge-max-gap-ratio`, `--radiometer-sigma`,
+`--radiometer-min-snr-db` et `--radiometer-max-bw-fraction`.
+`test_cfar_wide.py` valide `auto` sur 5/10/15 MHz et `radiometer` sur une
+porteuse à 80 % de la bande, des SNR de 2 dB et un cas bruit seul.
 
 ### 3. Canalisation — `channelize.py`
 
@@ -750,6 +758,19 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   légèrement sous-estimée ne tronque plus le plateau, et le CFO résiduel
   est retrouvé. Les porteuses très larges à très faible SNR restent un cas
   difficile.
+- Le mode `auto` n'est pas conçu pour une occupation supérieure à environ
+  60–70 % de la bande : le CFAR local n'a plus de référence de bruit. Dans
+  ce cas, utiliser `--cfar-mode radiometer` ou `detect_carriers(...,
+  cfar_mode="radiometer")`.
+- Le mode `radiometer` est destiné aux cas à une seule porteuse très large
+  ou à faible SNR. Sur un transpondeur multi-porteuses, il peut fusionner
+  des supports voisins ; `auto` reste le mode recommandé.
+- Une occupation de 100 % ne laisse aucune référence de bruit dans la
+  capture : il faut alors fournir un plancher externe ou une capture de
+  référence.
+- La détection à 2 dB dépend du nombre de segments Welch : plus la capture
+  est longue, plus la variance de la PSD diminue et plus le seuil est
+  stable.
 - Les détecteurs supposent des symboles à l'instant de décision, à un
   échantillon par symbole : c'est le format produit par `demodulate.py`.
 - Une erreur importante de rythme symbole ou de calage temporel en amont

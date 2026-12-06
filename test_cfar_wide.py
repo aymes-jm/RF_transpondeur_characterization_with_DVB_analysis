@@ -165,6 +165,67 @@ def check_case(
     return ok
 
 
+def snr_to_psd_level_db(snr_db: float) -> float:
+    """Niveau PSD au-dessus du bruit pour un SNR total donné."""
+    return float(10.0 * np.log10(1.0 + 10.0 ** (snr_db / 10.0)))
+
+
+def check_radiometer_case(
+    name: str,
+    carriers: Sequence[Tuple[float, float, float]],
+    *,
+    expected_count: int,
+    center_tol_hz: float = 150.0e3,
+    bandwidth_tol: float = 0.25,
+) -> bool:
+    """Vérifie le mode radiometer sur un cas difficile."""
+    f, psd = build_psd(carriers)
+    params = {"transponder": {"bandwidth_hz": BAND_BW}}
+    detected, info = detect.detect_carriers(
+        f, psd, params,
+        cfar_mode="radiometer",
+        psd_segments=100,
+        radiometer_sigma=8.0,
+        radiometer_min_snr_db=0.0,
+    )
+    print(f"\n=== {name} (radiometer) ===")
+    print(
+        f"  simulées : {len(carriers)}   détectées : {len(detected)}   "
+        f"plancher={info['cfar'].get('floor_source')}   "
+        f"occupation={100.0 * info['cfar'].get('occupancy', 0.0):.1f} %"
+    )
+    ok = True
+    if len(detected) != expected_count:
+        print(
+            f"  ÉCHEC : {len(detected)} détections pour "
+            f"{expected_count} attendues"
+        )
+        ok = False
+    for fc_true, bw_true, _level in carriers:
+        if not detected:
+            ok = False
+            break
+        nearest = min(
+            detected,
+            key=lambda c: abs(c["center_freq_hz"] - fc_true),
+        )
+        center_err = abs(nearest["center_freq_hz"] - fc_true)
+        bw_err = abs(nearest["bandwidth_hz"] - bw_true) / max(bw_true, 1.0)
+        state = "OK" if (
+            center_err <= center_tol_hz and bw_err <= bandwidth_tol
+        ) else "ÉCHEC"
+        if state != "OK":
+            ok = False
+        print(
+            f"  {state:5s} Fc={fc_true/1e6:8.3f} MHz "
+            f"(err {center_err/1e3:7.1f} kHz)  "
+            f"B={bw_true/1e6:6.2f} MHz "
+            f"(détecté {nearest['bandwidth_hz']/1e6:6.2f}, "
+            f"err {100.0*bw_err:4.1f} %)"
+        )
+    return ok
+
+
 def main() -> int:
     # (fc, bw, niveau au-dessus du plancher)
     cases = [
@@ -204,11 +265,45 @@ def main() -> int:
     for name, carriers in cases:
         all_ok = check_case(name, carriers) and all_ok
 
+    level_2db = snr_to_psd_level_db(2.0)
+    radiometer_cases = [
+        (
+            "une seule porteuse à 80 % de la bande",
+            [(0.0e6, 32.0e6, 18.0)],
+            1,
+            0.10,
+        ),
+        (
+            "SNR 2 dB, porteuse 2 MHz",
+            [(-5.0e6, 2.0e6, level_2db)],
+            1,
+            0.20,
+        ),
+        (
+            "SNR 2 dB, porteuse 0,5 MHz",
+            [(-5.0e6, 0.5e6, level_2db)],
+            1,
+            0.30,
+        ),
+        (
+            "bruit seul (aucune détection attendue)",
+            [],
+            0,
+            0.0,
+        ),
+    ]
+    for name, carriers, expected, tol in radiometer_cases:
+        all_ok = check_radiometer_case(
+            name, carriers,
+            expected_count=expected,
+            bandwidth_tol=tol,
+        ) and all_ok
+
     print()
     if all_ok:
-        print("RÉSULTAT : mode auto conforme sur tous les cas.")
+        print("RÉSULTAT : modes auto et radiometer conformes.")
         return 0
-    print("RÉSULTAT : au moins un cas est en échec en mode auto.")
+    print("RÉSULTAT : au moins un cas est en échec.")
     return 1
 
 

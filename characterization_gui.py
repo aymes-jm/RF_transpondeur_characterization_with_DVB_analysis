@@ -83,6 +83,9 @@ from detect import (
     DEFAULT_MERGE_DIP_DB,
     DEFAULT_MERGE_MAX_GAP_RATIO,
     DEFAULT_PROMINENCE_DB,
+    DEFAULT_RADIOMETER_MAX_BW_FRACTION,
+    DEFAULT_RADIOMETER_MIN_SNR_DB,
+    DEFAULT_RADIOMETER_SIGMA,
     DEFAULT_THRESHOLD_DB,
 )
 from channelize import DEFAULT_FILTER_MARGIN, DEFAULT_OVERSAMPLING
@@ -438,7 +441,7 @@ class ParameterPanel(ttk.Frame):
         row = 0
         row = self._combo(
             frame, row, "Mode CFAR", "det_cfar_mode",
-            DEFAULT_CFAR_MODE, ("auto", "fixed"),
+            DEFAULT_CFAR_MODE, ("auto", "radiometer", "fixed"),
         )
         row = self._entry(
             frame, row, "nperseg (vide = auto)", "det_nperseg", ""
@@ -466,6 +469,19 @@ class ParameterPanel(ttk.Frame):
         row = self._entry(
             frame, row, "Creux max / largeur", "det_merge_max_gap_ratio",
             DEFAULT_MERGE_MAX_GAP_RATIO,
+        )
+        row = self._entry(
+            frame, row, "Seuil radiomètre (σ)", "det_radiometer_sigma",
+            DEFAULT_RADIOMETER_SIGMA,
+        )
+        row = self._entry(
+            frame, row, "SNR intégré min (dB)",
+            "det_radiometer_min_snr_db", DEFAULT_RADIOMETER_MIN_SNR_DB,
+        )
+        row = self._entry(
+            frame, row, "BW max radiomètre (fraction)",
+            "det_radiometer_max_bw_fraction",
+            DEFAULT_RADIOMETER_MAX_BW_FRACTION,
         )
         row = self._entry(
             frame, row, "Proéminence (dB)", "det_prominence_db",
@@ -727,6 +743,16 @@ class ParameterPanel(ttk.Frame):
         params["merge_max_gap_ratio"] = self._float(
             "det_merge_max_gap_ratio", "Creux max / largeur",
             lo=0.0,
+        )
+        params["radiometer_sigma"] = self._float(
+            "det_radiometer_sigma", "Seuil radiomètre", lo=0.0
+        )
+        params["radiometer_min_snr_db"] = self._float(
+            "det_radiometer_min_snr_db", "SNR intégré min"
+        )
+        params["radiometer_max_bw_fraction"] = self._float(
+            "det_radiometer_max_bw_fraction", "BW max radiomètre",
+            lo=0.01, hi=1.0,
         )
         params["prominence_db"] = self._float(
             "det_prominence_db", "Proéminence"
@@ -2289,6 +2315,13 @@ class CharacterizationApp(tk.Tk):
             "--merge-dip-db", _g(params["merge_dip_db"]),
             "--merge-max-gap-ratio", _g(
                 params["merge_max_gap_ratio"]
+            ),
+            "--radiometer-sigma", _g(params["radiometer_sigma"]),
+            "--radiometer-min-snr-db", _g(
+                params["radiometer_min_snr_db"]
+            ),
+            "--radiometer-max-bw-fraction", _g(
+                params["radiometer_max_bw_fraction"]
             ),
             "--prominence-db", _g(params["prominence_db"]),
             "--edge-drop-db", _g(params["edge_drop_db"]),

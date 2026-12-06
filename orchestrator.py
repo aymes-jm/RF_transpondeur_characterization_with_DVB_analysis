@@ -486,11 +486,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             f"(défaut : {DEFAULT_PEAK_FRACTION:g}, soit 6 dB "
                             "de recul pour int16_le)."
                         ))
-    parser.add_argument("--cfar-mode", choices=("auto", "fixed"),
+    parser.add_argument("--cfar-mode",
+                        choices=("auto", "radiometer", "fixed"),
                         default=DEFAULT_CFAR_MODE,
                         help=(
-                            "Mode CFAR de détection des porteuses "
-                            f"(défaut : {DEFAULT_CFAR_MODE})."
+                            "Mode de détection des porteuses : auto, "
+                            "radiometer (porteuses très larges / faibles "
+                            f"SNR) ou fixed (défaut : {DEFAULT_CFAR_MODE})."
                         ))
     parser.add_argument("--coarse-threshold-db", type=float,
                         default=DEFAULT_COARSE_THRESHOLD_DB,

@@ -703,6 +703,10 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   voisinage de la porteuse, dues aux en-têtes de trame, aux pilotes et, pour
   DVB-S, au démarrage de l'entrelaceur. Elles ne sont pas retirées : le
   traitement doit rester applicable à des signaux réels.
+- Une raie à 0 Hz peut également apparaître dans le spectre global : elle
+  correspond à l'offset DC de la fenêtre simulée, dont la moyenne n'est pas
+  exactement nulle sur une durée finie. Ce n'est pas une porteuse et elle
+  n'est pas retirée, afin de ne pas altérer le signal.
 - Les détecteurs supposent des symboles à l'instant de décision, à un
   échantillon par symbole : c'est le format produit par `demodulate.py`.
 - Une erreur importante de rythme symbole ou de calage temporel en amont

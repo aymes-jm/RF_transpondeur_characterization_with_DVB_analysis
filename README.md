@@ -522,7 +522,8 @@ python3 summarize.py --no-show
 Produit `summary.png` : spectre du transpondeur avec bandes colorées par
 porteuse, plancher de bruit en pointillés, et une vignette par porteuse
 (Fc, Rs, roll-off, modulation, constellation, et informations DVB regroupées
-sur une seule ligne).
+sur une seule ligne). Le petit trait coloré en haut de chaque bande marque
+la fréquence centrale de la porteuse ; ce n'est pas une raie du signal.
 
 ---
 
@@ -698,6 +699,10 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   est trop courte pour que la détection dispose d'une marge utile suffisante
   après ce transitoire. Le remède recommandé est d'augmenter `--duration`
   (0,3 s ou plus), sans filtrer ni altérer le signal simulé.
+- Les signaux DVB-S/S2/S2X peuvent présenter des raies spectrales réelles au
+  voisinage de la porteuse, dues aux en-têtes de trame, aux pilotes et, pour
+  DVB-S, au démarrage de l'entrelaceur. Elles ne sont pas retirées : le
+  traitement doit rester applicable à des signaux réels.
 - Les détecteurs supposent des symboles à l'instant de décision, à un
   échantillon par symbole : c'est le format produit par `demodulate.py`.
 - Une erreur importante de rythme symbole ou de calage temporel en amont

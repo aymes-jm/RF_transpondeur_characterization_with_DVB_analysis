@@ -400,7 +400,17 @@ def plot_spectrum_panel(
         fc_mhz = (fc + f0_hz) / 1e6
 
         ax.axvspan(lo_mhz, hi_mhz, color=color, alpha=0.14, lw=0)
-        ax.axvline(fc_mhz, color=color, lw=1.0, alpha=0.95)
+        # Repère de fréquence centrale : petit trait en haut du panneau,
+        # volontairement court pour ne pas être confondu avec une raie
+        # spectrale au centre de la porteuse.
+        ax.plot(
+            [fc_mhz, fc_mhz],
+            [p_hi, p_hi - 0.035 * (p_hi - p_lo)],
+            color=color,
+            lw=1.6,
+            solid_capstyle="butt",
+            zorder=5,
+        )
 
         y_label = p_hi - 1.2 - (k % 3) * 2.0
         ax.annotate(

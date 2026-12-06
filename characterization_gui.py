@@ -848,16 +848,12 @@ class SpectrumView(ttk.Frame):
         f0_hz = float(self._cache["f0_hz"])
         lo_mhz = (lo + f0_hz) / 1e6
         hi_mhz = (hi + f0_hz) / 1e6
-        fc_mhz = (fc + f0_hz) / 1e6
 
         self.ax.axvspan(
             lo_mhz, hi_mhz, color="#111827", alpha=0.10, zorder=9
         )
         self.ax.axvline(lo_mhz, color="#111827", lw=1.8, zorder=10)
         self.ax.axvline(hi_mhz, color="#111827", lw=1.8, zorder=10)
-        self.ax.axvline(
-            fc_mhz, color="#111827", lw=1.4, ls="--", zorder=10
-        )
 
     def set_spectrum(
         self,

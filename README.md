@@ -242,6 +242,11 @@ sous le spectre liste les porteuses et s'enrichit progressivement : `Fc`,
 bande, SNR, modulation, `Rs`, roll-off, EVM, norme DVB, MODCOD ou rendement
 DVB-S, pilotes et état de traitement.
 
+La sélection est croisée : cliquer une ligne du tableau encadre la bande
+correspondante sur le spectre ; inversement, cliquer une bande du spectre
+sélectionne et fait défiler la ligne correspondante dans le tableau.
+Cliquer hors des bandes désélectionne la porteuse.
+
 L'onglet **Parameters** regroupe tous les réglages : simulation (durée,
 `F0`, `Fs`, bande, porteuses, modulations, graine, DVB, format I/Q,
 headroom), détection CFAR, canalisation, analyse, démodulation, détection

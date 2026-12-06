@@ -39,7 +39,7 @@ import subprocess
 import sys
 import threading
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -733,6 +733,9 @@ class SpectrumView(ttk.Frame):
 
         self._cache: Optional[Dict[str, Any]] = None
         self._data: Dict[str, Any] = {"carriers": []}
+        self._selected_carrier_id: Optional[int] = None
+        self.on_carrier_selected: Optional[Callable[[Optional[int]], None]] = None
+        self.canvas.mpl_connect("button_press_event", self._on_click)
         self.show_placeholder(
             "Chargez un descripteur d'acquisition ou lancez une simulation."
         )
@@ -750,7 +753,101 @@ class SpectrumView(ttk.Frame):
     def clear(self) -> None:
         self._cache = None
         self._data = {"carriers": []}
+        self._selected_carrier_id = None
         self.show_placeholder("Traitement en cours…")
+
+    def set_selected(
+        self, carrier_id: Optional[int], redraw: bool = True
+    ) -> None:
+        """Met en évidence la porteuse sélectionnée sur le spectre."""
+        self._selected_carrier_id = carrier_id
+        if redraw:
+            self.redraw()
+
+    def _on_click(self, event: Any) -> None:
+        """Sélectionne la porteuse cliquée dans le spectre."""
+        if self._cache is None or event.inaxes is not self.ax:
+            return
+        if event.button != 1 or getattr(self.toolbar, "mode", ""):
+            return
+        if event.xdata is None:
+            return
+        carrier_id = self._carrier_at(float(event.xdata))
+        if self.on_carrier_selected is not None:
+            self.on_carrier_selected(carrier_id)
+        else:
+            self.set_selected(carrier_id)
+
+    def _carrier_at(self, x_mhz: float) -> Optional[int]:
+        """Retourne l'id de la porteuse dont le support contient ``x_mhz``."""
+        if self._cache is None:
+            return None
+        f0_hz = float(self._cache["f0_hz"])
+        best_id: Optional[int] = None
+        best_dist: Optional[float] = None
+        for carrier in self._data.get("carriers", []):
+            fc = _float_or_none(carrier.get("center_freq_hz"))
+            if fc is None:
+                continue
+            bw = _float_or_none(carrier.get("bandwidth_hz")) or 0.0
+            occupied = carrier.get("occupied_band_hz")
+            if occupied and len(occupied) == 2:
+                lo, hi = float(occupied[0]), float(occupied[1])
+            else:
+                lo, hi = fc - bw / 2.0, fc + bw / 2.0
+            lo_mhz = (lo + f0_hz) / 1e6
+            hi_mhz = (hi + f0_hz) / 1e6
+            if lo_mhz <= x_mhz <= hi_mhz:
+                dist = abs(x_mhz - (fc + f0_hz) / 1e6)
+                if best_dist is None or dist < best_dist:
+                    best_dist = dist
+                    try:
+                        best_id = int(carrier.get("id", -1))
+                    except (TypeError, ValueError):
+                        best_id = None
+        return best_id
+
+    def _draw_selection(self) -> None:
+        """Dessine un cadre sombre autour de la porteuse sélectionnée."""
+        if self._selected_carrier_id is None or self._cache is None:
+            return
+
+        selected: Optional[Dict[str, Any]] = None
+        for carrier in self._data.get("carriers", []):
+            try:
+                if int(carrier.get("id", -1)) == int(
+                    self._selected_carrier_id
+                ):
+                    selected = carrier
+                    break
+            except (TypeError, ValueError):
+                continue
+        if selected is None:
+            return
+
+        fc = _float_or_none(selected.get("center_freq_hz"))
+        if fc is None:
+            return
+        bw = _float_or_none(selected.get("bandwidth_hz")) or 0.0
+        occupied = selected.get("occupied_band_hz")
+        if occupied and len(occupied) == 2:
+            lo, hi = float(occupied[0]), float(occupied[1])
+        else:
+            lo, hi = fc - bw / 2.0, fc + bw / 2.0
+
+        f0_hz = float(self._cache["f0_hz"])
+        lo_mhz = (lo + f0_hz) / 1e6
+        hi_mhz = (hi + f0_hz) / 1e6
+        fc_mhz = (fc + f0_hz) / 1e6
+
+        self.ax.axvspan(
+            lo_mhz, hi_mhz, color="#111827", alpha=0.10, zorder=9
+        )
+        self.ax.axvline(lo_mhz, color="#111827", lw=1.8, zorder=10)
+        self.ax.axvline(hi_mhz, color="#111827", lw=1.8, zorder=10)
+        self.ax.axvline(
+            fc_mhz, color="#111827", lw=1.4, ls="--", zorder=10
+        )
 
     def set_spectrum(
         self,
@@ -797,6 +894,7 @@ class SpectrumView(ttk.Frame):
             self._data,
             np.asarray(cache["f_base_mhz"], dtype=float),
         )
+        self._draw_selection()
         self.figure.subplots_adjust(
             left=0.075, right=0.985, top=0.90, bottom=0.16
         )
@@ -852,44 +950,112 @@ class CarrierTable(ttk.Frame):
         self.grid_columnconfigure(0, weight=1)
 
         self._cmap = colormaps.get_cmap("tab20")
+        self._selected_carrier_id: Optional[int] = None
+        self._item_to_carrier: Dict[str, int] = {}
+        self._carrier_to_item: Dict[int, str] = {}
+        self._updating = False
+        self._suppress_select = False
+        self.on_carrier_selected: Optional[Callable[[Optional[int]], None]] = None
+        self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
     def update_carriers(self, data: Dict[str, Any]) -> None:
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+        self._updating = True
+        try:
+            for item in self.tree.get_children():
+                self.tree.delete(item)
+            self._item_to_carrier.clear()
+            self._carrier_to_item.clear()
 
-        data = data or {}
-        carriers = list(data.get("carriers", []))
-        carriers.sort(key=lambda c: float(c.get("center_freq_hz", 0.0)))
-        f0_hz = float(data.get("source", {}).get("f0_hz", 0.0) or 0.0)
+            data = data or {}
+            carriers = list(data.get("carriers", []))
+            carriers.sort(key=lambda c: float(c.get("center_freq_hz", 0.0)))
+            f0_hz = float(data.get("source", {}).get("f0_hz", 0.0) or 0.0)
 
-        for k, carrier in enumerate(carriers):
-            fc = _carrier_fc_rf(carrier, f0_hz)
-            bw = _float_or_none(carrier.get("bandwidth_hz"))
-            snr = _float_or_none(carrier.get("snr_db"))
-            modulation = carrier.get("measured_modulation") or "—"
-            rs = _float_or_none(carrier.get("measured_symbol_rate_hz"))
-            alpha = _float_or_none(carrier.get("measured_rolloff"))
-            demod = carrier.get("demodulation") or {}
-            evm = _float_or_none(demod.get("evm_percent"))
-            values = (
-                f"{int(carrier.get('id', k)):02d}",
-                f"{fc / 1e6:.4f}" if fc is not None else "—",
-                f"{bw / 1e6:.4f}" if bw is not None else "—",
-                f"{snr:.2f}" if snr is not None else "—",
-                str(modulation),
-                _fmt_rs(rs),
-                f"{alpha:.2f}" if alpha is not None else "—",
-                f"{evm:.2f}" if evm is not None else "—",
-                str(carrier.get("dvb_standard") or "—"),
-                _carrier_modcod(carrier),
-                _carrier_pilots(carrier),
-                _carrier_state(carrier),
-            )
-            tag = f"carrier_{k % 20}"
-            self.tree.tag_configure(
-                tag, background=_pastel(self._cmap(k % 20))
-            )
-            self.tree.insert("", "end", values=values, tags=(tag,))
+            for k, carrier in enumerate(carriers):
+                fc = _carrier_fc_rf(carrier, f0_hz)
+                bw = _float_or_none(carrier.get("bandwidth_hz"))
+                snr = _float_or_none(carrier.get("snr_db"))
+                modulation = carrier.get("measured_modulation") or "—"
+                rs = _float_or_none(carrier.get("measured_symbol_rate_hz"))
+                alpha = _float_or_none(carrier.get("measured_rolloff"))
+                demod = carrier.get("demodulation") or {}
+                evm = _float_or_none(demod.get("evm_percent"))
+                try:
+                    carrier_id = int(carrier.get("id", k))
+                except (TypeError, ValueError):
+                    carrier_id = k
+                values = (
+                    f"{carrier_id:02d}",
+                    f"{fc / 1e6:.4f}" if fc is not None else "—",
+                    f"{bw / 1e6:.4f}" if bw is not None else "—",
+                    f"{snr:.2f}" if snr is not None else "—",
+                    str(modulation),
+                    _fmt_rs(rs),
+                    f"{alpha:.2f}" if alpha is not None else "—",
+                    f"{evm:.2f}" if evm is not None else "—",
+                    str(carrier.get("dvb_standard") or "—"),
+                    _carrier_modcod(carrier),
+                    _carrier_pilots(carrier),
+                    _carrier_state(carrier),
+                )
+                tag = f"carrier_{k % 20}"
+                self.tree.tag_configure(
+                    tag, background=_pastel(self._cmap(k % 20))
+                )
+                item = self.tree.insert(
+                    "", "end", values=values, tags=(tag,)
+                )
+                self._item_to_carrier[item] = carrier_id
+                self._carrier_to_item[carrier_id] = item
+        finally:
+            self._updating = False
+
+        if self._selected_carrier_id is not None:
+            if self._selected_carrier_id in self._carrier_to_item:
+                self.select_carrier(self._selected_carrier_id)
+            else:
+                self.select_carrier(None)
+
+    def select_carrier(self, carrier_id: Optional[int]) -> None:
+        """Sélectionne une porteuse dans le tableau, sans rappeler le callback."""
+        self._suppress_select = True
+        try:
+            selection = self.tree.selection()
+            if carrier_id is None:
+                if selection:
+                    self.tree.selection_remove(*selection)
+                self._selected_carrier_id = None
+                return
+            try:
+                cid = int(carrier_id)
+            except (TypeError, ValueError):
+                cid = None
+            item = self._carrier_to_item.get(cid) if cid is not None else None
+            if item is None:
+                if selection:
+                    self.tree.selection_remove(*selection)
+                self._selected_carrier_id = None
+                return
+            self.tree.selection_set(item)
+            self.tree.focus(item)
+            self.tree.see(item)
+            self._selected_carrier_id = cid
+        finally:
+            self._suppress_select = False
+
+    def _on_tree_select(self, _event: Any = None) -> None:
+        if self._updating or self._suppress_select:
+            return
+        selection = self.tree.selection()
+        if not selection:
+            self._selected_carrier_id = None
+            if self.on_carrier_selected is not None:
+                self.on_carrier_selected(None)
+            return
+        carrier_id = self._item_to_carrier.get(selection[0])
+        self._selected_carrier_id = carrier_id
+        if self.on_carrier_selected is not None:
+            self.on_carrier_selected(carrier_id)
 
 
 # ---------------------------------------------------------------------------
@@ -915,6 +1081,7 @@ class CharacterizationApp(tk.Tk):
         self._signal_path: Optional[str] = None
         self._descriptor_path: Optional[str] = None
         self._descriptor_is_new = True
+        self._selected_carrier_id: Optional[int] = None
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1002,6 +1169,10 @@ class CharacterizationApp(tk.Tk):
         table_frame.columnconfigure(0, weight=1)
         self.table = CarrierTable(table_frame)
         self.table.grid(row=0, column=0, sticky="nsew")
+        self.table.on_carrier_selected = self._on_table_carrier_selected
+        self.spectrum_view.on_carrier_selected = (
+            self._on_spectrum_carrier_selected
+        )
 
         log_frame = ttk.LabelFrame(parent, text="Journal", padding=4)
         log_frame.grid(row=4, column=0, sticky="nsew")
@@ -1079,6 +1250,17 @@ class CharacterizationApp(tk.Tk):
             )
         elif kind == "data":
             data = event.get("data") or {"carriers": []}
+            available: set[int] = set()
+            for carrier in data.get("carriers", []):
+                try:
+                    available.add(int(carrier.get("id", -1)))
+                except (TypeError, ValueError):
+                    continue
+            if self._selected_carrier_id not in available:
+                self._selected_carrier_id = None
+            self.spectrum_view.set_selected(
+                self._selected_carrier_id, redraw=False
+            )
             self.spectrum_view.update_data(data)
             self.table.update_carriers(data)
         elif kind == "done":
@@ -1113,6 +1295,23 @@ class CharacterizationApp(tk.Tk):
             self.progress["value"] = 100.0
         with self._process_lock:
             self._process = None
+
+    # -- sélection croisée table / spectre ------------------------------
+
+    def _on_table_carrier_selected(
+        self, carrier_id: Optional[int]
+    ) -> None:
+        """Une ligne du tableau a été sélectionnée : mettre le spectre à jour."""
+        self._selected_carrier_id = carrier_id
+        self.spectrum_view.set_selected(carrier_id)
+
+    def _on_spectrum_carrier_selected(
+        self, carrier_id: Optional[int]
+    ) -> None:
+        """Une porteuse a été cliquée dans le spectre : sélectionner la ligne."""
+        self._selected_carrier_id = carrier_id
+        self.table.select_carrier(carrier_id)
+        self.spectrum_view.set_selected(carrier_id)
 
     # -- lancement -------------------------------------------------------
 
@@ -1222,8 +1421,10 @@ class CharacterizationApp(tk.Tk):
         self.log_text.configure(state="normal")
         self.log_text.delete("1.0", "end")
         self.log_text.configure(state="disabled")
-        self.table.update_carriers({"carriers": []})
+        self._selected_carrier_id = None
         self.spectrum_view.clear()
+        self.table.select_carrier(None)
+        self.table.update_carriers({"carriers": []})
 
         self._run_dir = run_dir
         self._signal_path = signal_path

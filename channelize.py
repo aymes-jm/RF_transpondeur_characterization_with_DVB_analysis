@@ -78,6 +78,11 @@ DEFAULT_OUTDIR = "channels"
 DEFAULT_PLOT = "channels.png"
 DEFAULT_OVERSAMPLING = 2.50
 DEFAULT_OUTPUT_FORMAT = FORMAT_FLOAT32
+# Marge du filtre de canal par rapport à la bande occupée détectée.
+# Elle évite de tronquer une porteuse large lorsque l'estimation de bande
+# est légèrement sous-estimée, ce qui biaiserait ensuite le CFO et le Rs.
+DEFAULT_FILTER_MARGIN = 0.10
+MIN_FILTER_MARGIN_HZ = 0.10e6
 MIN_OUTPUT_SAMPLES = 16
 
 EPS = 1e-30
@@ -288,6 +293,7 @@ def channelize_carriers(
     input_format: Optional[str] = None,
     input_full_scale: Optional[float] = None,
     oversampling: float = DEFAULT_OVERSAMPLING,
+    filter_margin: float = DEFAULT_FILTER_MARGIN,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Canalaise toutes les porteuses de ``data`` et enrichit leurs entrées.
@@ -311,6 +317,8 @@ def channelize_carriers(
 
     if oversampling < 1.0:
         raise ValueError("Le suréchantillonnage doit être supérieur ou égal à 1.")
+    if filter_margin < 0.0:
+        raise ValueError("La marge de filtre doit être positive ou nulle.")
     if input_scale <= 0.0:
         raise ValueError("Facteur d'échelle d'entrée invalide.")
 
@@ -357,6 +365,17 @@ def channelize_carriers(
                 f"hors de la bande de Nyquist."
             )
 
+        # Bande du filtre légèrement supérieure à la bande détectée :
+        # une sous-estimation de quelques pourcents tronquerait le plateau
+        # d'une porteuse large et biaiserait le centre PSD/CFO.
+        filter_bw = min(
+            fs,
+            max(
+                bw * (1.0 + float(filter_margin)),
+                bw + MIN_FILTER_MARGIN_HZ,
+            ),
+        )
+
         y, meta = channelize_one(
             spectrum_shifted=spectrum_shifted,
             freqs_shifted=freqs_shifted,
@@ -364,7 +383,7 @@ def channelize_carriers(
             n_input_samples=n_samples,
             fs=fs,
             center_freq_hz=fc,
-            bandwidth_hz=bw,
+            bandwidth_hz=filter_bw,
             oversampling=oversampling,
         )
 
@@ -393,6 +412,8 @@ def channelize_carriers(
             "iq_rms": rms,
             "decimation_factor": meta["decimation_factor"],
             "channel_filter_bandwidth_hz": meta["channel_filter_bandwidth_hz"],
+            "channel_detected_bandwidth_hz": bw,
+            "channel_filter_margin": float(filter_margin),
             "channel_oversampling": meta["channel_oversampling"],
             "frequency_residual_hz": meta["frequency_residual_hz"],
         })
@@ -521,7 +542,13 @@ def plot_channels(
         psd_db -= np.median(psd_db)
 
         ax.plot(f / 1e6, psd_db, lw=0.8, color="#2563eb")
-        half = carrier["bandwidth_hz"] / 2.0 / 1e6
+        plot_bw = float(
+            carrier.get(
+                "channel_filter_bandwidth_hz",
+                carrier["bandwidth_hz"],
+            )
+        )
+        half = plot_bw / 2.0 / 1e6
         ax.axvline(-half, color="#dc2626", lw=0.8, ls="--")
         ax.axvline(half, color="#dc2626", lw=0.8, ls="--")
         ax.set_xlim(-1.25 * half, 1.25 * half)
@@ -627,6 +654,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=f"Répertoire des IQ par porteuse (défaut : {DEFAULT_OUTDIR})")
     parser.add_argument("--oversampling", type=float, default=DEFAULT_OVERSAMPLING,
                         help=f"Suréchantillonnage minimal (défaut : {DEFAULT_OVERSAMPLING})")
+    parser.add_argument("--filter-margin", type=float,
+                        default=DEFAULT_FILTER_MARGIN,
+                        help=(
+                            "Marge relative du filtre de canal par rapport "
+                            "à la bande détectée "
+                            f"(défaut : {DEFAULT_FILTER_MARGIN:g})"
+                        ))
     parser.add_argument("--plot", default=DEFAULT_PLOT,
                         help=f"Figure récapitulative (défaut : {DEFAULT_PLOT})")
     parser.add_argument("--no-plot", action="store_true",
@@ -702,6 +736,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_format=input_format,
             input_full_scale=input_full_scale,
             oversampling=args.oversampling,
+            filter_margin=args.filter_margin,
             progress=not args.quiet,
         )
 

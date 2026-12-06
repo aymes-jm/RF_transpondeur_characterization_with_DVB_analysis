@@ -485,9 +485,13 @@ python3 channelize.py --oversampling 2.5 --no-plot
 Chaque porteuse est filtrée dans le domaine fréquentiel puis décimée. Le
 suréchantillonnage par défaut de **2,5×** la bande occupée évite le repliement
 des statistiques `Re(y)²` / `Im(y)²` utilisées pour distinguer QPSK et OQPSK.
-Le signal d'entrée (`int16_le` ou `float32_le`) est converti une seule fois
-en flottants ; les canaux sont écrits en **float32_le** et les étapes
-suivantes les lisent directement, sans requantification int16.
+Le filtre de canal applique une marge de **10 %** (option
+`--filter-margin`) par rapport à la bande détectée : cela évite de tronquer
+une porteuse large lorsque sa bande est légèrement sous-estimée, ce qui
+biaiserait ensuite le centre PSD et le CFO. Le signal d'entrée (`int16_le`
+ou `float32_le`) est converti une seule fois en flottants ; les canaux sont
+écrits en **float32_le** et les étapes suivantes les lisent directement,
+sans requantification int16.
 
 ### 4. Analyse — `analyze.py`
 
@@ -509,7 +513,9 @@ python3 demodulate.py --sps 8 --no-plot
 
 Correction du CFO grossier puis fin (puissance M-ième), filtre adapté SRRC,
 prélèvement des symboles aux instants fournis par la phase du pic
-cyclospectral. Le cas OQPSK est traité spécifiquement. Écrit les symboles
+cyclospectral. La recherche CFO résiduelle est de **100 kHz** par défaut
+(`--cfo-search-khz`), ce qui couvre l'erreur de centre PSD des porteuses
+larges. Le cas OQPSK est traité spécifiquement. Écrit les symboles
 complex64 et les bits.
 
 ### 6. Détection DVB — `dvb_detect.py`
@@ -739,11 +745,11 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   correspond à l'offset DC de la fenêtre simulée, dont la moyenne n'est pas
   exactement nulle sur une durée finie. Ce n'est pas une porteuse et elle
   n'est pas retirée, afin de ne pas altérer le signal.
-- Le CFAR `auto` corrige la détection des supports larges, mais l'estimation
-  CFO en aval reste sensible aux porteuses très larges et aux faibles SNR.
-  Une DVB-S large peut être correctement détectée puis échouer en
-  démodulation si le CFO résiduel est trop important ; ce point est
-  indépendant du CFAR.
+- La marge de filtre de canal (10 %) et la recherche CFO élargie (100 kHz)
+  corrigent le cas des porteuses DVB-S larges : une bande détectée
+  légèrement sous-estimée ne tronque plus le plateau, et le CFO résiduel
+  est retrouvé. Les porteuses très larges à très faible SNR restent un cas
+  difficile.
 - Les détecteurs supposent des symboles à l'instant de décision, à un
   échantillon par symbole : c'est le format produit par `demodulate.py`.
 - Une erreur importante de rythme symbole ou de calage temporel en amont

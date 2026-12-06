@@ -173,9 +173,12 @@ def read_channel(
     if fs <= 0.0:
         raise ValueError(f"iq_sample_rate_hz invalide pour la porteuse {carrier.get('id')}.")
 
-    bandwidth = carrier.get("bandwidth_hz")
+    # Le filtre de canal est volontairement un peu plus large que la bande
+    # détectée : utiliser sa largeur pour l'analyse évite de tronquer une
+    # porteuse large, ce qui biaiserait le centre PSD et le CFO.
+    bandwidth = carrier.get("channel_filter_bandwidth_hz")
     if bandwidth is None:
-        bandwidth = carrier.get("channel_filter_bandwidth_hz")
+        bandwidth = carrier.get("bandwidth_hz")
     if bandwidth is None:
         raise ValueError(
             f"Bande passante absente pour la porteuse {carrier.get('id')}."

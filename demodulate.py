@@ -124,7 +124,10 @@ DEFAULT_PLOT = "constellations.png"
 
 DEFAULT_SPS = 8                 # échantillons par symbole pour le filtrage
 DEFAULT_SPAN = 16               # demi-longueur du filtre SRRC en symboles
-DEFAULT_CFO_SEARCH_KHZ = 25.0   # recherche du CFO résiduel après correction grossière
+# Recherche du CFO résiduel après correction grossière.  Une valeur plus
+# large est nécessaire pour les porteuses larges, dont le centre PSD peut
+# être entaché de plusieurs dizaines de kHz d'erreur.
+DEFAULT_CFO_SEARCH_KHZ = 100.0
 APSK_INNER_SIGMA = 0.50         # largeur du masque doux pour l'anneau intérieur 16APSK
 APSK32_INNER_SIGMA = 0.35       # masque plus étroit pour l'anneau intérieur 32APSK
 APSK_CFO_SEARCH_HZ = 5.0e3      # recherche CFO résiduel pour APSK (après correction grossière)

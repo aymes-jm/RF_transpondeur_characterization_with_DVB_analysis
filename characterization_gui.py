@@ -85,7 +85,7 @@ from detect import (
     DEFAULT_PROMINENCE_DB,
     DEFAULT_THRESHOLD_DB,
 )
-from channelize import DEFAULT_OVERSAMPLING
+from channelize import DEFAULT_FILTER_MARGIN, DEFAULT_OVERSAMPLING
 from analyze import (
     DEFAULT_CYCLO_MIN_PROMINENCE_DB,
     DEFAULT_CYCLO_SEARCH_FRACTION,
@@ -485,9 +485,13 @@ class ParameterPanel(ttk.Frame):
 
     def _build_channelization(self, parent: ttk.Frame) -> None:
         frame = self._section(parent, "Canalisation")
-        self._entry(
+        row = self._entry(
             frame, 0, "Suréchantillonnage", "chan_oversampling",
             DEFAULT_OVERSAMPLING,
+        )
+        self._entry(
+            frame, row, "Marge de filtre", "chan_filter_margin",
+            DEFAULT_FILTER_MARGIN,
         )
 
     def _build_analysis(self, parent: ttk.Frame) -> None:
@@ -737,6 +741,9 @@ class ParameterPanel(ttk.Frame):
 
         params["oversampling"] = self._float(
             "chan_oversampling", "Suréchantillonnage", lo=1.0
+        )
+        params["filter_margin"] = self._float(
+            "chan_filter_margin", "Marge de filtre", lo=0.0
         )
 
         params["ana_nperseg"] = self._int(
@@ -2310,6 +2317,7 @@ class CharacterizationApp(tk.Tk):
             "--params", descriptor_path,
             "--outdir", "channels",
             "--oversampling", _g(params["oversampling"]),
+            "--filter-margin", _g(params["filter_margin"]),
             "--quiet",
         ]
         if params.get("generate_figures"):

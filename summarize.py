@@ -681,14 +681,22 @@ def build_summary_figure(
 
         if is_dvb and dvb_standard:
             # Toutes les caractéristiques DVB tiennent sur une seule ligne :
-            # norme, modulation/rendement (MODCOD) et pilotes.  Les pilotes
-            # n'ont pas de sens en DVB-S.
+            # norme, modulation/rendement (MODCOD), type de FECFRAME et
+            # pilotes.  Les pilotes n'ont pas de sens en DVB-S.
             modcod_text = dvb_modcod or "?"
+            dvb_block = carrier.get("dvb", {}) or {}
+            fec_type = (
+                carrier.get("dvb_fec_type")
+                or dvb_block.get("fec_type")
+            )
             if dvb_standard == "DVB-S":
                 dvb_text = f"{dvb_standard} {modcod_text}"
             else:
                 pilot_text = "pilotes" if dvb_pilots else "sans pilotes"
-                dvb_text = f"{dvb_standard} {modcod_text} · {pilot_text}"
+                fec_text = f" {fec_type}" if fec_type else ""
+                dvb_text = (
+                    f"{dvb_standard} {modcod_text}{fec_text} · {pilot_text}"
+                )
             ax.text(
                 text_x, 0.265,
                 dvb_text,

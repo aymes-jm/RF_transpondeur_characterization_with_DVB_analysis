@@ -293,7 +293,7 @@ class DVB_Detector:
             if best is None or score > best[0]:
                 best = (
                     score, standard, modcod_key, pilots, fec_type,
-                    metric, start, peak, rotation, next_ok,
+                    expected_len, metric, start, peak, rotation, next_ok,
                 )
 
         if best is None:
@@ -301,7 +301,8 @@ class DVB_Detector:
             return "AUTRE", None, None, debug
 
         (_score, standard, modcod_key, pilots, fec_type,
-         metric, start, peak, rotation, next_ok) = best
+         expected_frame_len, metric, start, peak, rotation,
+         next_ok) = best
         name = self._modcod_name(standard, modcod_key)
         debug["best"] = {
             "standard": standard,
@@ -309,6 +310,7 @@ class DVB_Detector:
             "name": name,
             "pilots": pilots,
             "fec_type": fec_type,
+            "expected_frame_len": expected_frame_len,
             "metric": metric,
             "start": start,
             "peak": peak,

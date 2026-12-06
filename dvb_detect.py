@@ -467,6 +467,12 @@ def detect_carriers_dvb(
             result.get("code_rate") if detected else None
         )
         carrier_out["dvb_pilots"] = result["pilots"] if detected else None
+        carrier_out["dvb_fec_type"] = (
+            result.get("fec_type") if detected else None
+        )
+        carrier_out["dvb_frame_len"] = (
+            result.get("expected_frame_len") if detected else None
+        )
         carrier_out["dvb"] = result
 
         if detected:

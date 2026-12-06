@@ -221,6 +221,13 @@ def _carrier_pilots(carrier: Dict[str, Any]) -> str:
     return "oui" if pilots else "non"
 
 
+def _carrier_fec_type(carrier: Dict[str, Any]) -> str:
+    fec_type = carrier.get("dvb_fec_type")
+    if not fec_type:
+        fec_type = (carrier.get("dvb") or {}).get("fec_type")
+    return str(fec_type) if fec_type else "—"
+
+
 def _pastel(color: Sequence[float], alpha: float = 0.12) -> str:
     """Convertit une couleur matplotlib en fond pastel pour Treeview."""
     r, g, b = float(color[0]), float(color[1]), float(color[2])
@@ -924,6 +931,7 @@ class CarrierTable(ttk.Frame):
         ("alpha", "Roll-off", 70),
         ("evm", "EVM (%)", 72),
         ("dvb", "DVB", 75),
+        ("fec", "Trame", 70),
         ("modcod", "MODCOD / rendement", 150),
         ("pilots", "Pilotes", 65),
         ("state", "État", 90),
@@ -1000,6 +1008,7 @@ class CarrierTable(ttk.Frame):
                     f"{alpha:.2f}" if alpha is not None else "—",
                     f"{evm:.2f}" if evm is not None else "—",
                     str(carrier.get("dvb_standard") or "—"),
+                    _carrier_fec_type(carrier),
                     _carrier_modcod(carrier),
                     _carrier_pilots(carrier),
                     _carrier_state(carrier),

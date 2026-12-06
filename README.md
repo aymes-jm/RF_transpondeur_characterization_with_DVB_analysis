@@ -324,6 +324,8 @@ reporté dans `dvb.ts_file`. Le répertoire est configurable avec `--ts-dir`.
   "dvb_modcod": "QPSK 11/20",
   "dvb_modulation": "QPSK",
   "dvb_pilots": true,
+  "dvb_fec_type": "NORMAL",
+  "dvb_frame_len": 64890,
   "dvb": {
     "detected": true,
     "standard": "DVB-S2X",
@@ -626,6 +628,12 @@ python3 dvb_test_bench.py resultats.csv
 Il couvre 28 MODCOD DVB-S2, 55 valeurs PLS DVB-S2X (normales ou courtes) et la
 classe `AUTRE`, soit 84 classes et 252 cas, avec matrice de confusion
 complète, rotations `k·π/2`, départs hors SOF et export CSV.
+
+Le type de FECFRAME (`NORMAL` ou `SHORT`) est décodé depuis le PLS, utilisé
+pour calculer la longueur de trame attendue et vérifier le SOF suivant, puis
+exposé dans `carriers.json` (`dvb_fec_type`, `dvb_frame_len`, et
+`dvb.fec_type` / `dvb.expected_frame_len`). Pour DVB-S2X, le type est imposé
+par la table des MODCOD (Table 17a) et non par un champ libre du simulateur.
 
 Le détecteur DVB-S (`detecteur_dvbs.py`) et sa chaîne d'émission
 (`simulateur_dvbs.py`) sont repris du projet `détecteur_DVB-S`. Leur banc de

@@ -62,6 +62,7 @@ from acquisition import (
     DEFAULT_DESCRIPTOR,
     DEFAULT_FULL_SCALE,
     DEFAULT_SIGNAL_FILE,
+    enforce_declared_samples,
     load_acquisition,
     normalize_format,
     read_iq_file,
@@ -149,6 +150,11 @@ def load_signal(
     Retourne ``(x, params)`` où ``x`` est le signal complexe normalisé par
     le facteur d'échelle enregistré dans le descripteur (pleine échelle
     int16 ou ``1.0`` pour les flottants).
+
+    La fenêtre analysée est limitée à ``n_samples`` lorsqu'il est déclaré :
+    un fichier plus long est tronqué (avec avertissement), un fichier plus
+    court lève une erreur.  Voir
+    :func:`acquisition.enforce_declared_samples`.
     """
     params = load_acquisition(params_path)
 
@@ -187,14 +193,13 @@ def load_signal(
 
     x = read_iq_file(signal_path, fmt, scale=scale, full_scale=full_scale)
 
-    n_samples = int(x.size)
-    n_expected = params.get("n_samples")
-    if n_expected is not None and int(n_expected) != n_samples:
-        print(
-            f"[avertissement] n_samples du JSON ({n_expected}) différent du "
-            f"nombre d'échantillons du fichier ({n_samples}).",
-            file=sys.stderr,
-        )
+    x, sample_note = enforce_declared_samples(
+        x,
+        params.get("n_samples"),
+        source=os.path.basename(signal_path),
+    )
+    if sample_note:
+        print(f"[avertissement] {sample_note}", file=sys.stderr)
 
     return x, params
 
@@ -1419,6 +1424,7 @@ def build_output(
             "transponder_bandwidth_hz": float(transponder.get("bandwidth_hz", 0.0)),
             "duration_s": params.get("duration_s"),
             "n_samples": params.get("n_samples"),
+            "n_samples_analyzed": params.get("n_samples_analyzed"),
             "scale": float(
                 output.get("scale", output.get("full_scale", DEFAULT_FULL_SCALE))
             ),
@@ -1805,6 +1811,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             params_path,
         )
         x, params = load_signal(signal_path, params_path)
+        params["n_samples_analyzed"] = int(x.size)
         f, psd, psd_meta = compute_psd(x, float(params["sample_rate_hz"]), args.nperseg)
 
         cfar_window = (

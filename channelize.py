@@ -57,6 +57,7 @@ from acquisition import (
     DEFAULT_FORMAT,
     DEFAULT_FULL_SCALE,
     FORMAT_FLOAT32,
+    enforce_declared_samples,
     load_acquisition,
     read_iq_file,
     write_iq_file,
@@ -294,6 +295,7 @@ def channelize_carriers(
     input_full_scale: Optional[float] = None,
     oversampling: float = DEFAULT_OVERSAMPLING,
     filter_margin: float = DEFAULT_FILTER_MARGIN,
+    n_samples: Optional[int] = None,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Canalaise toutes les porteuses de ``data`` et enrichit leurs entrées.
@@ -301,6 +303,11 @@ def channelize_carriers(
     Le signal global est lu dans ``input_format`` (``int16_le`` ou
     ``float32_le``) puis converti en flottants.  Les canaux sont écrits en
     ``float32_le`` : aucune conversion inverse vers int16 n'est faite.
+
+    ``n_samples`` limite la fenêtre analysée au nombre d'échantillons
+    déclaré dans le descripteur d'acquisition (voir
+    :func:`acquisition.enforce_declared_samples`) : c'est lui qui fait foi,
+    pas la taille brute du fichier I/Q.
 
     Retourne ``(carriers, channelization_info)``.  Les fichiers IQ sont
     écrits dans ``outdir`` et les dictionnaires de porteuses sont enrichis
@@ -330,6 +337,14 @@ def channelize_carriers(
         scale=input_scale,
         full_scale=input_full_scale,
     )
+    declared_n_samples = None if n_samples is None else int(n_samples)
+    x, sample_note = enforce_declared_samples(
+        x,
+        declared_n_samples,
+        source=os.path.basename(signal_path),
+    )
+    if sample_note:
+        print(f"[avertissement] {sample_note}", file=sys.stderr)
     n_samples = int(x.size)
     fs = float(data["source"]["sample_rate_hz"])
 
@@ -437,6 +452,7 @@ def channelize_carriers(
         "input_format": input_format or DEFAULT_FORMAT,
         "input_sample_rate_hz": fs,
         "input_n_samples": n_samples,
+        "declared_n_samples": declared_n_samples,
         "fft_length": int(n_fft),
         "output_directory": _relpath_for_json(outdir, base_dir),
         "iq_format": DEFAULT_OUTPUT_FORMAT,
@@ -721,6 +737,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         input_full_scale = source.get("full_scale") or output.get("full_scale")
 
+        # Nombre d'échantillons à analyser : le descripteur d'acquisition
+        # fait foi, sinon le nombre enregistré par detect.py dans
+        # carriers.json (qui reflète déjà la fenêtre analysée).
+        declared_n_samples = (params or {}).get("n_samples")
+        if declared_n_samples is None:
+            declared_n_samples = source.get("n_samples")
+
         outdir = args.outdir
         if outdir is None:
             outdir = os.path.join(base_dir, DEFAULT_OUTDIR)
@@ -737,6 +760,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             input_full_scale=input_full_scale,
             oversampling=args.oversampling,
             filter_margin=args.filter_margin,
+            n_samples=declared_n_samples,
             progress=not args.quiet,
         )
 

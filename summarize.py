@@ -55,6 +55,7 @@ from scipy.signal import welch
 from acquisition import (
     DEFAULT_DESCRIPTOR,
     DEFAULT_FORMAT,
+    enforce_declared_samples,
     load_acquisition,
     read_iq_file,
 )
@@ -170,6 +171,13 @@ def load_spectrum(
         scale=scale,
         full_scale=output.get("full_scale"),
     )
+    x, sample_note = enforce_declared_samples(
+        x,
+        params.get("n_samples"),
+        source=os.path.basename(signal_path),
+    )
+    if sample_note:
+        print(f"[avertissement] {sample_note}", file=sys.stderr)
 
     if nperseg is None:
         nperseg = int(data.get("spectrum", {}).get("nperseg", DEFAULT_NPERSEG))

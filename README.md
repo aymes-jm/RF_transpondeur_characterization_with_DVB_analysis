@@ -121,6 +121,18 @@ qui décrit les conditions d'acquisition, indépendamment du simulateur :
   `scale` convertit les codes en unités flottantes (`x = iq / scale`) ;
   pour `float32_le`, `scale` vaut `1.0` et `full_scale` vaut `1.0`.
 
+**`n_samples` fait foi pour l'analyse.** C'est le nombre d'échantillons
+complexes réellement acquis, et non la taille brute du fichier : si le
+fichier contient davantage d'échantillons (padding, en-tête, captures
+concaténées, fichier non tronqué), seuls les `n_samples` premiers sont
+analysés, et `detect.py`, `channelize.py` et `summarize.py` affichent un
+avertissement. Si le fichier en contient moins, l'étape s'arrête sur une
+erreur explicite : elle refuserait sinon d'analyser silencieusement moins de
+données que déclaré. `carriers.json` expose les deux valeurs :
+`source.n_samples` (déclaré) et `source.n_samples_analyzed` (fenêtre
+réellement utilisée) ; `channelization.declared_n_samples` et
+`channelization.input_n_samples` jouent le même rôle après canalisation.
+
 Les étapes `detect.py`, `channelize.py`, `analyze.py`, `demodulate.py` et
 `summarize.py` lisent ce descripteur en priorité ; l'ancien
 `signal_params.json` reste accepté pour la compatibilité. La détection

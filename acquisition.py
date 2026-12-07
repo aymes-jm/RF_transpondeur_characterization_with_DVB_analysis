@@ -247,6 +247,54 @@ def read_iq_file(
     return x.astype(np.complex128, copy=False)
 
 
+def enforce_declared_samples(
+    x: np.ndarray,
+    n_samples: Optional[int],
+    *,
+    source: str = "fichier I/Q",
+) -> Tuple[np.ndarray, Optional[str]]:
+    """Limite ``x`` au nombre d'échantillons déclaré dans le descripteur.
+
+    ``n_samples`` décrit la durée exacte de la capture : c'est lui qui fait
+    foi pour l'analyse.  Si le fichier contient davantage d'échantillons
+    (padding, en-tête, captures concaténées, fichier non tronqué), seuls les
+    ``n_samples`` premiers sont analysés.  Si le fichier en contient moins,
+    une erreur est levée : l'analyse porterait sinon silencieusement sur
+    moins de données que déclaré.
+
+    Retourne ``(x_limite, message)``.  ``message`` vaut ``None`` quand rien
+    n'a été tronqué ; il est destiné à être affiché par l'appelant.
+    """
+    if n_samples is None:
+        return x, None
+
+    try:
+        n_expected = int(n_samples)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"n_samples invalide dans le descripteur : {n_samples!r}."
+        ) from None
+    if n_expected <= 0:
+        raise ValueError(
+            f"n_samples doit être positif (valeur reçue : {n_expected})."
+        )
+
+    n_file = int(x.size)
+    if n_file < n_expected:
+        raise ValueError(
+            f"{source} : {n_file} échantillons seulement, alors que le "
+            f"descripteur en déclare {n_expected}. Fichier tronqué ou "
+            "n_samples incohérent."
+        )
+    if n_file > n_expected:
+        return x[:n_expected], (
+            f"{source} : {n_file} échantillons dans le fichier, "
+            f"{n_expected} déclarés ; analyse limitée aux {n_expected} "
+            "premiers."
+        )
+    return x, None
+
+
 def format_full_scale(format: Optional[str]) -> float:
     """Pleine échelle par défaut associée à un format I/Q."""
     return FLOAT_FULL_SCALE if is_float_format(format) else DEFAULT_FULL_SCALE

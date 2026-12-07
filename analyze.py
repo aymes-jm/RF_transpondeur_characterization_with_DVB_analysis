@@ -25,7 +25,7 @@ Principe
 3. Le rolloff est estimé en ajustant la forme théorique de la PSD SRRC
    (cosinus surélevé) au spectre mesuré, pour ``Rs`` fixé.  Une recherche
    fine donne une valeur continue, qui est ensuite arrondie au jeu de
-   valeurs du simulateur (0,05 à 0,25 par pas de 0,05).
+   valeurs du simulateur (0,05 à 0,40 par pas de 0,05).
 4. La modulation est classée à partir de la forme d'onde à 8
    échantillons/symbole :
    - la puissance normalisée du terme ``y^4`` (raie à ``4 f``) sépare
@@ -92,13 +92,13 @@ DEFAULT_PLOT = "analysis.png"
 DEFAULT_CYCLO_PLOT = "cyclospectrum.png"
 
 # Jeu de rolloffs du simulateur.
-ROLLOFFS = (0.05, 0.10, 0.15, 0.20, 0.25)
+ROLLOFFS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40)
 ROLLOFF_MIN = 0.03
-ROLLOFF_MAX = 0.32
+ROLLOFF_MAX = 0.45
 ROLLOFF_STEP = 0.002
 
 # Seuils de classification, calibrés sur des simulations bruitées à
-# 8 échantillons/symbole (SNR 2 à 15 dB, rolloffs 0,05 à 0,25).
+# 8 échantillons/symbole (SNR 2 à 15 dB, rolloffs 0,05 à 0,40).
 MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
 P4_LIKE_THRESHOLD = 0.30      # QPSK/OQPSK/16QAM ont une raie 4f notable
 M4_16QAM_THRESHOLD = 1.38     # sépare PSK (≈1,26) de 16QAM (≈1,50)

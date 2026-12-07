@@ -114,7 +114,7 @@ MAX_CARRIER_BW = 5.0e6          # Hz
 # Bornes de roll-off utilisées pour traduire une plage de débits symboles
 # en plage de bandes occupées : B = Rs * (1 + alpha).
 MIN_ROLLOFF_FOR_BW = 0.05
-MAX_ROLLOFF_FOR_BW = 0.25
+MAX_ROLLOFF_FOR_BW = 0.40
 DEFAULT_MIN_SYMBOL_RATE_KBDAUD = round(
     MIN_CARRIER_BW / (1.0 + MAX_ROLLOFF_FOR_BW) / 1e3, 1
 )
@@ -137,7 +137,9 @@ SNR_SPAN_DB = 5.0
 MAX_SNR_DB = max(MIN_SNR_DB_BY_MODULATION.values()) + SNR_SPAN_DB
 DEFAULT_SNR_MIN_DB = MIN_SNR_DB
 DEFAULT_SNR_MAX_DB = MAX_SNR_DB
-ROLLOFFS = (0.05, 0.10, 0.15, 0.20, 0.25)
+ROLLOFFS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40)
+# Roll-offs normalisés DVB-S et DVB-S2/S2X (0,35 est le maximum de la norme).
+DVB_ROLLOFFS = (0.20, 0.25, 0.35)
 MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
 
 # Simulation optionnelle de porteuses DVB-S2 / DVB-S2X.  La fraction de
@@ -632,7 +634,7 @@ def allocate_carriers(
                 "bit_shift": int(rng.integers(0, 8)),
                 "phase_deg": 0.0,
             }
-            rolloff = float(rng.choice((0.20, 0.25)))
+            rolloff = float(rng.choice(DVB_ROLLOFFS))
         elif qpsk_class == "dvbs2":
             candidates = dvb_candidates_by_mod.get(modulation, [])
             if candidates:
@@ -656,7 +658,7 @@ def allocate_carriers(
                     "pilots": pilots,
                     "frame_type": frame_type,
                 }
-                rolloff = float(rng.choice((0.20, 0.25)))
+                rolloff = float(rng.choice(DVB_ROLLOFFS))
             else:
                 rolloff = float(rng.choice(ROLLOFFS))
         else:

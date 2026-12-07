@@ -472,7 +472,7 @@ python3 transponder.py --dvb-share 1.0 --dvb-standards S2,S2X
 | `--f0` | `0` | Fréquence centrale RF de l'acquisition (Hz) |
 | `--fs` | `40e6` | Fréquence d'échantillonnage (Hz), soit 40 Msps |
 | `--bandwidth` | `40e6` | Bande du transpondeur (Hz) |
-| `--min-symbol-rate-kbaud` | `80.0` | Débit symbole minimal des porteuses (kBd) |
+| `--min-symbol-rate-kbaud` | `71.4` | Débit symbole minimal des porteuses (kBd) |
 | `--max-symbol-rate-kbaud` | `4761.9` | Débit symbole maximal des porteuses (kBd) |
 | `--format` | `int16_le` | Format I/Q : `int16_le` ou `float32_le` |
 | `--peak-fraction` | `0.5` | Pic visé en fraction de la pleine échelle (6 dB de recul) |
@@ -498,10 +498,13 @@ même pour les modulations d'ordre élevé.
 Pour les porteuses **QPSK**, la répartition est fixée à 1/2 DVB-S,
 1/4 DVB-S2/S2X, 1/4 QPSK non structuré. Les porteuses DVB-S utilisent un
 rendement de codage tiré parmi 1/2, 2/3, 3/4, 5/6 et 7/8 et un décalage de
-bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20 ou
-0,25 et un MODCOD dont la modulation est démodulable par la chaîne (QPSK,
-8PSK, 16APSK, 32APSK). Les MODCOD DVB-S2X en 8APSK, 64APSK, 128APSK et
-256APSK ne sont pas simulés, mais restent détectables sur un signal réel.
+bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20,
+0,25 ou 0,35 (maximum de la norme) et un MODCOD dont la modulation est
+démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK). Les porteuses
+génériques couvrent un roll-off de **0,05 à 0,40 par pas de 0,05** ; la
+mesure du roll-off par `analyze.py` accepte la même plage. Les MODCOD
+DVB-S2X en 8APSK, 64APSK, 128APSK et 256APSK ne sont pas simulés, mais
+restent détectables sur un signal réel.
 
 **Biais DC et transitoire SRRC.** L'entrelaceur convolutif DVB-S démarre
 avec des FIFO vides ; sans précaution, ses premiers octets nuls produisent
@@ -601,8 +604,8 @@ python3 analyze.py --no-plot
 ```
 
 Mesure du rythme symbole (largeur à -3 dB puis cyclospectre), du roll-off
-(ajustement SRRC) et de la modulation (moments d'ordre 4/8, raie `4f`,
-comparaison des cyclospectres I/Q).
+(ajustement SRRC, plage 0,05 à 0,40) et de la modulation (moments d'ordre
+4/8, raie `4f`, comparaison des cyclospectres I/Q).
 
 ### 5. Démodulation — `demodulate.py`
 

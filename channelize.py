@@ -52,6 +52,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.fft import fft, fftfreq, fftshift, ifft
+from scipy.ndimage import gaussian_filter1d
+from scipy.signal import welch
 
 from acquisition import (
     DEFAULT_FORMAT,
@@ -85,6 +87,20 @@ DEFAULT_OUTPUT_FORMAT = FORMAT_FLOAT32
 DEFAULT_FILTER_MARGIN = 0.10
 MIN_FILTER_MARGIN_HZ = 0.10e6
 MIN_OUTPUT_SAMPLES = 16
+
+# --- Raffinement du support et gestion des porteuses adjacentes (P4) -------
+# La PSD de raffinement est calculée par Welch avec un segment assez long
+# pour résoudre les porteuses étroites (125 kHz) sans retomber sur la
+# résolution grossière du détecteur.
+REFINE_PSD_NPERSEG = 1 << 17
+REFINE_EDGE_DB = 1.25          # bord = plancher + 1,25 dB (cf. detect.py)
+REFINE_MIN_PLATEAU_DB = 12.0   # SNR de plateau minimal pour se fier au bord
+REFINE_SIGMA_FRACTION = 0.004  # lissage = 0,4 % de la largeur détectée
+REFINE_MIN_BW_RATIO = 0.50     # un raffinement trop étroit est rejeté
+REFINE_MAX_BW_RATIO = 1.15     # ... ou trop large
+REFINE_MAX_CENTER_SHIFT = 0.25  # décalage de centre maximal (fraction de B)
+NEIGHBOR_GUARD_FRACTION = 0.02  # garde relative avant le bord du voisin
+NEIGHBOR_MIN_GUARD_BINS = 2
 
 EPS = 1e-30
 
@@ -282,6 +298,446 @@ def write_channel_iq(path: str, y: np.ndarray) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Raffinement du support et voisinage (P4)
+# ---------------------------------------------------------------------------
+
+def _refinement_psd(
+    x: np.ndarray,
+    fs: float,
+) -> Optional[Tuple[np.ndarray, np.ndarray, int]]:
+    """PSD de Welch dédiée au raffinement des bords de support.
+
+    Une longueur de segment de ``2**17`` échantillons donne une résolution
+    de 712 Hz à 93,33 MHz, suffisante pour un canal de 100 kHz, tout en
+    moyennant suffisamment de segments pour réduire la variance.
+    """
+    n = int(x.size)
+    if n < 64:
+        return None
+    nperseg = min(n, REFINE_PSD_NPERSEG)
+    if nperseg % 2:
+        nperseg -= 1
+    nperseg = max(64, nperseg)
+    noverlap = nperseg // 2
+    f, psd = welch(
+        x,
+        fs=fs,
+        window="hann",
+        nperseg=nperseg,
+        noverlap=noverlap,
+        detrend=False,
+        return_onesided=False,
+        scaling="density",
+    )
+    order = np.argsort(f)
+    f = f[order]
+    psd = np.maximum(psd[order], EPS)
+    return f, psd, nperseg
+
+
+def _psd_noise_level(
+    psd: np.ndarray,
+    f: np.ndarray,
+    carriers: List[Dict[str, Any]],
+    df: float,
+) -> float:
+    """Médiane de la PSD hors des supports détectés.
+
+    Sert de repli lorsque ``noise_psd_db`` est absent d'une porteuse.
+    """
+    mask = np.ones(f.size, dtype=bool)
+    guard = max(5.0 * df, 1.0)
+    for carrier in carriers:
+        fc = float(carrier.get("center_freq_hz", 0.0))
+        bw = float(carrier.get("bandwidth_hz", 0.0))
+        if bw <= 0.0:
+            continue
+        half = 0.5 * bw + max(0.10 * bw, guard)
+        mask &= ~((f >= fc - half) & (f <= fc + half))
+    if not np.any(mask):
+        return float(np.median(psd))
+    return float(np.median(psd[mask]))
+
+
+def _carrier_noise_level(
+    carrier: Dict[str, Any],
+    fallback: float,
+) -> float:
+    """Plancher de bruit linéaire d'une porteuse (PSD)."""
+    noise_db = carrier.get("noise_psd_db")
+    if noise_db is None:
+        return float(fallback)
+    try:
+        noise_db = float(noise_db)
+    except (TypeError, ValueError):
+        return float(fallback)
+    if not np.isfinite(noise_db):
+        return float(fallback)
+    return float(10.0 ** (noise_db / 10.0))
+
+
+def _crossing(
+    f: np.ndarray,
+    power: np.ndarray,
+    anchor: int,
+    direction: int,
+    level: float,
+) -> Optional[float]:
+    """Premier franchissement de ``level`` depuis ``anchor``.
+
+    ``direction`` vaut ``-1`` (vers les basses fréquences) ou ``+1``.
+    L'abscisse est interpolée linéairement entre les deux bins encadrant
+    le franchissement.
+    """
+    i = int(anchor)
+    i_next = i + direction
+    while 0 <= i_next < power.size:
+        if power[i_next] <= level:
+            denom = power[i] - power[i_next]
+            if abs(denom) <= EPS:
+                return float(f[i_next])
+            frac = (power[i] - level) / denom
+            frac = float(np.clip(frac, 0.0, 1.0))
+            return float(f[i] + frac * (f[i_next] - f[i]))
+        i = i_next
+        i_next = i + direction
+    return None
+
+
+def refine_carrier_support(
+    carrier: Dict[str, Any],
+    carriers: List[Dict[str, Any]],
+    f: np.ndarray,
+    psd: np.ndarray,
+    fallback_noise: float,
+) -> Dict[str, Any]:
+    """Raffine le support d'une porteuse sur la PSD de raffinement.
+
+    Le bord est défini comme le point où la PSD lissée retombe à
+    ``plancher + 1,25 dB``, soit le même critère que ``detect.py`` mais
+    avec une résolution et un moyennage supérieurs.  La recherche est
+    bornée par les bords rapprochés des porteuses voisines, ce qui évite
+    d'attribuer à une porteuse le signal de sa voisine.
+
+    Retourne un dictionnaire avec ``bandwidth_refined_hz``,
+    ``center_refined_hz``, ``reliable`` et les indicateurs de qualité.
+    """
+    if f.size < 16:
+        return {"success": False, "reason": "PSD de raffinement trop courte"}
+
+    df = float(f[1] - f[0])
+    fc = float(carrier.get("center_freq_hz", 0.0))
+    bw = float(carrier.get("bandwidth_hz", 0.0))
+    if bw <= 0.0:
+        return {"success": False, "reason": "largeur détectée invalide"}
+
+    noise = _carrier_noise_level(carrier, fallback_noise)
+    if noise <= 0.0 or not np.isfinite(noise):
+        return {"success": False, "reason": "plancher de bruit invalide"}
+
+    # Bornes de recherche : bords rapprochés des voisines.  On utilise le
+    # support détecté du voisin (et non le milieu des centres), sinon une
+    # petite porteuse collée au flanc d'une grande tronquerait cette
+    # dernière.
+    left_lim = float(f[0])
+    right_lim = float(f[-1])
+    limited_left = False
+    limited_right = False
+    for other in carriers:
+        if other is carrier:
+            continue
+        oc = float(other.get("center_freq_hz", 0.0))
+        obw = float(other.get("bandwidth_hz", 0.0))
+        if obw <= 0.0 or oc == fc:
+            continue
+        if oc + 0.5 * obw <= fc:
+            left_lim = max(left_lim, oc + 0.5 * obw)
+            limited_left = True
+        elif oc - 0.5 * obw >= fc:
+            right_lim = min(right_lim, oc - 0.5 * obw)
+            limited_right = True
+
+    half_search = 0.75 * bw
+    lo_hz = max(fc - half_search, left_lim)
+    hi_hz = min(fc + half_search, right_lim)
+    if hi_hz <= lo_hz:
+        return {"success": False, "reason": "fenêtre de raffinement vide"}
+
+    idx = np.where((f >= lo_hz) & (f <= hi_hz))[0]
+    if idx.size < 16:
+        return {"success": False, "reason": "trop peu de bins"}
+
+    sigma = max(1, int(round(REFINE_SIGMA_FRACTION * bw / df)))
+    smooth = gaussian_filter1d(psd[idx], sigma=sigma, mode="nearest")
+
+    central = np.abs(f[idx] - fc) <= 0.25 * bw
+    if not np.any(central):
+        central = np.ones(idx.size, dtype=bool)
+    plateau = float(np.median(smooth[central]))
+    if plateau <= 0.0 or not np.isfinite(plateau):
+        return {"success": False, "reason": "plateau invalide"}
+    plateau_db = float(10.0 * np.log10(max(plateau / noise, EPS)))
+
+    if plateau_db < REFINE_MIN_PLATEAU_DB:
+        return {
+            "success": False,
+            "reason": "plateau trop faible",
+            "plateau_db": plateau_db,
+        }
+
+    anchor_pool = np.where(central)[0]
+    anchor = int(anchor_pool[int(np.argmax(smooth[anchor_pool]))])
+
+    level = noise * 10.0 ** (REFINE_EDGE_DB / 10.0)
+    left = _crossing(f[idx], smooth, anchor, -1, level)
+    right = _crossing(f[idx], smooth, anchor, +1, level)
+
+    edge_limited_left = False
+    edge_limited_right = False
+    if left is None:
+        if limited_left:
+            left = float(f[idx[0]])
+            edge_limited_left = True
+        else:
+            return {"success": False, "reason": "bord bas non trouvé",
+                    "plateau_db": plateau_db}
+    if right is None:
+        if limited_right:
+            right = float(f[idx[-1]])
+            edge_limited_right = True
+        else:
+            return {"success": False, "reason": "bord haut non trouvé",
+                    "plateau_db": plateau_db}
+
+    refined_bw = float(right - left)
+    refined_center = float(0.5 * (left + right))
+    if refined_bw < 4.0 * df or right <= fc or left >= fc:
+        return {"success": False, "reason": "support raffiné dégénéré",
+                "plateau_db": plateau_db}
+
+    ratio = refined_bw / bw
+    center_shift = abs(refined_center - fc) / bw
+    reliable = bool(
+        REFINE_MIN_BW_RATIO <= ratio <= REFINE_MAX_BW_RATIO
+        and center_shift <= REFINE_MAX_CENTER_SHIFT
+    )
+    reason = "ok" if reliable else "support raffiné hors tolérance"
+
+    return {
+        "success": True,
+        "reason": reason,
+        "reliable": reliable,
+        "bandwidth_refined_hz": refined_bw,
+        "center_refined_hz": refined_center,
+        "left_hz": float(left),
+        "right_hz": float(right),
+        "left_limited_by_neighbor": bool(edge_limited_left),
+        "right_limited_by_neighbor": bool(edge_limited_right),
+        "bandwidth_ratio": float(ratio),
+        "center_shift_ratio": float(center_shift),
+        "plateau_db": plateau_db,
+        "edge_level_db": float(REFINE_EDGE_DB),
+    }
+
+
+def _overlap_hz(lo1: float, hi1: float, lo2: float, hi2: float) -> float:
+    """Longueur du recouvrement de deux intervalles."""
+    return float(max(0.0, min(hi1, hi2) - max(lo1, lo2)))
+
+
+def _band_power(
+    f: np.ndarray,
+    psd: np.ndarray,
+    lo_hz: float,
+    hi_hz: float,
+    noise: float,
+) -> float:
+    """Puissance excédentaire (au-dessus du plancher) dans une bande."""
+    if hi_hz <= lo_hz:
+        return 0.0
+    idx = (f >= lo_hz) & (f <= hi_hz)
+    if not np.any(idx):
+        return 0.0
+    excess = psd[idx] - noise
+    return float(np.sum(np.maximum(excess, 0.0)))
+
+
+def _carrier_bands(
+    carrier: Dict[str, Any],
+    refinement: Dict[str, Any],
+) -> Tuple[float, float, float]:
+    """Retourne ``(fc, largeur occupée retenue, centre retenu)``.
+
+    Le centre du détecteur est conservé : le filtre reste centré dessus.
+    Seule la largeur raffinée est utilisée, et uniquement si elle est
+    jugée fiable.  Le centre raffiné est publié à titre informatif.
+    """
+    fc = float(carrier.get("center_freq_hz", 0.0))
+    bw = float(carrier.get("bandwidth_hz", 0.0))
+    if refinement.get("success") and refinement.get("reliable"):
+        bw = float(refinement["bandwidth_refined_hz"])
+    return fc, bw, fc
+
+
+def analyze_adjacency(
+    carriers: List[Dict[str, Any]],
+    refinements: List[Dict[str, Any]],
+    f: np.ndarray,
+    psd: np.ndarray,
+    fallback_noise: float,
+    filter_margin: float,
+) -> List[Dict[str, Any]]:
+    """Dimensionne les filtres et mesure la contamination adjacente.
+
+    Pour chaque porteuse, le filtre visé est calculé à partir de la largeur
+    occupée raffinée, puis borné par les bords rapprochés des voisines afin
+    de ne pas englober leur lobe principal.  La puissance du voisin qui
+    reste dans le filtre est mesurée et publiée.
+    """
+    df = float(f[1] - f[0])
+    guard_min = max(2.0 * df, NEIGHBOR_MIN_GUARD_BINS * df)
+    bands: List[Tuple[float, float, float]] = [
+        _carrier_bands(c, r) for c, r in zip(carriers, refinements)
+    ]
+
+    results: List[Dict[str, Any]] = []
+    for i, carrier in enumerate(carriers):
+        fc_i, bw_i, _ = bands[i]
+        noise_i = _carrier_noise_level(carrier, fallback_noise)
+        own_lo = fc_i - 0.5 * bw_i
+        own_hi = fc_i + 0.5 * bw_i
+        own_power = _band_power(f, psd, own_lo, own_hi, noise_i)
+
+        nearest_near = None
+        for j, other in enumerate(carriers):
+            if i == j:
+                continue
+            fc_j, bw_j, _ = bands[j]
+            if fc_j < fc_i:
+                near = fc_j + 0.5 * bw_j
+            else:
+                near = fc_j - 0.5 * bw_j
+            distance = abs(fc_i - near)
+            if nearest_near is None or distance < nearest_near:
+                nearest_near = distance
+
+        cap_half = None
+        if nearest_near is not None:
+            guard = max(guard_min, NEIGHBOR_GUARD_FRACTION * nearest_near)
+            cap_half = max(0.0, nearest_near - guard)
+
+        refined_used = bool(
+            refinements[i].get("success") and refinements[i].get("reliable")
+        )
+        if refined_used:
+            # La largeur raffinée est déjà la largeur occupée : une marge
+            # relative suffit et évite l'élargissement disproportionné des
+            # porteuses étroites causé par l'ancienne marge absolue.
+            desired = bw_i * (1.0 + filter_margin)
+        else:
+            desired = max(
+                bw_i * (1.0 + filter_margin),
+                bw_i + MIN_FILTER_MARGIN_HZ,
+            )
+        half_desired = 0.5 * desired
+
+        overlap_total = 0.0
+        unresolvable = False
+        for j, other in enumerate(carriers):
+            if i == j:
+                continue
+            fc_j, bw_j, _ = bands[j]
+            other_lo = fc_j - 0.5 * bw_j
+            other_hi = fc_j + 0.5 * bw_j
+            overlap = _overlap_hz(own_lo, own_hi, other_lo, other_hi)
+            overlap_total = max(overlap_total, overlap)
+            if overlap > 0.10 * max(min(bw_i, bw_j), EPS):
+                unresolvable = True
+
+        reduced = False
+        if cap_half is not None and cap_half < half_desired:
+            filter_half = max(cap_half, 0.5 * bw_i)
+            reduced = not unresolvable
+        else:
+            filter_half = half_desired
+        filter_bw = 2.0 * filter_half
+        filter_lo = fc_i - filter_half
+        filter_hi = fc_i + filter_half
+
+        neighbour_ids: List[int] = []
+        contamination_power = 0.0
+        contamination_power_uncapped = 0.0
+        filter_overlap_total = 0.0
+        for j, other in enumerate(carriers):
+            if i == j:
+                continue
+            fc_j, bw_j, _ = bands[j]
+            other_lo = fc_j - 0.5 * bw_j
+            other_hi = fc_j + 0.5 * bw_j
+            filter_overlap_total = max(
+                filter_overlap_total,
+                _overlap_hz(filter_lo, filter_hi, other_lo, other_hi),
+            )
+
+            def _leak(lo: float, hi: float) -> float:
+                """Puissance du voisin dans ``[lo, hi]`` hors bande propre."""
+                inter_lo = max(lo, other_lo)
+                inter_hi = min(hi, other_hi)
+                if inter_hi <= inter_lo:
+                    return 0.0
+                power = _band_power(f, psd, inter_lo, inter_hi, noise_i)
+                own_inter = _overlap_hz(inter_lo, inter_hi, own_lo, own_hi)
+                if own_inter > 0.0:
+                    power = max(0.0, power - _band_power(
+                        f, psd,
+                        max(inter_lo, own_lo), min(inter_hi, own_hi),
+                        noise_i,
+                    ))
+                return power
+
+            leak = _leak(filter_lo, filter_hi)
+            leak_uncapped = _leak(
+                fc_i - half_desired, fc_i + half_desired,
+            )
+            if leak > 0.0 or leak_uncapped > 0.0:
+                neighbour_ids.append(int(other.get("id", j)))
+            contamination_power += leak
+            contamination_power_uncapped += leak_uncapped
+
+        def _ratio_db(power: float) -> float:
+            if own_power <= 0.0 or power <= 0.0:
+                return float("-inf")
+            return float(10.0 * np.log10(power / own_power))
+
+        contamination_linear = (
+            contamination_power / own_power if own_power > 0.0 else 0.0
+        )
+        contamination_linear_uncapped = (
+            contamination_power_uncapped / own_power
+            if own_power > 0.0 else 0.0
+        )
+
+        results.append({
+            "filter_bandwidth_hz": float(filter_bw),
+            "filter_desired_bandwidth_hz": float(desired),
+            "filter_reduced_by_neighbor": bool(reduced),
+            "adjacent_overlap_unresolvable": bool(unresolvable),
+            "adjacent_neighbor_ids": neighbour_ids,
+            "adjacent_contamination_linear": float(contamination_linear),
+            "adjacent_contamination_db": _ratio_db(contamination_power),
+            "adjacent_contamination_linear_uncapped": float(
+                contamination_linear_uncapped
+            ),
+            "adjacent_contamination_db_uncapped": _ratio_db(
+                contamination_power_uncapped
+            ),
+            "adjacent_overlap_hz": float(overlap_total),
+            "adjacent_filter_overlap_hz": float(filter_overlap_total),
+        })
+    return results
+
+
+# ---------------------------------------------------------------------------
 # Canalisation complète
 # ---------------------------------------------------------------------------
 
@@ -296,6 +752,7 @@ def channelize_carriers(
     oversampling: float = DEFAULT_OVERSAMPLING,
     filter_margin: float = DEFAULT_FILTER_MARGIN,
     n_samples: Optional[int] = None,
+    refine_support: bool = True,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Canalaise toutes les porteuses de ``data`` et enrichit leurs entrées.
@@ -365,6 +822,46 @@ def channelize_carriers(
             f"(résolution {fs/n_fft:.2f} Hz)"
         )
 
+    refine_info: Dict[str, Any] = {
+        "enabled": bool(refine_support),
+        "method": "Welch PSD + bords au niveau plancher + 1,25 dB",
+        "edge_level_db": float(REFINE_EDGE_DB),
+        "min_plateau_db": float(REFINE_MIN_PLATEAU_DB),
+    }
+    refinements: List[Dict[str, Any]] = [{} for _ in carriers]
+    refinement_psd = None
+    if refine_support:
+        try:
+            refinement_psd = _refinement_psd(x, fs)
+        except Exception as exc:  # pragma: no cover - garde-fou
+            refinement_psd = None
+            refine_info["error"] = str(exc)
+        if refinement_psd is not None:
+            f_ref, psd_ref, nperseg_ref = refinement_psd
+            refine_info.update({
+                "psd_nperseg": int(nperseg_ref),
+                "psd_resolution_hz": float(f_ref[1] - f_ref[0]),
+            })
+            fb_noise = _psd_noise_level(psd_ref, f_ref, carriers, f_ref[1] - f_ref[0])
+            for i, carrier in enumerate(carriers):
+                refinements[i] = refine_carrier_support(
+                    carrier, carriers, f_ref, psd_ref, fb_noise,
+                )
+        else:
+            refine_info["error"] = "PSD de raffinement indisponible"
+
+    adjacency: List[Dict[str, Any]] = [{} for _ in carriers]
+    if refinement_psd is not None:
+        f_ref, psd_ref, _ = refinement_psd
+        fb_noise = _psd_noise_level(psd_ref, f_ref, carriers, f_ref[1] - f_ref[0])
+        try:
+            adjacency = analyze_adjacency(
+                carriers, refinements, f_ref, psd_ref, fb_noise,
+                filter_margin=filter_margin,
+            )
+        except Exception as exc:  # pragma: no cover - garde-fou
+            refine_info["adjacency_error"] = str(exc)
+
     total_bytes = 0
     enriched: List[Dict[str, Any]] = []
 
@@ -380,16 +877,18 @@ def channelize_carriers(
                 f"hors de la bande de Nyquist."
             )
 
-        # Bande du filtre légèrement supérieure à la bande détectée :
-        # une sous-estimation de quelques pourcents tronquerait le plateau
-        # d'une porteuse large et biaiserait le centre PSD/CFO.
-        filter_bw = min(
-            fs,
-            max(
+        # Largeur du filtre : largeur occupée raffinée + marge, puis
+        # éventuellement réduite pour ne pas englober le lobe principal
+        # d'une voisine trop proche (P4).  Le plafond fs reste appliqué.
+        adj = adjacency[idx] if idx < len(adjacency) else {}
+        if adj.get("filter_bandwidth_hz"):
+            filter_bw = float(adj["filter_bandwidth_hz"])
+        else:
+            filter_bw = max(
                 bw * (1.0 + float(filter_margin)),
                 bw + MIN_FILTER_MARGIN_HZ,
-            ),
-        )
+            )
+        filter_bw = min(fs, max(filter_bw, 1.5 * fs / n_fft))
 
         y, meta = channelize_one(
             spectrum_shifted=spectrum_shifted,
@@ -431,7 +930,88 @@ def channelize_carriers(
             "channel_filter_margin": float(filter_margin),
             "channel_oversampling": meta["channel_oversampling"],
             "frequency_residual_hz": meta["frequency_residual_hz"],
+            "channel_center_freq_hz": fc,
         })
+        ref = refinements[idx] if idx < len(refinements) else {}
+        if ref:
+            carrier.update({
+                "bandwidth_refined_hz": (
+                    float(ref["bandwidth_refined_hz"])
+                    if ref.get("success") else None
+                ),
+                "center_refined_hz": (
+                    float(ref["center_refined_hz"])
+                    if ref.get("success") else None
+                ),
+                "support_refinement_success": bool(ref.get("success", False)),
+                "support_refinement_reliable": bool(ref.get("reliable", False)),
+                "support_refinement_reason": ref.get("reason"),
+                "support_refinement_plateau_db": (
+                    float(ref["plateau_db"])
+                    if ref.get("plateau_db") is not None else None
+                ),
+                "bandwidth_refined_used": bool(ref.get("reliable", False)),
+            })
+        else:
+            # Schéma stable même lorsque le raffinement est désactivé.
+            carrier.update({
+                "bandwidth_refined_hz": None,
+                "center_refined_hz": None,
+                "support_refinement_success": False,
+                "support_refinement_reliable": False,
+                "support_refinement_reason": None,
+                "support_refinement_plateau_db": None,
+                "bandwidth_refined_used": False,
+            })
+        if adj:
+            contamination_db = adj.get("adjacent_contamination_db")
+            if contamination_db is not None and not np.isfinite(contamination_db):
+                contamination_db = None
+            contamination_db_uncapped = adj.get(
+                "adjacent_contamination_db_uncapped"
+            )
+            if (
+                contamination_db_uncapped is not None
+                and not np.isfinite(contamination_db_uncapped)
+            ):
+                contamination_db_uncapped = None
+            carrier.update({
+                "channel_filter_desired_bandwidth_hz": (
+                    float(adj["filter_desired_bandwidth_hz"])
+                ),
+                "channel_filter_reduced_by_neighbor": bool(
+                    adj.get("filter_reduced_by_neighbor", False)
+                ),
+                "adjacent_overlap_unresolvable": bool(
+                    adj.get("adjacent_overlap_unresolvable", False)
+                ),
+                "adjacent_neighbor_ids": list(adj.get("adjacent_neighbor_ids", [])),
+                "adjacent_contamination_linear": float(
+                    adj.get("adjacent_contamination_linear", 0.0)
+                ),
+                "adjacent_contamination_db": contamination_db,
+                "adjacent_contamination_linear_uncapped": float(
+                    adj.get("adjacent_contamination_linear_uncapped", 0.0)
+                ),
+                "adjacent_contamination_db_uncapped": contamination_db_uncapped,
+                "adjacent_overlap_hz": float(adj.get("adjacent_overlap_hz", 0.0)),
+                "adjacent_filter_overlap_hz": float(
+                    adj.get("adjacent_filter_overlap_hz", 0.0)
+                ),
+            })
+        else:
+            carrier.update({
+                "channel_filter_desired_bandwidth_hz": float(filter_bw),
+                "channel_filter_reduced_by_neighbor": False,
+                "adjacent_overlap_unresolvable": False,
+                "adjacent_neighbor_ids": [],
+                "adjacent_contamination_linear": 0.0,
+                "adjacent_contamination_db": None,
+                "adjacent_contamination_linear_uncapped": 0.0,
+                "adjacent_contamination_db_uncapped": None,
+                "adjacent_overlap_hz": 0.0,
+                "adjacent_filter_overlap_hz": 0.0,
+            })
         enriched.append(carrier)
 
         if progress:
@@ -442,6 +1022,17 @@ def channelize_carriers(
                 f"-> {filename}"
             )
 
+    n_refined = sum(
+        1 for carrier in enriched if carrier.get("bandwidth_refined_used")
+    )
+    n_reduced = sum(
+        1 for carrier in enriched
+        if carrier.get("channel_filter_reduced_by_neighbor")
+    )
+    n_unresolved = sum(
+        1 for carrier in enriched
+        if carrier.get("adjacent_overlap_unresolvable")
+    )
     info = {
         "method": "FFT band-pass (brick-wall) + integer decimation",
         "version": VERSION,
@@ -457,6 +1048,19 @@ def channelize_carriers(
         "output_directory": _relpath_for_json(outdir, base_dir),
         "iq_format": DEFAULT_OUTPUT_FORMAT,
         "iq_center_freq_hz": 0.0,
+        "support_refinement": {
+            **refine_info,
+            "n_refined_used": int(n_refined),
+        },
+        "adjacency": {
+            "method": (
+                "filtre borné au bord rapproché du voisin ; puissance "
+                "excédentaire du voisin dans le filtre mesurée"
+            ),
+            "filter_margin": float(filter_margin),
+            "n_filters_reduced": int(n_reduced),
+            "n_overlap_unresolvable": int(n_unresolved),
+        },
     }
     return enriched, info
 
@@ -677,6 +1281,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             "à la bande détectée "
                             f"(défaut : {DEFAULT_FILTER_MARGIN:g})"
                         ))
+    parser.add_argument("--no-support-refinement", action="store_true",
+                        help=(
+                            "Désactive le raffinement des bords de support "
+                            "et la réduction de filtre pour les voisines "
+                            "proches (P4)"
+                        ))
     parser.add_argument("--plot", default=DEFAULT_PLOT,
                         help=f"Figure récapitulative (défaut : {DEFAULT_PLOT})")
     parser.add_argument("--no-plot", action="store_true",
@@ -761,6 +1371,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             oversampling=args.oversampling,
             filter_margin=args.filter_margin,
             n_samples=declared_n_samples,
+            refine_support=not args.no_support_refinement,
             progress=not args.quiet,
         )
 

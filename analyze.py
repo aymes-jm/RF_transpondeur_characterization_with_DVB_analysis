@@ -112,6 +112,14 @@ ANALYSIS_SPS = 8.0
 DEFAULT_CYCLO_SEARCH_FRACTION = 0.03
 DEFAULT_CYCLO_MIN_PROMINENCE_DB = 13.0
 
+# P7 : coût de l'analyse.  Une FFT de cyclospectre sur 46,7 M d'échantillons
+# coûte plusieurs secondes par statistique et n'apporte rien à l'estimation
+# du rythme : 20 à 50 ms suffisent.  On borne donc le bloc traité et on
+# limite les moments d'ordre élevé à un nombre de symboles raisonnable.
+DEFAULT_CYCLO_MAX_SAMPLES = 1 << 20
+DEFAULT_FEATURE_MAX_SYMBOLS = 1 << 17
+CYCLO_MIN_BLOCK_SAMPLES = 1 << 14
+
 EPS = 1e-30
 
 
@@ -530,6 +538,7 @@ def _estimate_cyclo_cfo(
     y: np.ndarray,
     fs: float,
     coarse_symbol_rate_hz: float,
+    max_samples: Optional[int] = None,
 ) -> Tuple[float, float]:
     """Estime le CFO résiduel par la raie de puissance M-ième.
 
@@ -537,7 +546,13 @@ def _estimate_cyclo_cfo(
     l'ordre 8 n'est essayé que si elle est faible (8PSK).  La recherche est
     limitée à ±2 % de ``Rs`` pour éviter les raies propres à la modulation.
     Retourne ``(cfo_hz, prominence_db)``.
+
+    ``max_samples`` borne la FFT à un bloc central (P7) ; l'estimation du
+    CFO ne dépend pas de la durée totale.
     """
+    if max_samples is not None and max_samples > 0 and y.size > max_samples:
+        start = (y.size - int(max_samples)) // 2
+        y = y[start:start + int(max_samples)]
     n = int(y.size)
     if n < 64:
         return 0.0, -np.inf
@@ -577,6 +592,7 @@ def estimate_cyclospectrum(
     coarse_symbol_rate_hz: float,
     search_fraction: float = DEFAULT_CYCLO_SEARCH_FRACTION,
     allow_rail_doublet: bool = True,
+    max_samples: Optional[int] = DEFAULT_CYCLO_MAX_SAMPLES,
 ) -> Dict[str, Any]:
     """Estime ``Rs`` par le cyclospectre, robuste à OQPSK.
 
@@ -602,6 +618,19 @@ def estimate_cyclospectrum(
     if n < 64:
         return {"success": False, "reason": "canal trop court"}
 
+    # P7 : borner la FFT à un bloc central.  Le calage temporel est ensuite
+    # ramené à l'origine du canal complet, de sorte que ``tau`` garde la
+    # même signification qu'avant.
+    block_start = 0
+    if (
+        max_samples is not None
+        and int(max_samples) >= CYCLO_MIN_BLOCK_SAMPLES
+        and n > int(max_samples)
+    ):
+        block_start = (n - int(max_samples)) // 2
+        y = y[block_start:block_start + int(max_samples)]
+        n = int(y.size)
+
     candidates = {
         "envelope": np.abs(y) ** 2,
         "i_rail": np.real(y) ** 2,
@@ -618,6 +647,20 @@ def estimate_cyclospectrum(
             )
         except Exception as exc:  # pragma: no cover - garde-fou
             results[key] = {"success": False, "reason": str(exc)}
+
+    if block_start:
+        start_s = block_start / fs
+        for item in results.values():
+            if not item.get("success"):
+                continue
+            rate = float(item["symbol_rate_hz"])
+            if rate <= 0.0:
+                continue
+            tau = (float(item["timing_offset_s"]) + start_s) % (1.0 / rate)
+            item["timing_offset_s"] = float(tau)
+            item["timing_offset_samples"] = float(
+                (tau * fs) % (fs / rate)
+            )
 
     valid = {k: v for k, v in results.items() if v.get("success")}
     if not valid:
@@ -671,6 +714,8 @@ def estimate_cyclospectrum(
         "band_magnitude_db": best["band_magnitude_db"],
         "coarse_symbol_rate_hz": float(coarse_symbol_rate_hz),
         "statistic": best_key,
+        "n_samples_used": int(n),
+        "block_start_s": float(block_start / fs),
         "timing_offset_i_s": (
             float(results["i_rail"]["timing_offset_s"])
             if results["i_rail"].get("success") else float("nan")
@@ -1003,8 +1048,15 @@ def analyze_carrier(
     nperseg: Optional[int] = None,
     cyclo_search_fraction: float = DEFAULT_CYCLO_SEARCH_FRACTION,
     cyclo_min_prominence_db: float = DEFAULT_CYCLO_MIN_PROMINENCE_DB,
+    cyclo_max_samples: int = DEFAULT_CYCLO_MAX_SAMPLES,
+    feature_max_symbols: int = DEFAULT_FEATURE_MAX_SYMBOLS,
 ) -> Dict[str, Any]:
-    """Analyse une porteuse et retourne les résultats mesurés."""
+    """Analyse une porteuse et retourne les résultats mesurés.
+
+    ``cyclo_max_samples`` borne la FFT du cyclospectre et
+    ``feature_max_symbols`` borne les moments d'ordre élevé (P7).  Mettre
+    zéro désactive la borne correspondante.
+    """
     y, fs, bandwidth, noise_psd, snr_db = read_channel(carrier, base_dir)
     f, psd, nperseg_used = compute_psd(y, fs, nperseg=nperseg)
 
@@ -1026,6 +1078,7 @@ def analyze_carrier(
         fs,
         psd_symbol_rate,
         search_fraction=cyclo_search_fraction,
+        max_samples=cyclo_max_samples,
     )
 
     # Variante corrigée du CFO : la raie I²/Q² est alors unique et son
@@ -1033,7 +1086,9 @@ def analyze_carrier(
     # que si la raie corrigée est franche et cohérente avec le Rs grossier.
     cyclo_cfo_corrected = False
     if cyclo.get("success"):
-        cfo_cyc, prom_cyc = _estimate_cyclo_cfo(y, fs, psd_symbol_rate)
+        cfo_cyc, prom_cyc = _estimate_cyclo_cfo(
+            y, fs, psd_symbol_rate, max_samples=cyclo_max_samples,
+        )
         if (
             np.isfinite(prom_cyc)
             and prom_cyc >= 12.0
@@ -1052,6 +1107,7 @@ def analyze_carrier(
                 psd_symbol_rate,
                 search_fraction=cyclo_search_fraction,
                 allow_rail_doublet=False,
+                max_samples=cyclo_max_samples,
             )
             if cyclo_cyc.get("success"):
                 cand_cyc = cyclo_cyc.get("candidates", {})
@@ -1116,13 +1172,24 @@ def analyze_carrier(
 
     # Les moments et raies sont calculés à 8 échantillons/symbole pour
     # éviter l'aliasing des moments d'ordre élevé du signal canalise.
-    n_up = int(round(y.size * ANALYSIS_SPS * symbol_rate / fs))
+    # P7 : on borne le bloc à ``feature_max_symbols`` symboles (centré),
+    # ce qui évite de rééchantillonner 46,7 M d'échantillons à 68 M pour
+    # une porteuse de 17 MBd.  Les moments convergent bien avant.
+    feat_start = 0
+    y_feat = y
+    if feature_max_symbols and feature_max_symbols > 0 and symbol_rate > 0.0:
+        n_feat_req = int(np.ceil(feature_max_symbols * fs / symbol_rate))
+        if 256 <= n_feat_req < y.size:
+            feat_start = (y.size - n_feat_req) // 2
+            y_feat = y[feat_start:feat_start + n_feat_req]
+
+    n_up = int(round(y_feat.size * ANALYSIS_SPS * symbol_rate / fs))
     if n_up < 64:
-        y_up = y
+        y_up = y_feat
         fs_up = fs
     else:
-        y_up = resample(y, n_up)
-        fs_up = fs * n_up / y.size
+        y_up = resample(y_feat, n_up)
+        fs_up = fs * n_up / y_feat.size
 
     feats = modulation_features(y_up)
     m4 = float(feats["m4"])
@@ -1136,6 +1203,11 @@ def analyze_carrier(
         float(cyclo.get("timing_offset_s", 0.0))
         if cyclo.get("success") else 0.0
     )
+    if feat_start and symbol_rate > 0.0:
+        period = 1.0 / symbol_rate
+        timing_for_feature = (
+            timing_for_feature - feat_start / fs
+        ) % period
     offset_ratio = iq_offset_ratio(
         y_up,
         fs_up,
@@ -1234,7 +1306,42 @@ def analyze_carrier(
         "rolloff_success": bool(ro["success"]),
         "nperseg": int(nperseg_used),
         "n_samples": int(y.size),
+        "cyclospectrum_n_samples_used": int(
+            cyclo.get("n_samples_used", y.size)
+        ) if cyclo_ok else int(y.size),
+        "cyclospectrum_block_start_s": (
+            float(cyclo.get("block_start_s", 0.0)) if cyclo_ok else 0.0
+        ),
+        "feature_n_samples": int(y_feat.size),
+        "feature_n_symbols": float(
+            y_feat.size * symbol_rate / fs if fs > 0.0 else 0.0
+        ),
+        "feature_block_start_s": float(feat_start / fs),
         "bandwidth_hz": bandwidth,
+        # Traçabilité P4 : largeur raffinée et contamination adjacente
+        # mesurée lors de la canalisation.  Un seuil de -20 dB sert de
+        # drapeau de dégradation de confiance pour Rs/alpha.
+        "bandwidth_refined_hz": carrier.get("bandwidth_refined_hz"),
+        "bandwidth_refined_used": carrier.get("bandwidth_refined_used"),
+        "channel_filter_bandwidth_hz": carrier.get(
+            "channel_filter_bandwidth_hz"
+        ),
+        "channel_filter_reduced_by_neighbor": carrier.get(
+            "channel_filter_reduced_by_neighbor"
+        ),
+        "adjacent_contamination_db": carrier.get(
+            "adjacent_contamination_db"
+        ),
+        "adjacent_contamination_linear": carrier.get(
+            "adjacent_contamination_linear"
+        ),
+        "adjacent_contamination_db_uncapped": carrier.get(
+            "adjacent_contamination_db_uncapped"
+        ),
+        "adjacent_contamination_flag": bool(
+            float(carrier.get("adjacent_contamination_linear") or 0.0)
+            > 0.01
+        ),
         # Séries conservées pour les figures uniquement.
         "_plot": {
             "f_hz": f,
@@ -1255,12 +1362,136 @@ def analyze_carrier(
     return result
 
 
+def _carrier_output(
+    carrier: Dict[str, Any],
+    result: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Fusionne le résultat d'analyse dans le dictionnaire de porteuse."""
+    carrier_out = dict(carrier)
+    carrier_out.update({
+        "measured_symbol_rate_hz": result["symbol_rate_hz"],
+        "measured_rolloff": result["rolloff"],
+        "measured_modulation": result["modulation"],
+        "measured_modulation_confidence": result["modulation_confidence"],
+        "cyclospectrum_peak_phase_rad": result["cyclospectrum_peak_phase_rad"],
+        "symbol_timing_offset_s": result["symbol_timing_offset_s"],
+        "analysis": {
+            "symbol_rate_hz": result["symbol_rate_hz"],
+            "symbol_rate_method": result["symbol_rate_method"],
+            "psd_symbol_rate_hz": result["psd_symbol_rate_hz"],
+            "cyclospectrum_success": result["cyclospectrum_success"],
+            "cyclospectrum_symbol_rate_hz": result["cyclospectrum_symbol_rate_hz"],
+            "cyclospectrum_peak_phase_rad": result["cyclospectrum_peak_phase_rad"],
+            "cyclospectrum_peak_magnitude": result["cyclospectrum_peak_magnitude"],
+            "cyclospectrum_prominence_db": result["cyclospectrum_prominence_db"],
+            "cyclospectrum_peak_bin": result["cyclospectrum_peak_bin"],
+            "cyclospectrum_bin_delta": result["cyclospectrum_bin_delta"],
+            "cyclospectrum_phase_reliable": result["cyclospectrum_phase_reliable"],
+            "symbol_timing_reliable": result["cyclospectrum_phase_reliable"],
+            "cyclospectrum_search_low_hz": result["cyclospectrum_search_low_hz"],
+            "cyclospectrum_search_high_hz": result["cyclospectrum_search_high_hz"],
+            "cyclospectrum_statistic": result.get("cyclospectrum_statistic"),
+            "cyclospectrum_cfo_corrected": result.get("cyclospectrum_cfo_corrected"),
+            "cyclospectrum_timing_i_s": result.get("cyclospectrum_timing_i_s"),
+            "cyclospectrum_timing_q_s": result.get("cyclospectrum_timing_q_s"),
+            "cyclospectrum_n_samples_used": result.get(
+                "cyclospectrum_n_samples_used"
+            ),
+            "cyclospectrum_block_start_s": result.get(
+                "cyclospectrum_block_start_s"
+            ),
+            "symbol_timing_offset_s": result["symbol_timing_offset_s"],
+            "symbol_timing_offset_samples": result["symbol_timing_offset_samples"],
+            "rolloff": result["rolloff"],
+            "rolloff_raw": result["rolloff_raw"],
+            "modulation": result["modulation"],
+            "modulation_confidence": result["modulation_confidence"],
+            "modulation_margin": result["modulation_margin"],
+            "snr_db": result["snr_db"],
+            "snr_psd_db": result["snr_psd_db"],
+            "symbol_rate_center_offset_hz": result["symbol_rate_center_offset_hz"],
+            "m4": result["m4"],
+            "m4_corrected": result["m4_corrected"],
+            "p4_line": result["p4_line"],
+            "p8_line": result["p8_line"],
+            "p4_corrected": result["p4_corrected"],
+            "p8_corrected": result["p8_corrected"],
+            "iq_offset_ratio": result["iq_offset_ratio"],
+            "modulation_decision": result["modulation_decision"],
+            "rail_prominence_db": result.get("rail_prominence_db"),
+            "modulation_rail_score": result.get("modulation_rail_score"),
+            "modulation_p8_score": result["modulation_p8_score"],
+            "modulation_offset_score": result["modulation_offset_score"],
+            "rolloff_residual": result["rolloff_residual"],
+            "rolloff_margin": result["rolloff_margin"],
+            "nperseg": result["nperseg"],
+            "n_samples": result["n_samples"],
+            "feature_n_samples": result.get("feature_n_samples"),
+            "feature_n_symbols": result.get("feature_n_symbols"),
+            "feature_block_start_s": result.get("feature_block_start_s"),
+            "bandwidth_refined_hz": result.get("bandwidth_refined_hz"),
+            "bandwidth_refined_used": result.get("bandwidth_refined_used"),
+            "channel_filter_bandwidth_hz": result.get(
+                "channel_filter_bandwidth_hz"
+            ),
+            "channel_filter_reduced_by_neighbor": result.get(
+                "channel_filter_reduced_by_neighbor"
+            ),
+            "adjacent_contamination_db": result.get(
+                "adjacent_contamination_db"
+            ),
+            "adjacent_contamination_linear": result.get(
+                "adjacent_contamination_linear"
+            ),
+            "adjacent_contamination_db_uncapped": result.get(
+                "adjacent_contamination_db_uncapped"
+            ),
+            "adjacent_contamination_flag": result.get(
+                "adjacent_contamination_flag"
+            ),
+            "method": (
+                "cyclospectrum peak (parabolic interpolation) + "
+                "SRRC template fit; classification hiérarchique "
+                "m4/p4/p8 + énergie I/Q à T/2"
+            ),
+        },
+        "_analysis_plot": result["_plot"],
+    })
+    return carrier_out
+
+
+def _analyze_carrier_worker(
+    payload: Tuple[Dict[str, Any], str, Optional[int], float, float, int, int],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Point d'entrée picklable pour l'analyse parallèle d'une porteuse."""
+    (
+        carrier, base_dir, nperseg, cyclo_search_fraction,
+        cyclo_min_prominence_db, cyclo_max_samples, feature_max_symbols,
+    ) = payload
+    try:
+        result = analyze_carrier(
+            carrier,
+            base_dir,
+            nperseg=nperseg,
+            cyclo_search_fraction=cyclo_search_fraction,
+            cyclo_min_prominence_db=cyclo_min_prominence_db,
+            cyclo_max_samples=cyclo_max_samples,
+            feature_max_symbols=feature_max_symbols,
+        )
+        return result, None
+    except Exception as exc:  # pragma: no cover - dépend du système
+        return None, str(exc)
+
+
 def analyze_carriers(
     data: Dict[str, Any],
     base_dir: str,
     nperseg: Optional[int] = None,
     cyclo_search_fraction: float = DEFAULT_CYCLO_SEARCH_FRACTION,
     cyclo_min_prominence_db: float = DEFAULT_CYCLO_MIN_PROMINENCE_DB,
+    cyclo_max_samples: int = DEFAULT_CYCLO_MAX_SAMPLES,
+    feature_max_symbols: int = DEFAULT_FEATURE_MAX_SYMBOLS,
+    jobs: int = 0,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Analyse toutes les porteuses et enrichit les dictionnaires.
@@ -1273,77 +1504,42 @@ def analyze_carriers(
     n_failed = 0
     errors: List[Dict[str, Any]] = []
 
-    for idx, carrier in enumerate(carriers):
+    payloads = [
+        (
+            carrier,
+            base_dir,
+            nperseg,
+            cyclo_search_fraction,
+            cyclo_min_prominence_db,
+            cyclo_max_samples,
+            feature_max_symbols,
+        )
+        for carrier in carriers
+    ]
+
+    n_cpu = os.cpu_count() or 1
+    jobs_n = int(jobs) if jobs and int(jobs) > 0 else n_cpu
+    jobs_n = max(1, min(jobs_n, len(carriers) or 1))
+    use_parallel = jobs_n > 1 and len(carriers) > 1
+    if use_parallel:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=jobs_n) as executor:
+            outcomes = list(executor.map(_analyze_carrier_worker, payloads))
+    else:
+        outcomes = [_analyze_carrier_worker(payload) for payload in payloads]
+
+    for idx, (carrier, (result, error)) in enumerate(zip(carriers, outcomes)):
         cid = int(carrier.get("id", idx))
-        try:
-            result = analyze_carrier(
-                carrier,
-                base_dir,
-                nperseg=nperseg,
-                cyclo_search_fraction=cyclo_search_fraction,
-                cyclo_min_prominence_db=cyclo_min_prominence_db,
-            )
+        if result is None:
+            n_failed += 1
             carrier_out = dict(carrier)
-            carrier_out.update({
-                "measured_symbol_rate_hz": result["symbol_rate_hz"],
-                "measured_rolloff": result["rolloff"],
-                "measured_modulation": result["modulation"],
-                "measured_modulation_confidence": result["modulation_confidence"],
-                "cyclospectrum_peak_phase_rad": result["cyclospectrum_peak_phase_rad"],
-                "symbol_timing_offset_s": result["symbol_timing_offset_s"],
-                "analysis": {
-                    "symbol_rate_hz": result["symbol_rate_hz"],
-                    "symbol_rate_method": result["symbol_rate_method"],
-                    "psd_symbol_rate_hz": result["psd_symbol_rate_hz"],
-                    "cyclospectrum_success": result["cyclospectrum_success"],
-                    "cyclospectrum_symbol_rate_hz": result["cyclospectrum_symbol_rate_hz"],
-                    "cyclospectrum_peak_phase_rad": result["cyclospectrum_peak_phase_rad"],
-                    "cyclospectrum_peak_magnitude": result["cyclospectrum_peak_magnitude"],
-                    "cyclospectrum_prominence_db": result["cyclospectrum_prominence_db"],
-                    "cyclospectrum_peak_bin": result["cyclospectrum_peak_bin"],
-                    "cyclospectrum_bin_delta": result["cyclospectrum_bin_delta"],
-                    "cyclospectrum_phase_reliable": result["cyclospectrum_phase_reliable"],
-                    "symbol_timing_reliable": result["cyclospectrum_phase_reliable"],
-                    "cyclospectrum_search_low_hz": result["cyclospectrum_search_low_hz"],
-                    "cyclospectrum_search_high_hz": result["cyclospectrum_search_high_hz"],
-                    "cyclospectrum_statistic": result.get("cyclospectrum_statistic"),
-                    "cyclospectrum_cfo_corrected": result.get("cyclospectrum_cfo_corrected"),
-                    "cyclospectrum_timing_i_s": result.get("cyclospectrum_timing_i_s"),
-                    "cyclospectrum_timing_q_s": result.get("cyclospectrum_timing_q_s"),
-                    "symbol_timing_offset_s": result["symbol_timing_offset_s"],
-                    "symbol_timing_offset_samples": result["symbol_timing_offset_samples"],
-                    "rolloff": result["rolloff"],
-                    "rolloff_raw": result["rolloff_raw"],
-                    "modulation": result["modulation"],
-                    "modulation_confidence": result["modulation_confidence"],
-                    "modulation_margin": result["modulation_margin"],
-                    "snr_db": result["snr_db"],
-                    "snr_psd_db": result["snr_psd_db"],
-                    "symbol_rate_center_offset_hz": result["symbol_rate_center_offset_hz"],
-                    "m4": result["m4"],
-                    "m4_corrected": result["m4_corrected"],
-                    "p4_line": result["p4_line"],
-                    "p8_line": result["p8_line"],
-                    "p4_corrected": result["p4_corrected"],
-                    "p8_corrected": result["p8_corrected"],
-                    "iq_offset_ratio": result["iq_offset_ratio"],
-                    "modulation_decision": result["modulation_decision"],
-                    "rail_prominence_db": result.get("rail_prominence_db"),
-                    "modulation_rail_score": result.get("modulation_rail_score"),
-                    "modulation_p8_score": result["modulation_p8_score"],
-                    "modulation_offset_score": result["modulation_offset_score"],
-                    "rolloff_residual": result["rolloff_residual"],
-                    "rolloff_margin": result["rolloff_margin"],
-                    "nperseg": result["nperseg"],
-                    "n_samples": result["n_samples"],
-                    "method": (
-                        "cyclospectrum peak (parabolic interpolation) + "
-                        "SRRC template fit; classification hiérarchique "
-                        "m4/p4/p8 + énergie I/Q à T/2"
-                    ),
-                },
-                "_analysis_plot": result["_plot"],
-            })
+            carrier_out["analysis_error"] = error or "erreur inconnue"
+            errors.append({"id": cid, "error": error or "erreur inconnue"})
+            if progress:
+                print(f"  [#{cid:02d}] ÉCHEC : {error}")
+        else:
+            carrier_out = _carrier_output(carrier, result)
             n_ok += 1
             if progress:
                 print(
@@ -1353,13 +1549,6 @@ def analyze_carriers(
                     f"alpha={result['rolloff']:.2f} (brut {result['rolloff_raw']:.3f})  "
                     f"{result['modulation']:7s}  conf={result['modulation_confidence']:.2f}"
                 )
-        except Exception as exc:
-            n_failed += 1
-            carrier_out = dict(carrier)
-            carrier_out["analysis_error"] = str(exc)
-            errors.append({"id": cid, "error": str(exc)})
-            if progress:
-                print(f"  [#{cid:02d}] ÉCHEC : {exc}")
         enriched.append(carrier_out)
 
     metadata = {
@@ -1391,6 +1580,17 @@ def analyze_carriers(
             "modulations": list(MODULATIONS),
             "cyclospectrum_search_fraction": float(cyclo_search_fraction),
             "cyclospectrum_min_prominence_db": float(cyclo_min_prominence_db),
+            "cyclospectrum_max_samples": (
+                int(cyclo_max_samples) if cyclo_max_samples else None
+            ),
+            "feature_max_symbols": (
+                int(feature_max_symbols) if feature_max_symbols else None
+            ),
+        },
+        "parallelization": {
+            "jobs": int(jobs_n),
+            "parallel": bool(use_parallel),
+            "backend": "ProcessPoolExecutor" if use_parallel else "sequential",
         },
         "symbol_timing": {
             "phase_field": "cyclospectrum_peak_phase_rad",
@@ -1407,7 +1607,10 @@ def analyze_carriers(
             "note": (
                 "tau est relatif au début du canal IQ ; une constante de "
                 "phase liée à la mise en forme peut subsister et être "
-                "absorbée par une boucle de rythme."
+                "absorbée par une boucle de rythme. Le cyclospectre peut "
+                "être calculé sur un bloc central (P7) : tau est alors "
+                "ramené à l'origine du canal via block_start_s, tandis que "
+                "cyclospectrum_peak_phase_rad reste relatif au bloc."
             ),
         },
         "n_carriers": len(carriers),
@@ -1659,6 +1862,12 @@ def print_summary(
     print(f"  Porteuses traitées  : {metadata['n_carriers']:10d}")
     print(f"  Analyses réussies   : {metadata['n_analyzed']:10d}")
     print(f"  Échecs              : {metadata['n_failed']:10d}")
+    par = metadata.get("parallelization", {})
+    if par:
+        print(
+            f"  Traitement          : {par.get('backend', '?')} "
+            f"({par.get('jobs', 1)} processus)"
+        )
     print()
     if carriers:
         print(
@@ -1734,6 +1943,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             f"l'utiliser (défaut : "
                             f"{DEFAULT_CYCLO_MIN_PROMINENCE_DB:.1f} dB)"
                         ))
+    parser.add_argument("--jobs", type=int, default=0,
+                        help=(
+                            "Nombre de processus d'analyse en parallèle "
+                            "(0 = tous les cœurs, 1 = séquentiel)"
+                        ))
+    parser.add_argument("--cyclo-max-samples", type=int,
+                        default=DEFAULT_CYCLO_MAX_SAMPLES,
+                        help=(
+                            "Nombre maximal d'échantillons pour la FFT du "
+                            "cyclospectre (0 = pas de limite, défaut : "
+                            f"{DEFAULT_CYCLO_MAX_SAMPLES})"
+                        ))
+    parser.add_argument("--feature-max-symbols", type=int,
+                        default=DEFAULT_FEATURE_MAX_SYMBOLS,
+                        help=(
+                            "Nombre maximal de symboles pour les moments "
+                            "d'ordre élevé (0 = pas de limite, défaut : "
+                            f"{DEFAULT_FEATURE_MAX_SYMBOLS})"
+                        ))
     parser.add_argument("--quiet", action="store_true",
                         help="Réduit les messages de progression")
     return parser
@@ -1757,6 +1985,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             nperseg=args.nperseg,
             cyclo_search_fraction=args.cyclo_search_percent / 100.0,
             cyclo_min_prominence_db=args.cyclo_min_prominence_db,
+            cyclo_max_samples=args.cyclo_max_samples,
+            feature_max_symbols=args.feature_max_symbols,
+            jobs=args.jobs,
             progress=not args.quiet,
         )
 

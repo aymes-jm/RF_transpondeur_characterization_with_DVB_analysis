@@ -588,13 +588,27 @@ python3 channelize.py --oversampling 2.5 --no-plot
 Chaque porteuse est filtrée dans le domaine fréquentiel puis décimée. Le
 suréchantillonnage par défaut de **2,5×** la bande occupée évite le repliement
 des statistiques `Re(y)²` / `Im(y)²` utilisées pour distinguer QPSK et OQPSK.
-Le filtre de canal applique une marge de **10 %** (option
-`--filter-margin`) par rapport à la bande détectée : cela évite de tronquer
-une porteuse large lorsque sa bande est légèrement sous-estimée, ce qui
-biaiserait ensuite le centre PSD et le CFO. Le signal d'entrée (`int16_le`
-ou `float32_le`) est converti une seule fois en flottants ; les canaux sont
-écrits en **float32_le** et les étapes suivantes les lisent directement,
-sans requantification int16.
+
+Le filtre de canal n'est plus dimensionné sur la seule bande détectée :
+
+- une **PSD de Welch** dédiée (segment de `2**17` points) raffine le bord de
+  chaque support au niveau *plancher + 1,25 dB* ; ce raffinement n'est retenu
+  que si le plateau dépasse le bruit de 12 dB et si la largeur reste dans
+  `[0,50 ; 1,15] × B_détectée` (`bandwidth_refined_hz`,
+  `bandwidth_refined_used`) ;
+- le filtre applique une marge de **10 %** (`--filter-margin`) à la largeur
+  raffinée. Pour une porteuse non raffinée, l'ancienne marge absolue de
+  100 kHz reste appliquée par sécurité ;
+- si une voisine est plus proche que la demi-largeur visée, le filtre est
+  **borné au bord rapproché du voisin** : il ne peut plus englober son lobe
+  principal. Le drapeau `channel_filter_reduced_by_neighbor` et les champs
+  `adjacent_contamination_db` / `_uncapped` mesurent la puissance du voisin
+  qui reste dans le filtre (et celle qui aurait fui sans le bornage).
+
+Le raffinement peut être désactivé avec `--no-support-refinement`. Le signal
+d'entrée (`int16_le` ou `float32_le`) est converti une seule fois en
+flottants ; les canaux sont écrits en **float32_le** et les étapes suivantes
+les lisent directement, sans requantification int16.
 
 ### 4. Analyse — `analyze.py`
 
@@ -606,6 +620,24 @@ python3 analyze.py --no-plot
 Mesure du rythme symbole (largeur à -3 dB puis cyclospectre), du roll-off
 (ajustement SRRC, plage 0,05 à 0,40) et de la modulation (moments d'ordre
 4/8, raie `4f`, comparaison des cyclospectres I/Q).
+
+Le coût de l'analyse est borné sans changer la mesure de `Rs`/`α` :
+
+- la FFT du cyclospectre est calculée sur un **bloc central** de
+  `2**20` échantillons au plus (`--cyclo-max-samples`, `0` = illimité) ;
+  le calage temporel est ramené à l'origine du canal
+  (`cyclospectrum_block_start_s`) ;
+- les moments d'ordre élevé utilisent au plus `2**17` symboles centrés
+  (`--feature-max-symbols`, `0` = illimité) ;
+- les porteuses sont analysées en parallèle avec `ProcessPoolExecutor`
+  (`--jobs`, `0` = tous les cœurs, `1` = séquentiel).
+
+Sur la capture réelle de 93,33 Msps (22 porteuses, dont une de 17 MBd),
+l'analyse passe d'environ **11 min à 16 s** avec 16 processus.
+`test_p4_p7.py` vérifie le raffinement (plateau synthétique), le bornage du
+filtre au bord d'une voisine, la mesure de contamination, le recouvrement
+irréductible, la conservation de `Rs`/`α` sur bloc borné et l'égalité des
+mesures entre analyse séquentielle et parallèle.
 
 ### 5. Démodulation — `demodulate.py`
 
@@ -802,6 +834,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── characterization_gui.py       # Interface Tkinter de pilotage
 ├── test_cfar_wide.py             # Validation CFAR des porteuses larges
 ├── test_dc_bias.py               # Validation biais DC, SRRC et offsets DVB-S
+├── test_p4_p7.py                 # Validation voisinage (P4) et performance (P7)
 ├── detector.py                   # Détecteur SOF + PLS (DVB-S2/S2X)
 ├── dvb_tables.py                 # Tables ETSI EN 302 307-1/-2
 ├── simulator.py                  # Simulateur de trames DVB-S2/S2X

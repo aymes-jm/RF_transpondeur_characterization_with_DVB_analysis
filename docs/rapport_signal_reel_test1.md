@@ -598,3 +598,121 @@ Les porteuses dont l'optimum touchait 0,45 (#0, #1, #8, #10, #12, #13, #17,
 - Avec le filtre adapté SRRC et la recherche de 16 phases de P2, l'analyse
   des 22 porteuses prend **19,3 s** (16 processus), contre 15,7 s pour
   P4/P7 seul : le surcoût reste marginal devant les ~11 min initiales.
+
+---
+
+## 12. Correction de la segmentation et de l'association des pics
+
+### 12.1 Défaut observé
+
+Sur un run de simulation à vérité terrain (`runs/gui_sim_20261208_083615`,
+28 porteuses de 1,2964 MHz espacées de 1,3964 MHz), la détection produisait
+deux erreurs opposées :
+
+- une porteuse faible était **découpée en deux tronçons** à cause d'une
+  ondulation de son plateau ;
+- quatre porteuses voisines étaient **fusionnées en une seule** parce que
+  leurs supports se touchaient.
+
+La cause est le critère de fusion historique : il comparait le creux à un
+niveau **absolu** (`seuil + 3 dB`) et fusionnait dès que les supports se
+recouvraient. Or le recouvrement des flancs de roll-off place justement le
+creux de deux porteuses distinctes au-dessus de ce niveau.
+
+### 12.2 Nouveau critère
+
+Dans `detect.py`, `merge_supports` compare désormais le creux au **plus fort
+des deux pics** :
+
+1. deux pics sont réunis si le creux descend de **≤ `--merge-dip-db`**
+   (3 dB par défaut) sous le plus fort des deux — c'est une ondulation du
+   même plateau ;
+2. la clause historique reste disponible en secondaire pour les plateaux
+   continus : creux au-dessus de `seuil + 3 dB` **et** supérieur à 40 % du
+   plus petit pic, sur un creux étroit ;
+3. un creux **sous le seuil** ne peut relier deux tronçons que s'il fait
+   moins de **1,5 MHz** : sans cette borne, deux fluctuations de bruit
+   éloignées fabriquaient une fausse porteuse large ;
+4. après regroupement, deux groupes voisins sont **découpés au minimum de
+   la statistique** entre leurs pics les plus proches (`valley_idx`), donc
+   les bandes occupées ne se recouvrent plus ;
+5. le pic représentatif d'un groupe est son **pic le plus haut**
+   (`max_peak`), et non l'argmax de l'union des supports, qui pouvait
+   déborder sur le voisin fort ;
+6. un support qui contient **moins de puissance que le seul bruit**
+   (`excess ≤ 0`) est rejeté : plus de détection à SNR négatif.
+
+Sur les six runs de simulation disponibles, l'association est exacte :
+14/14, 22/22, 22/22, 22/22, 29/29 et 28/28, **0 découpage, 0 fusion**.
+`test_detection_segmentation.py` fige ces cas (réparation d'une porteuse
+faible découpée, séparation de quatre voisines aux supports recouvrants,
+stabilité d'une porteuse large, plus deux intégrations).
+
+### 12.3 Effet sur le signal réel
+
+Le même run réel `real_signals/test1` passe de **22 à 32 porteuses**. La
+différence se concentre dans la région **-29,6 à -26,5 MHz**, auparavant
+publiée comme trois bandes larges (#0, #1, #2) puis classées `noise` par P1.
+Le nouveau découpage y résout **dix porteuses étroites** (0,10 à 0,64 MHz) :
+
+- `#7` et `#9` sont deux QPSK **93,33 kBd**, α 0,30, confiance 1,00, avec
+  un pic cyclospectral de 42 dB — deux porteuses réelles et régulières ;
+- `#2` (8PSK, 200 kBd, confiance 0,85) et `#4` (32APSK, 50 kBd) ont
+  également une raie cyclospectrale nette ;
+- les autres restent à faible confiance (`?` ou 0,35–0,40) : leurs supports
+  incluent encore la fuite des voisines et leur `Rs` est sous-estimé.
+
+Ce n'est donc pas un sur-découpage : l'ancien résultat fusionnait des
+porteuses étroites réelles en bandes larges que P1 rejetait ensuite comme du
+bruit. La région reste difficile (porteuses très rapprochées, supports
+élargis par les flancs) ; les mesures y sont publiées avec leur confiance
+basse, sans correction artificielle.
+
+Les deux en-têtes DVB sont conservés : `#17` (ancien #9) **DVB-S2 QPSK 8/9**
+et `#29` (ancien #19) **DVB-S2 QPSK 3/4**, avec les mêmes métriques
+(0,997 et 0,995).
+
+### 12.4 Validation
+
+- `test_detection_segmentation.py` — **OK** ;
+- `test_cfar_wide.py`, `test_rolloff.py`, `test_p4_p7.py`,
+  `test_n_samples.py`, `test_dc_bias.py`, `test_p1_p2_p3.py` — **OK** ;
+- chaîne réelle complète `detect → channelize → analyze → demodulate →
+  dvb_detect → summarize` dans `runs/real_test1_segfix` : **32 porteuses,
+  32 analyses réussies, 0 échec**, deux DVB-S2 détectés. L'analyse des 32
+  porteuses prend **24,0 s** avec 16 processus.
+
+| # | Fc (MHz) | B (MHz) | Rs (kBd) | α | Modulation | Conf. | DVB |
+|---:|---:|---:|---:|---:|---|---:|---|
+| 0 | -29.2721 | 0.6437 | 260.38 | 0.10 | ? | 0.00 | |
+| 1 | -28.7309 | 0.4272 | 27.66 | 0.40 | ? | 0.00 | |
+| 2 | -28.1954 | 0.5640 | 200.00 | 0.10 | 8PSK | 0.85 | |
+| 3 | -27.7625 | 0.2905 | 70.67 | 0.40 | ? | 0.00 | |
+| 4 | -27.4805 | 0.2620 | 50.00 | 0.40 | 32APSK | 0.40 | |
+| 5 | -27.2384 | 0.2108 | 65.88 | 0.40 | ? | 0.00 | |
+| 6 | -27.0162 | 0.1994 | 43.72 | 0.25 | ? | 0.00 | |
+| 7 | -26.8254 | 0.1367 | 93.33 | 0.30 | QPSK | 1.00 | |
+| 8 | -26.7029 | 0.0968 | 28.70 | 0.20 | 16QAM | 0.35 | |
+| 9 | -26.5804 | 0.1367 | 93.33 | 0.30 | QPSK | 1.00 | |
+| 10 | -18.0583 | 2.0394 | 1783.07 | 0.20 | 16QAM | 0.96 | |
+| 11 | -15.1872 | 3.5661 | 2999.86 | 0.20 | 8PSK | 0.87 | |
+| 12 | -13.3130 | 0.1253 | 85.33 | 0.30 | QPSK | 1.00 | |
+| 13 | -13.1763 | 0.1253 | 85.33 | 0.30 | ? | 0.00 | |
+| 14 | -12.9940 | 0.1253 | 85.33 | 0.35 | QPSK | 1.00 | |
+| 15 | -12.8174 | 0.0911 | 53.33 | 0.30 | QPSK | 1.00 | |
+| 16 | -12.4414 | 0.5127 | 79.25 | 0.40 | ? | 0.00 | |
+| 17 | -8.6788 | 1.3387 | 1000.00 | 0.15 | 16QAM | 0.40 | DVB-S2 QPSK 8/9 |
+| 18 | -7.6990 | 0.4614 | 416.96 | 0.20 | 16QAM | 0.40 | |
+| 19 | -7.3971 | 0.1310 | 82.35 | 0.35 | QPSK | 0.40 | |
+| 20 | -7.0894 | 0.2563 | 184.96 | 0.35 | QPSK | 0.40 | |
+| 21 | -6.8245 | 0.1823 | 6.12 | 0.40 | ? | 0.00 | |
+| 22 | -6.4514 | 0.1880 | 77.66 | 0.30 | ? | 0.00 | |
+| 23 | -5.9843 | 0.7349 | 512.36 | 0.40 | ? | 0.00 | |
+| 24 | -5.2722 | 0.0968 | 64.66 | 0.30 | QPSK | 1.00 | |
+| 25 | -5.0871 | 0.1139 | 64.66 | 0.30 | QPSK | 1.00 | |
+| 26 | -4.6000 | 0.0968 | 64.66 | 0.30 | QPSK | 1.00 | |
+| 27 | -3.4949 | 0.0968 | 59.73 | 0.40 | OQPSK | 0.85 | |
+| 28 | -3.0733 | 0.0513 | 29.72 | 0.40 | QPSK | 0.35 | |
+| 29 | 7.7930 | 20.5762 | 17016.99 | 0.25 | QPSK | 1.00 | DVB-S2 QPSK 3/4 |
+| 30 | 27.0020 | 0.0798 | 64.66 | 0.30 | ? | 0.00 | |
+| 31 | 27.7596 | 0.4785 | 416.94 | 0.20 | 16APSK | 0.40 | |

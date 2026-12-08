@@ -92,9 +92,10 @@ DEFAULT_COARSE_WINDOW_FRACTION = 0.50
 DEFAULT_MAX_WINDOW_FRACTION = 0.75
 DEFAULT_MASK_CLOSING_HZ = 0.50e6     # fermeture des trous dans une porteuse
 DEFAULT_MASK_GUARD_HZ = 0.25e6       # garde autour du masque d'occupation
-DEFAULT_MERGE_DIP_DB = 3.0           # fusion si le creux reste > seuil + 3 dB
-DEFAULT_MERGE_RELATIVE = 0.40        # ... et > 40 % du plus petit pic
+DEFAULT_MERGE_DIP_DB = 3.0           # fusion si creux ≤ 3 dB sous le plus fort pic
+DEFAULT_MERGE_RELATIVE = 0.40        # ou creux > 40 % du plus petit pic...
 DEFAULT_MERGE_MAX_GAP_RATIO = 0.30   # ... et creux < 30 % de la largeur min
+DEFAULT_MERGE_MAX_HOLE_HZ = 1.5e6    # trou sous le seuil franchissable dans un plateau
 # Radiomètre multi-échelles (porteuses très larges et/ou faibles SNR).
 DEFAULT_RADIOMETER_SIGMA = 8.0
 DEFAULT_RADIOMETER_MIN_SNR_DB = 0.0
@@ -685,44 +686,67 @@ def merge_supports(
     merge_dip_db: float,
     merge_relative: float,
     merge_max_gap_ratio: float,
+    merge_max_hole_hz: float = DEFAULT_MERGE_MAX_HOLE_HZ,
 ) -> Tuple[np.ndarray, List[Tuple[int, int]]]:
-    """Fusionne les supports adjacents séparés par un creux trop faible.
+    """Regroupe les pics d'un même plateau et sépare les porteuses voisines.
 
-    Deux détections appartenant au même plateau large ne doivent pas être
-    comptées deux fois.  Le creux est jugé « faible » s'il reste au-dessus
-    de ``seuil + merge_dip_db`` et représente plus de ``merge_relative``
-    fois le plus petit des deux pics.
+    Le creux entre deux pics est comparé au **plus fort** des deux pics, et
+    non à un niveau absolu au-dessus du plancher.  Deux maxima séparés par un
+    creux à moins de ``merge_dip_db`` sous le plus fort appartiennent au même
+    plateau : c'est le cas des ondulations de bruit sur une porteuse faible,
+    qui créaient auparavant plusieurs tronçons.  À l'inverse, deux porteuses
+    voisines restent séparées par un creux profond sous la plus forte, même
+    si le creux reste loin au-dessus du plancher à cause du recouvrement des
+    flancs de roll-off.
+
+    La clause historique (creux au-dessus de ``seuil + merge_dip_db`` et
+    supérieur à ``merge_relative`` fois le plus petit pic) est conservée pour
+    les plateaux continus très au-dessus du bruit.
+
+    Après regroupement, les supports voisins sont découpés au minimum de la
+    statistique entre leurs pics les plus proches afin qu'aucune case ne soit
+    revendiquée par deux porteuses.
     """
     if len(supports) <= 1:
         return np.asarray(peaks, dtype=int), list(supports)
 
-    merged_peaks: List[int] = [int(peaks[0])]
-    merged_supports: List[Tuple[int, int]] = [
-        (int(supports[0][0]), int(supports[0][1]))
-    ]
-
-    for peak, support in zip(peaks[1:], supports[1:]):
-        prev_lo, prev_hi = merged_supports[-1]
+    # Groupes de pics partageant un même plateau.
+    groups: List[Dict[str, Any]] = []
+    for peak, support in zip(peaks, supports):
+        peak = int(peak)
         lo, hi = int(support[0]), int(support[1])
+        height = float(smooth_stat[peak])
+        if not groups:
+            groups.append({
+                "peaks": [peak],
+                "max_peak": peak,
+                "max_h": height,
+                "lo": lo,
+                "hi": hi,
+            })
+            continue
 
-        gap_lo = min(prev_hi, lo)
-        gap_hi = max(prev_hi, lo)
-        if gap_hi <= gap_lo:
-            valley = -np.inf
+        group = groups[-1]
+        left_peak = group["peaks"][-1]
+        v_lo, v_hi = min(left_peak, peak), max(left_peak, peak)
+        if v_hi > v_lo:
+            valley = float(np.min(smooth_stat[v_lo: v_hi + 1]))
         else:
-            valley = float(np.max(smooth_stat[gap_lo: gap_hi + 1]))
+            valley = float(smooth_stat[peak])
 
-        prev_peak = merged_peaks[-1]
-        h_prev = float(smooth_stat[prev_peak])
-        h_curr = float(smooth_stat[int(peak)])
-        small_peak = max(min(h_prev, h_curr), EPS)
+        strong_peak = max(float(group["max_h"]), height)
+        small_peak = max(min(float(group["max_h"]), height), EPS)
+        depth_below_strong = strong_peak - valley
         relative = valley / small_peak if np.isfinite(valley) else 0.0
 
-        gap_width = max(0.0, (gap_hi - gap_lo) * df)
+        # Largeur du creux réel : nulle dès que les supports se touchent ou
+        # se recouvrent (le creux est alors continu au-dessus du niveau de
+        # bord, ce qui plaide pour un même plateau).
+        gap_width = max(0.0, float(lo - group["hi"]) * df)
         min_width = max(
             1.0,
             min(
-                (prev_hi - prev_lo + 1) * df,
+                (group["hi"] - group["lo"] + 1) * df,
                 (hi - lo + 1) * df,
             ),
         )
@@ -730,8 +754,21 @@ def merge_supports(
             0.20e6, merge_max_gap_ratio * min_width
         )
 
+        # Un creux *sous le seuil* est un trou dans le plateau : il ne peut
+        # relier deux tronçons que s'il reste étroit.  Sans cette borne, deux
+        # fluctuations de bruit éloignées (creux au niveau du plancher) se
+        # regrouperaient en une fausse porteuse large.
+        peak_gap = float(v_hi - v_lo) * df
+        same_plateau = depth_below_strong <= merge_dip_db
+        if (
+            same_plateau
+            and valley <= threshold_db
+            and peak_gap > merge_max_hole_hz
+        ):
+            same_plateau = False
+
         should_merge = (
-            lo <= prev_hi
+            same_plateau
             or (
                 gap_ok
                 and valley > threshold_db + merge_dip_db
@@ -739,15 +776,39 @@ def merge_supports(
             )
         )
         if should_merge:
-            new_lo = min(prev_lo, lo)
-            new_hi = max(prev_hi, hi)
-            segment = smooth_stat[new_lo: new_hi + 1]
-            new_peak = int(new_lo + np.argmax(segment))
-            merged_peaks[-1] = new_peak
-            merged_supports[-1] = (new_lo, new_hi)
+            group["peaks"].append(peak)
+            group["lo"] = min(group["lo"], lo)
+            group["hi"] = max(group["hi"], hi)
+            if height > group["max_h"]:
+                group["max_h"] = height
+                group["max_peak"] = peak
         else:
-            merged_peaks.append(int(peak))
-            merged_supports.append((lo, hi))
+            groups.append({
+                "peaks": [peak],
+                "max_peak": peak,
+                "max_h": height,
+                "lo": lo,
+                "hi": hi,
+            })
+
+    merged_peaks: List[int] = [int(g["max_peak"]) for g in groups]
+    merged_supports: List[Tuple[int, int]] = [
+        (int(g["lo"]), int(g["hi"])) for g in groups
+    ]
+
+    # Découpe au creux entre groupes voisins afin de supprimer tout
+    # recouvrement des bandes occupées.
+    for k in range(len(groups) - 1):
+        left_peak = int(groups[k]["peaks"][-1])
+        right_peak = int(groups[k + 1]["peaks"][0])
+        v_lo, v_hi = min(left_peak, right_peak), max(left_peak, right_peak)
+        if v_hi <= v_lo:
+            continue
+        valley_idx = v_lo + int(np.argmin(smooth_stat[v_lo: v_hi + 1]))
+        lo_k, hi_k = merged_supports[k]
+        lo_next, hi_next = merged_supports[k + 1]
+        merged_supports[k] = (lo_k, min(hi_k, valley_idx))
+        merged_supports[k + 1] = (max(lo_next, valley_idx + 1), hi_next)
 
     return np.asarray(merged_peaks, dtype=int), merged_supports
 
@@ -1093,7 +1154,8 @@ def detect_carriers(
     coarse_threshold_db
         Seuil de la passe grossière d'occupation en mode ``auto``.
     merge_dip_db
-        Profondeur maximale du creux entre deux supports pour les fusionner.
+        Profondeur maximale du creux sous le plus fort des deux pics pour
+        considérer qu'ils appartiennent au même plateau.
     merge_max_gap_ratio
         Largeur maximale du creux, en fraction de la plus petite largeur de
         support, pour autoriser une fusion.
@@ -1276,7 +1338,12 @@ def detect_carriers(
         excess = float(np.sum(pb[lo: hi + 1] - floor_lin[lo: hi + 1]))
         if noise_power <= 0.0:
             continue
-        snr_db = 10.0 * np.log10(max(excess / noise_power, EPS))
+        # Un support qui contient moins de puissance que le seul bruit n'est
+        # pas une porteuse : c'est une fluctuation du plancher.  On le rejette
+        # explicitement au lieu de publier un SNR négatif trompeur.
+        if excess <= 0.0:
+            continue
+        snr_db = 10.0 * np.log10(excess / noise_power)
 
         peak_psd_db = float(np.max(psd_db[lo: hi + 1]))
         mean_noise_db = float(10.0 * np.log10(np.mean(floor_lin[lo: hi + 1])))
@@ -1653,7 +1720,8 @@ def print_summary(
         print(
             f"  Masque occupation   : "
             f"{100.0 * cfar_info.get('mask_fraction', 0.0):10.1f} % "
-            f"(fusion creux ≤ {cfar_info.get('merge_dip_db', 0.0):.1f} dB)"
+            f"(fusion creux ≤ {cfar_info.get('merge_dip_db', 0.0):.1f} dB "
+            f"sous le pic fort)"
         )
     elif cfar_info.get("mode") == "radiometer":
         print(
@@ -1746,7 +1814,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--merge-dip-db", type=float,
                         default=DEFAULT_MERGE_DIP_DB,
                         help=(
-                            "Creux maximal pour fusionner deux supports "
+                            "Creux maximal sous le plus fort des deux pics "
+                            "pour les fusionner "
                             f"(défaut : {DEFAULT_MERGE_DIP_DB} dB)"
                         ))
     parser.add_argument("--merge-max-gap-ratio", type=float,

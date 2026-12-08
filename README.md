@@ -558,9 +558,20 @@ reçoit `center_freq_hz`, `center_freq_rf_hz` (`F0 + center_freq_hz`),
 Deux modes CFAR sont disponibles :
 
 - **`auto`** (défaut) : passe grossière d'occupation, masque des porteuses,
-  recalcul du plancher sur les bins non masqués, puis fusion des supports
-  séparés par un creux trop faible. Ce mode est conçu pour les porteuses
-  larges (5, 10, 15 MHz) et les plateaux peu contrastés. Si `auto` ne
+  recalcul du plancher sur les bins non masqués, puis segmentation et
+  association des pics. Ce mode est conçu pour les porteuses larges
+  (5, 10, 15 MHz) et les plateaux peu contrastés. Deux pics sont réunis
+  lorsque le creux qui les sépare descend de moins de `--merge-dip-db` sous
+  **le plus fort des deux** (ondulations d'une porteuse faible), ou lorsque
+  le creux reste au-dessus de `seuil + merge-dip-db` tout en représentant
+  plus de 40 % du plus petit pic (plateau continu d'une porteuse large).
+  Un trou *sous le seuil* ne peut relier deux tronçons que s'il fait moins de
+  1,5 MHz : cela évite de fabriquer une fausse porteuse large à partir de
+  deux fluctuations de bruit éloignées. Enfin, les supports voisins sont
+  découpés au minimum de la statistique entre leurs pics, afin qu'aucune
+  case ne soit revendiquée par deux porteuses. Un support qui contient moins
+  de puissance que le seul bruit est rejeté (pas de SNR négatif publié).
+  Si `auto` ne
   détecte **aucune** porteuse, `detect.py` retente automatiquement en mode
   `radiometer` : cela couvre le cas d'une porteuse unique très large à
   faible SNR, où le CFAR local n'a plus de référence de bruit. Le repli est
@@ -573,10 +584,15 @@ Deux modes CFAR sont disponibles :
 - **`fixed`** : ancien OS-CFAR à fenêtre fixe, conservé pour comparaison.
 
 Options associées : `--cfar-mode`, `--coarse-threshold-db`,
-`--merge-dip-db`, `--merge-max-gap-ratio`, `--radiometer-sigma`,
-`--radiometer-min-snr-db` et `--radiometer-max-bw-fraction`.
+`--merge-dip-db` (profondeur du creux sous le plus fort des deux pics),
+`--merge-max-gap-ratio` (largeur du creux pour la clause de continuité),
+`--radiometer-sigma`, `--radiometer-min-snr-db` et
+`--radiometer-max-bw-fraction`.
 `test_cfar_wide.py` valide `auto` sur 5/10/15 MHz et `radiometer` sur une
 porteuse à 80 % de la bande, des SNR de 2 dB et un cas bruit seul.
+`test_detection_segmentation.py` couvre spécifiquement la réparation d'une
+porteuse faible découpée, la séparation de quatre porteuses voisines aux
+supports recouvrants et la stabilité d'une porteuse large.
 
 ### 3. Canalisation — `channelize.py`
 
@@ -659,9 +675,9 @@ Le coût de l'analyse est borné sans changer la mesure de `Rs`/`α` :
 - les porteuses sont analysées en parallèle avec `ProcessPoolExecutor`
   (`--jobs`, `0` = tous les cœurs, `1` = séquentiel).
 
-Sur la capture réelle de 93,33 Msps (22 porteuses, dont une de 17 MBd),
-l'analyse passe d'environ **11 min à 19 s** avec 16 processus (P4/P7 puis
-P1/P2/P3).
+Sur la capture réelle de 93,33 Msps (32 porteuses après correction de la
+segmentation, dont une de 17 MBd), l'analyse passe d'environ **11 min à 24 s**
+avec 16 processus (P4/P7 puis P1/P2/P3).
 `test_p4_p7.py` vérifie le raffinement (plateau synthétique), le bornage du
 filtre au bord d'une voisine, la mesure de contamination, le recouvrement
 irréductible, la conservation de `Rs`/`α` sur bloc borné et l'égalité des
@@ -867,6 +883,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── orchestrator.py               # Pipeline complet
 ├── characterization_gui.py       # Interface Tkinter de pilotage
 ├── test_cfar_wide.py             # Validation CFAR des porteuses larges
+├── test_detection_segmentation.py # Validation segmentation/association des pics
 ├── test_dc_bias.py               # Validation biais DC, SRRC et offsets DVB-S
 ├── test_p4_p7.py                 # Validation voisinage (P4) et performance (P7)
 ├── test_p1_p2_p3.py              # Validation bruit, constellation, roll-off

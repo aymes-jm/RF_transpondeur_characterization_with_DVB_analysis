@@ -107,6 +107,11 @@ DEFAULT_MASK_GUARD_HZ = 0.25e6       # garde autour du masque d'occupation
 DEFAULT_MERGE_DIP_DB = 3.0           # fusion si creux ≤ 3 dB sous le plus fort pic
 DEFAULT_MERGE_RELATIVE = 0.40        # ou creux > 40 % du plus petit pic...
 DEFAULT_MERGE_MAX_GAP_RATIO = 0.30   # ... et creux < 30 % de la largeur min
+# La clause de continuité (« plateau très au-dessus du bruit ») n'est
+# appliquée que si le creux reste au moins ce facteur × merge_dip_db
+# au-dessus du seuil.  Un creux qui redescend près du plancher sépare deux
+# porteuses réelles, même s'il reste au-dessus du seuil CFAR.
+MERGE_SECONDARY_VALLEY_FACTOR = 2.0
 DEFAULT_MERGE_MAX_HOLE_HZ = 1.5e6    # trou sous le seuil franchissable dans un plateau
 # Radiomètre multi-échelles (porteuses très larges et/ou faibles SNR).
 DEFAULT_RADIOMETER_SIGMA = 8.0
@@ -738,9 +743,12 @@ def merge_supports(
     si le creux reste loin au-dessus du plancher à cause du recouvrement des
     flancs de roll-off.
 
-    La clause historique (creux au-dessus de ``seuil + merge_dip_db`` et
-    supérieur à ``merge_relative`` fois le plus petit pic) est conservée pour
-    les plateaux continus très au-dessus du bruit.
+    La clause historique (creux supérieur à ``merge_relative`` fois le plus
+    petit pic) est conservée pour les plateaux continus très au-dessus du
+    bruit, mais elle exige désormais un creux à au moins
+    ``MERGE_SECONDARY_VALLEY_FACTOR × merge_dip_db`` au-dessus du seuil.
+    Sans cette borne, un creux qui redescend à quelques dB du plancher
+    fusionnait trois porteuses réellement distinctes (cas réel test4).
 
     Après regroupement, les supports voisins sont découpés au minimum de la
     statistique entre leurs pics les plus proches afin qu'aucune case ne soit
@@ -810,7 +818,10 @@ def merge_supports(
             same_plateau
             or (
                 gap_ok
-                and valley > threshold_db + merge_dip_db
+                and valley > (
+                    threshold_db
+                    + MERGE_SECONDARY_VALLEY_FACTOR * merge_dip_db
+                )
                 and relative > merge_relative
             )
         )

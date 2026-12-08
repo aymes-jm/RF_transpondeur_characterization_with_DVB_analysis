@@ -566,8 +566,13 @@ Deux modes CFAR sont disponibles :
   (5, 10, 15 MHz) et les plateaux peu contrastés. Deux pics sont réunis
   lorsque le creux qui les sépare descend de moins de `--merge-dip-db` sous
   **le plus fort des deux** (ondulations d'une porteuse faible), ou lorsque
-  le creux reste au-dessus de `seuil + merge-dip-db` tout en représentant
+  le creux reste au-dessus de `seuil + 2 × merge-dip-db` tout en représentant
   plus de 40 % du plus petit pic (plateau continu d'une porteuse large).
+  La borne `2 × merge-dip-db` évite de fusionner trois porteuses réelles dont
+  le creux redescend à quelques dB du plancher, tout en conservant la fusion
+  d'un plateau ondulé dont le creux reste haut au-dessus du bruit (cas réel
+  test4 : 3 sous-porteuses à −37/−36,7/−36,2 MHz, creux à ~4 dB, séparées ;
+  bloc de 17 MHz à creux 11–15 dB, conservé).
   Un trou *sous le seuil* ne peut relier deux tronçons que s'il fait moins de
   1,5 MHz : cela évite de fabriquer une fausse porteuse large à partir de
   deux fluctuations de bruit éloignées. Enfin, les supports voisins sont

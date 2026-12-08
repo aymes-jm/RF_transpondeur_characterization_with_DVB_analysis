@@ -212,6 +212,68 @@ def check_disjoint_stable() -> bool:
     return ok
 
 
+def check_deep_notch_three_carriers() -> bool:
+    """Trois porteuses séparées par un creux proche du plancher restent 3.
+
+    Le creux reste au-dessus du seuil CFAR (donc la clause historique le
+    voyait comme un plateau continu), mais il redescend à moins de
+    ``2 × merge_dip_db`` du seuil : c'est un vrai intervalle entre trois
+    porteuses, comme la première détection du cas réel test4.
+    """
+    print("\n=== Trois porteuses séparées par un creux bas ===")
+    df = 10.0e3
+    size = 500
+    statistic = _statistic_from_anchors(
+        size,
+        [
+            (0, -6.0),
+            (90, 9.0),
+            (170, 4.5),
+            (250, 9.5),
+            (330, 4.3),
+            (410, 9.0),
+            (499, -6.0),
+        ],
+    )
+    peaks = [90, 250, 410]
+    # Supports qui se recouvrent, comme les flancs de roll-off réels.
+    supports = [(40, 190), (180, 350), (330, 470)]
+    merged_peaks, merged_supports = _merge(
+        statistic, peaks, supports, df=df
+    )
+    ok = len(merged_peaks) == 3
+    if ok:
+        for k in range(2):
+            ok = ok and merged_supports[k][1] < merged_supports[k + 1][0]
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    pics {peaks} -> "
+        f"{merged_peaks.tolist()}, supports {merged_supports}"
+    )
+    return ok
+
+
+def check_high_valley_stays_merged() -> bool:
+    """Un plateau ondulé dont le creux reste haut au-dessus du bruit fusionne."""
+    print("\n=== Plateau ondulé à creux haut : fusion conservée ===")
+    df = 10.0e3
+    size = 300
+    statistic = _statistic_from_anchors(
+        size,
+        [(0, -6.0), (90, 20.0), (150, 14.0), (210, 19.0), (299, -6.0)],
+    )
+    peaks = [90, 210]
+    supports = [(60, 160), (140, 240)]
+    merged_peaks, merged_supports = _merge(
+        statistic, peaks, supports, df=df
+    )
+    ok = len(merged_peaks) == 1 and merged_supports == [(60, 240)]
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    pics {peaks} -> "
+        f"{merged_peaks.tolist()}, supports {merged_supports}"
+    )
+    return ok
+
+
 # ---------------------------------------------------------------------------
 # Cas d'intégration : détection complète
 # ---------------------------------------------------------------------------
@@ -298,6 +360,8 @@ def main() -> int:
         check_split_repair,
         check_neighbour_separation,
         check_disjoint_stable,
+        check_deep_notch_three_carriers,
+        check_high_valley_stays_merged,
         check_adjacent_carriers,
         check_wide_carrier,
     ]

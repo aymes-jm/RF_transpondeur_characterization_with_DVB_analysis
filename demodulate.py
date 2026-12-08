@@ -434,7 +434,7 @@ def estimate_cfo_phase(
     symbols: np.ndarray,
     symbol_rate_hz: float,
     modulation: str,
-    cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ,
+    cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ * 1e3,
 ) -> Dict[str, Any]:
     """Estime le CFO résiduel et la phase initiale par puissance M-ième.
 
@@ -680,7 +680,7 @@ def demodulate_carrier(
     outdir: str,
     sps: int = DEFAULT_SPS,
     span: int = DEFAULT_SPAN,
-    cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ,
+    cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ * 1e3,
 ) -> Dict[str, Any]:
     """Démodule une porteuse et écrit ses fichiers de symboles/bits."""
     for field in ("measured_symbol_rate_hz", "measured_rolloff", "measured_modulation"):
@@ -979,7 +979,7 @@ def demodulate_carriers(
     outdir: str,
     sps: int = DEFAULT_SPS,
     span: int = DEFAULT_SPAN,
-    cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ,
+    cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ * 1e3,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Démodule toutes les porteuses et enrichit leurs dictionnaires."""

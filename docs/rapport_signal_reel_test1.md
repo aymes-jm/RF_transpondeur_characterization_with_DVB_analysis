@@ -447,7 +447,7 @@ Effets mesurés :
 
 Limites constatées, non masquées :
 
-- **#9** : le filtre raffiné fait 1,468 MHz pour une bande occupée de 1,349 MHz (marge 8,8 %). Le roll-off reste publié à **0,15** (brut 0,132), alors que l'en-tête DVB-S2 indique QPSK 8/9 à 1 MBd et qu'un roll-off de 0,20 serait attendu. Le raffinement ne corrige donc pas le biais de roll-off dû au filtre de canal déjà identifié ; il faudra un ajustement sur une bande plus large (P8/P1).
+- **#9** : le filtre raffiné fait 1,468 MHz pour une bande occupée de 1,349 MHz (marge 8,8 %). Le roll-off brut reste 0,132 et la valeur mesurée 0,15, alors que l'en-tête DVB-S2 indique QPSK 8/9 à 1 MBd et qu'un roll-off de 0,20 serait attendu. P3 (section 11.3) publie désormais 0,20 avec un résidu de -0,068 et refuse le verrou : l'écart est signalé, pas corrigé arbitrairement.
 - **#0, #1, #8, #13** (porteuses Rayleigh) : la réduction des filtres change fortement le `Rs` de repli PSD (par exemple #1 : 1 497 → 645 kBd) et pousse `α` brut à 0,450. Les pics cyclospectraux restent à 11–14 dB de proéminence avec un résidu d'ajustement de 0,18–0,51 : ces mesures restent des artefacts de fading, pas des mesures fiables. Le changement de valeur ne doit pas être interprété comme une amélioration.
 - **#12** : filtre réduit de 282 à 272 kHz ; `Rs` et `α` restent dominés par le bruit (pic à 10,6 dB).
 
@@ -477,3 +477,124 @@ Le contrôle sur #9 (canal large) confirme l'absence de biais : Rs = 999 999,7 B
 - `test_rolloff.py` : 6 roll-offs (0,05 à 0,40), classifications QPSK/OQPSK/16APSK à 0,40 et chaîne complète **OK** ; le filtre de la porteuse unique fait 1,528 MHz pour 1,400 MHz occupés.
 - Sur `test1`, les 22 canaux sont produits et analysés sans erreur.
 - Le run de référence `runs/real_test1_full` n'est pas modifié ; le nouveau run est dans `runs/real_test1_p4p7`.
+
+---
+
+## 11. Mise en œuvre de P1, P2 et P3
+
+### 11.1 P1 — classe bruit / non modulé
+
+Chaque canal reçoit :
+
+- `ks_rayleigh` : distance KS entre l'enveloppe normalisée et une Rayleigh
+  exacte (bruit complexe gaussien) ;
+- `ring_fraction` : fraction des échantillons dans l'anneau 0,8–1,2 ;
+- `kurtosis` et `kurtosis_ci` (16 blocs indépendants) ;
+- `psd_flatness` : planarité de la PSD dans la bande.
+
+Décision (`signal_kind`) :
+
+| Condition | Classe |
+|---|---|
+| `KS < 0,03` **et** anneau ≈ 0,30 ± 0,05, sans pic cyclospectral ≥ 15 dB | `noise` |
+| `0,03 ≤ KS < 0,08`, sans pic ≥ 15 dB | `unknown` |
+| constellation rejetée (KS > 0,12) | `unknown` |
+| sinon | `carrier` |
+
+Un canal `noise` est publié avec `modulation = "?"` et
+`modulation_confidence = 0` ; un canal `unknown` voit sa confiance plafonnée
+à 0,35 et une modulation d'ordre supérieur non confirmée est remplacée par
+`"?"`.
+
+Résultat sur `test1` (run `runs/real_test1_p1p2p3`) : **#0, #1, #2, #8 et
+#13** passent de 32APSK à confiance 1,00 à `noise`, `modulation = "?"`,
+confiance 0,00 (KS Rayleigh 0,010–0,021, anneau 0,296–0,300). **#12** devient
+`unknown` (KS 0,045, pic 10,6 dB) et **#6/#20** sont rejetés par le fit de
+constellation (KS 0,276/0,345) : plus aucune modulation fantôme.
+
+### 11.2 P2 — ajustement de constellation
+
+1. **Prélèvement des symboles** : filtre adapté SRRC (16 symboles de
+   support) au roll-off mesuré, puis recherche de 16 phases de timing ;
+   l'entropie de l'histogramme de `|s|` choisit le meilleur calage. Un mode
+   supplémentaire décale Q d'un demi-symbole pour OQPSK.
+2. **Nombre d'anneaux** : mélange gaussien 1D à variance partagée, k = 1…4,
+   sélection par BIC ; les composantes séparées de moins de 1,5 σ sont
+   fusionnées et seules les composantes de poids ≥ 0,12 sont retenues.
+3. **Gabarits** : QPSK/8PSK (1 anneau), 16QAM (3 amplitudes), 16APSK
+   (1 + 2,57), 32APSK (1 + 2,84 + 5,27). La distance KS est minimisée sur
+   un facteur d'échelle 0,92–1,08 et comparée aux seuils 0,045 (bon),
+   0,085 (ambigu), 0,12 (rejet).
+4. **Fusion** : QPSK/OQPSK restent tranchés par les raies I²/Q² et p8 ;
+   les familles d'amplitude viennent du fit. Les champs `modulation_blind`,
+   `modulation_source`, `modulation_conflict`, `modulation_constellation`,
+   `modulation_constellation_ks`, `modulation_n_rings` et
+   `modulation_ring_weights` documentent la décision.
+
+Validation synthétique (`test_p1_p2_p3.py`) : les six modulations sont
+retrouvées à α = 0,20 et 0,40 pour SNR 4, 10 et 20 dB, avec KS ≤ 0,026 et
+le bon nombre d'anneaux (k = 1 pour PSK, 2 pour 16APSK, 3 pour 16QAM et
+32APSK).
+
+Sur le signal réel, le fit reste prudent à bas SNR : **#9** (KS 0,069, un
+anneau) et **#21** (KS 0,071) conservent la décision des moments avec une
+confiance dégradée à 0,40 et `modulation_conflict = true` ; **#18** est
+plafonnée à 0,35 (`unknown`). Les porteuses franches sont confirmées :
+#5/#7/#14/#15/#16 QPSK (0,009 ≤ KS ≤ 0,020), #17 OQPSK 0,85 (KS 0,023),
+#3/#10 16QAM (KS 0,032/0,036), #4 8PSK 0,87 (KS 0,045). L'en-tête DVB de
+#9 tranche finalement en QPSK 8/9 (`modulation_source = "dvb_pls"`), sans
+effacer `modulation_blind = 16QAM`.
+
+### 11.3 P3 — biais du filtre de canal sur Rs et α
+
+Le filtre de canal est un masque FFT à gain unité : il n'introduit pas de
+biais tant que la bande occupée reste sous la bande du filtre. Deux
+contre-mesures sont néanmoins publiées :
+
+1. **Contre-essai sur bande réduite** (`fit_fraction = 0,44`) :
+   `rolloff_guard_raw` et `rolloff_consistency = |α - α_garde|`. Un écart
+   > 0,05 interdit `rolloff_locked`.
+2. **Cohérence du rythme** : `symbol_rate_consistency =
+   |Rs_PSD/Rs_cyclo - 1|`, également plafonnée à 0,05.
+
+Sont levés explicitement :
+
+- `rolloff_saturated` si l'optimum tombe à moins de 0,02 d'une borne
+  (0,03 ou 0,45) ; la valeur n'est plus présentée comme mesurée ;
+- `rolloff_truncated` si `Rs(1+α)` atteint 96 % de la bande du filtre ou si
+  la bande occupée raffinée atteint 96 % du filtre.
+
+Pour DVB (`dvb_detect.py`), un en-tête valide cale α sur 0,20/0,25/0,35
+(0,35 forcé pour DVB-S) et publie `rolloff_measured`,
+`rolloff_dvb_normative`, `rolloff_dvb_residual`, `rolloff_source`, avec
+idempotence en cas de relance.
+
+Résultat sur `test1` :
+
+| # | α mesuré | α publié | Résidu | Verrou |
+|---:|---:|---:|---:|---|
+| 9 | 0,15 (brut 0,132) | **0,20** (PLS QPSK 8/9) | -0,068 | non |
+| 19 | 0,25 (brut 0,260) | **0,25** (PLS QPSK 3/4) | +0,010 | non (filtre au bord) |
+
+Le résidu de #9 reste important : la valeur normative est publiée parce que
+l'en-tête DVB la fixe, mais la mesure ne confirme pas 0,20 et le verrou est
+refusé. C'est le comportement attendu — pas de correction arbitraire du
+signal réel.
+
+Les porteuses dont l'optimum touchait 0,45 (#0, #1, #8, #10, #12, #13, #17,
+#18) sont marquées `rolloff_saturated = true` ; #10 conserve néanmoins un fit
+16QAM cohérent (KS 0,036), mais son α n'est pas verrouillé.
+
+### 11.4 Validation
+
+- `test_p1_p2_p3.py` : bruit seul, six modulations × α 0,20/0,40 × SNR
+  4/10/20 dB, rejet d'un fit incohérent, verrouillage/saturation/troncature,
+  calage DVB et idempotence — **OK**.
+- `test_rolloff.py`, `test_p4_p7.py`, `test_n_samples.py`,
+  `test_cfar_wide.py`, `test_dc_bias.py` : **OK**.
+- Chaîne réelle complète `detect → channelize → analyze → demodulate →
+  dvb_detect` : 22 porteuses analysées, DVB-S2 #9 (QPSK 8/9) et #19
+  (QPSK 3/4) détectés. Le run est dans `runs/real_test1_p1p2p3`.
+- Avec le filtre adapté SRRC et la recherche de 16 phases de P2, l'analyse
+  des 22 porteuses prend **19,3 s** (16 processus), contre 15,7 s pour
+  P4/P7 seul : le surcoût reste marginal devant les ~11 min initiales.

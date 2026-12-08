@@ -621,6 +621,33 @@ Mesure du rythme symbole (largeur à -3 dB puis cyclospectre), du roll-off
 (ajustement SRRC, plage 0,05 à 0,40) et de la modulation (moments d'ordre
 4/8, raie `4f`, comparaison des cyclospectres I/Q).
 
+Trois contrôles supplémentaires évitent de publier une mesure fausse :
+
+- **P1 — bruit / non modulé.** La distance KS à une enveloppe de Rayleigh,
+  la fraction annulaire 0,8–1,2, la kurtosis avec intervalle de confiance,
+  la planarité de la PSD et la proéminence cyclospectrale décident
+  `signal_kind = carrier | noise | unknown`. Un canal `noise` est publié
+  avec `modulation = "?"` et une confiance nulle, au lieu d'une 32APSK à
+  1,00.
+- **P2 — ajustement de constellation.** Les symboles sont filtrés par un
+  SRRC adapté puis prélevés au meilleur des 16 calages temporels (entropie
+  minimale de `|s|`, avec un mode Q décalé d'un demi-symbole pour OQPSK).
+  Un mélange gaussien 1D à variance partagée compte les anneaux (BIC), puis
+  la distance KS aux gabarits QPSK/8PSK/16QAM/16APSK/32APSK tranche la
+  famille. QPSK/OQPSK restent départagés par les raies I²/Q². En cas de
+  désaccord avec les moments, le JSON expose `modulation_blind`,
+  `modulation_source`, `modulation_conflict` et les paramètres du fit ;
+  un fit de qualité insuffisante produit `modulation = "?"`, jamais une
+  décision forcée.
+- **P3 — biais du filtre de canal.** Un contre-essai du roll-off sur une
+  bande réduite (`rolloff_guard_raw`, `rolloff_consistency`) et la
+  cohérence `Rs` cyclospectre/PSD (`symbol_rate_consistency`) déterminent
+  `rolloff_locked`. La saturation aux bornes (`rolloff_saturated`) et la
+  troncature de la transition SRRC par le filtre de canal
+  (`rolloff_truncated`) sont explicitement publiées. Pour DVB, le
+  roll-off est ramené à 0,20/0,25/0,35 (0,35 pour DVB-S) avec publication
+  du résidu (`rolloff_dvb_residual`) et de la valeur mesurée d'origine.
+
 Le coût de l'analyse est borné sans changer la mesure de `Rs`/`α` :
 
 - la FFT du cyclospectre est calculée sur un **bloc central** de
@@ -633,11 +660,15 @@ Le coût de l'analyse est borné sans changer la mesure de `Rs`/`α` :
   (`--jobs`, `0` = tous les cœurs, `1` = séquentiel).
 
 Sur la capture réelle de 93,33 Msps (22 porteuses, dont une de 17 MBd),
-l'analyse passe d'environ **11 min à 16 s** avec 16 processus.
+l'analyse passe d'environ **11 min à 19 s** avec 16 processus (P4/P7 puis
+P1/P2/P3).
 `test_p4_p7.py` vérifie le raffinement (plateau synthétique), le bornage du
 filtre au bord d'une voisine, la mesure de contamination, le recouvrement
 irréductible, la conservation de `Rs`/`α` sur bloc borné et l'égalité des
-mesures entre analyse séquentielle et parallèle.
+mesures entre analyse séquentielle et parallèle. `test_p1_p2_p3.py` couvre
+le bruit seul, les six modulations à α = 0,20/0,40 et SNR 4/10/20 dB, le
+rejet d'un fit de constellation incohérent, le verrouillage/saturation/
+troncature du roll-off et le calage DVB.
 
 ### 5. Démodulation — `demodulate.py`
 
@@ -677,7 +708,10 @@ python3 dvb_detect.py --no-dvbs
 Le script met à jour `carriers.json` de façon atomique et ajoute un bloc
 `dvb_detection` au niveau supérieur (nombre de détections, répartition
 DVB-S/S2/S2X, trames TS écrites, erreurs, disponibilité des dépendances
-DVB-S).
+DVB-S). Quand un en-tête est valide, la modulation du PLS devient la valeur
+publiée (`modulation_source = "dvb_pls"`, `modulation_blind` conservé) et
+le roll-off est calé sur 0,20/0,25/0,35 avec `rolloff_dvb_residual` ; le
+verrou de mesure reste refusé si le canal était déjà tronqué.
 
 ### 7. Synthèse — `summarize.py`
 
@@ -835,6 +869,7 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── test_cfar_wide.py             # Validation CFAR des porteuses larges
 ├── test_dc_bias.py               # Validation biais DC, SRRC et offsets DVB-S
 ├── test_p4_p7.py                 # Validation voisinage (P4) et performance (P7)
+├── test_p1_p2_p3.py              # Validation bruit, constellation, roll-off
 ├── detector.py                   # Détecteur SOF + PLS (DVB-S2/S2X)
 ├── dvb_tables.py                 # Tables ETSI EN 302 307-1/-2
 ├── simulator.py                  # Simulateur de trames DVB-S2/S2X

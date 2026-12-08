@@ -71,8 +71,14 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, uniform_filter1d
-from scipy.signal import resample, welch
+from scipy.signal import resample, upfirdn, welch
 from scipy.signal.windows import hann
+from scipy.special import ndtr
+
+try:  # filtre SRRC partagé avec le simulateur et le démodulateur
+    from transponder import srrc_taps
+except Exception:  # pragma: no cover - dépend de l'installation
+    srrc_taps = None  # type: ignore
 
 from acquisition import DEFAULT_FORMAT, read_iq_file
 
@@ -106,6 +112,37 @@ M4_8PSK_MAX = 1.36            # PSK bas, 8PSK
 M4_16APSK_MAX = 1.51          # 16APSK ≈1,43, 32APSK ≈1,57
 P8_QPSK_THRESHOLD = 0.95      # p8c à SNR ≥ 6-8 dB : QPSK ≈1,25, OQPSK ≈0,6
 ANALYSIS_SPS = 8.0
+
+# P1 : classe « bruit / non modulé ».  Pour un bruit complexe gaussien
+# normalisé, l'enveloppe suit une Rayleigh exacte (KS ≈ 0,001) et la
+# fraction annulaire 0,8–1,2 vaut ≈0,30.  Une modulation même à bas SNR
+# s'écarte de cette forme (KS ≥ 0,03 ou anneau différent).
+NOISE_KS_MAX = 0.03
+NOISE_RING_FRACTION = 0.30
+NOISE_RING_TOLERANCE = 0.05
+AMBIGUOUS_KS_MAX = 0.08
+NOISE_CYCLO_PROMINENCE_DB = 15.0   # un pic cyclospectral franc confirme un signal
+WEAK_SIGNAL_CONFIDENCE_CAP = 0.35
+
+# P2 : ajustement de constellation.  Les gabarits radiaux sont normalisés
+# à une puissance moyenne unitaire, comme les symboles analysés.
+CONSTELLATION_MAX_FIT_SYMBOLS = 20000
+CONSTELLATION_MAX_GMM_RINGS = 4
+CONSTELLATION_SIGMA_FLOOR = 0.02
+CONSTELLATION_KS_GOOD = 0.045
+CONSTELLATION_KS_AMBIGUOUS = 0.085
+CONSTELLATION_KS_REJECT = 0.120
+CONSTELLATION_MIN_RING_WEIGHT = 0.12
+CONSTELLATION_SINGLE_RING_WEIGHT = 0.20
+CONSTELLATION_TIMING_STEPS = 16
+
+# P3 : cohérence Rs / rolloff et biais du filtre de canal.  La PSD est
+# réajustée sur une bande réduite (garde de 12 %) : si le résultat change
+# de plus de 0,05, la valeur n'est pas verrouillée.
+ROLLOFF_GUARD_FRACTION = 0.44
+ROLLOFF_LOCK_TOLERANCE = 0.05
+ROLLOFF_SATURATION_EPS = 0.02
+FILTER_EDGE_TOLERANCE = 0.96
 
 # Cyclospectre : recherche autour du Rs grossier de la PSD et seuil de
 # confiance sur la proéminence du pic.
@@ -742,12 +779,18 @@ def estimate_rolloff(
     bandwidth_hz: float,
     symbol_rate_hz: float,
     center_offset_hz: float,
+    fit_fraction: float = 0.495,
 ) -> Dict[str, Any]:
     """Ajuste la forme SRRC au spectre pour estimer le rolloff.
 
     Une recherche fine donne ``rolloff_raw``.  La valeur publiée
     ``rolloff`` est arrondie au jeu du simulateur.  Le résidu et l'écart
     au second meilleur rolloff fournissent un indicateur de confiance.
+
+    ``fit_fraction`` limite la bande d'ajustement à
+    ``±fit_fraction × B``.  La valeur par défaut couvre presque tout le
+    canal ; une valeur plus petite (P3) sert de contre-essai pour détecter
+    un biais de troncature par le filtre de canal.
     """
     df = float(f[1] - f[0])
     psd_smooth = _smooth_psd(psd, df, bandwidth_hz, fraction=0.005)
@@ -755,7 +798,7 @@ def estimate_rolloff(
     n_grid = 1024
     fg = center_offset_hz + np.linspace(-bandwidth_hz / 2.0, bandwidth_hz / 2.0, n_grid)
     pg = np.interp(fg, f, psd_smooth)
-    mask = np.abs(fg - center_offset_hz) <= 0.495 * bandwidth_hz
+    mask = np.abs(fg - center_offset_hz) <= fit_fraction * bandwidth_hz
     fg_rel = fg[mask] - center_offset_hz
     pg = pg[mask]
 
@@ -770,6 +813,9 @@ def estimate_rolloff(
             "model": None,
             "grid_hz": fg_rel,
             "psd": pg,
+            "saturated": False,
+            "edge_fraction": np.nan,
+            "fit_fraction": float(fit_fraction),
         }
 
     def fit_at(alpha: float) -> Tuple[float, np.ndarray, float, float]:
@@ -804,6 +850,16 @@ def estimate_rolloff(
     # Modèle final pour la figure.
     _, model, amp, noise = fit_at(rolloff)
 
+    # P3.5 : un optimum collé à une borne n'est pas une mesure.
+    saturated = bool(
+        rolloff_raw <= ROLLOFF_MIN + ROLLOFF_SATURATION_EPS
+        or rolloff_raw >= ROLLOFF_MAX - ROLLOFF_SATURATION_EPS
+    )
+    edge_fraction = (
+        float(symbol_rate_hz * (1.0 + rolloff_raw) / bandwidth_hz)
+        if symbol_rate_hz > 0.0 and bandwidth_hz > 0.0 else float("nan")
+    )
+
     return {
         "rolloff": rolloff,
         "rolloff_raw": float(rolloff_raw),
@@ -816,6 +872,9 @@ def estimate_rolloff(
         "model_noise": noise,
         "grid_hz": fg_rel,
         "psd": pg,
+        "saturated": saturated,
+        "edge_fraction": edge_fraction,
+        "fit_fraction": float(fit_fraction),
     }
 
 
@@ -897,7 +956,498 @@ def iq_offset_ratio(
     return float(min(e0 / e_plus, e0 / e_minus))
 
 
-def classify_modulation(
+def _normalized_template(
+    radii: Sequence[float],
+    weights: Sequence[float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Normalise un gabarit radial à une puissance moyenne unitaire."""
+    radii_arr = np.asarray(radii, dtype=np.float64)
+    weights_arr = np.asarray(weights, dtype=np.float64)
+    weights_arr = weights_arr / max(float(np.sum(weights_arr)), EPS)
+    rms = float(np.sqrt(np.sum(weights_arr * radii_arr ** 2)))
+    return radii_arr / max(rms, EPS), weights_arr
+
+
+CONSTELLATION_TEMPLATES: Dict[str, Tuple[np.ndarray, np.ndarray]] = {
+    "QPSK": _normalized_template([1.0], [1.0]),
+    "8PSK": _normalized_template([1.0], [1.0]),
+    "16QAM": _normalized_template(
+        [np.sqrt(2.0), np.sqrt(10.0), np.sqrt(18.0)], [4.0, 8.0, 4.0]
+    ),
+    "16APSK": _normalized_template([1.0, 2.57], [4.0, 12.0]),
+    "32APSK": _normalized_template([1.0, 2.84, 5.27], [4.0, 12.0, 16.0]),
+}
+
+
+def _shared_gmm_1d(
+    x: np.ndarray,
+    n_components: int,
+    iterations: int = 80,
+) -> Dict[str, Any]:
+    """Mélange gaussien 1D à variance partagée, pour compter les anneaux.
+
+    Une variance commune évite qu'un anneau unique soit artificiellement
+    scindé en deux composantes de largeur quasi nulle à haut SNR.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n = int(x.size)
+    k = int(max(1, n_components))
+    if n < 16:
+        return {
+            "weights": np.ones(k) / k,
+            "means": np.full(k, float(np.mean(x)) if n else 0.0),
+            "sigma": 1.0,
+            "loglik": -np.inf,
+        }
+
+    means = np.quantile(x, (np.arange(k) + 0.5) / k)
+    weights = np.full(k, 1.0 / k)
+    variance = max(float(np.var(x)), CONSTELLATION_SIGMA_FLOOR ** 2)
+    prev = -np.inf
+
+    for _ in range(iterations):
+        log_comp = (
+            np.log(np.maximum(weights, EPS))[None, :]
+            - 0.5 * (x[:, None] - means[None, :]) ** 2 / variance
+            - 0.5 * np.log(variance)
+        )
+        shift = np.max(log_comp, axis=1, keepdims=True)
+        log_sum = shift + np.log(
+            np.sum(np.exp(log_comp - shift), axis=1, keepdims=True)
+        )
+        resp = np.exp(log_comp - log_sum)
+        nk = np.sum(resp, axis=0) + EPS
+        weights = nk / n
+        means = np.sum(resp * x[:, None], axis=0) / nk
+        variance = max(
+            float(np.sum(resp * (x[:, None] - means[None, :]) ** 2) / n),
+            CONSTELLATION_SIGMA_FLOOR ** 2,
+        )
+        loglik = float(np.sum(log_sum))
+        if abs(loglik - prev) < 1e-7 * n:
+            break
+        prev = loglik
+
+    order = np.argsort(means)
+    return {
+        "weights": weights[order],
+        "means": means[order],
+        "sigma": float(np.sqrt(variance)),
+        "loglik": loglik,
+    }
+
+
+def _merge_close_rings(
+    means: np.ndarray,
+    weights: np.ndarray,
+    sigma: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fusionne les composantes séparées de moins de 1,5 sigma."""
+    if means.size == 0:
+        return means, weights
+    merged_m = [float(means[0])]
+    merged_w = [float(weights[0])]
+    for mu, w in zip(means[1:], weights[1:]):
+        if abs(float(mu) - merged_m[-1]) <= 1.5 * max(sigma, EPS):
+            total = merged_w[-1] + float(w)
+            merged_m[-1] = (
+                merged_m[-1] * merged_w[-1] + float(mu) * float(w)
+            ) / max(total, EPS)
+            merged_w[-1] = total
+        else:
+            merged_m.append(float(mu))
+            merged_w.append(float(w))
+    return np.asarray(merged_m), np.asarray(merged_w)
+
+
+def _radial_template_ks(
+    r: np.ndarray,
+    radii: np.ndarray,
+    weights: np.ndarray,
+    sigma: float,
+) -> float:
+    """Distance KS entre la CDF radiale observée et un gabarit gaussien.
+
+    Un facteur d'échelle (0,92–1,08) absorbe la normalisation résiduelle
+    des symboles.  Plus la distance est faible, meilleur est l'accord.
+    """
+    if r.size < 64:
+        return float("nan")
+    rs = np.sort(r)
+    n = int(rs.size)
+    empirical = np.arange(1, n + 1) / n
+    best = 1.0
+    for scale in np.linspace(0.92, 1.08, 17):
+        cdf = np.sum(
+            weights[None, :]
+            * ndtr((rs[:, None] - scale * radii[None, :]) / max(sigma, EPS)),
+            axis=1,
+        )
+        d_plus = float(np.max(empirical - cdf))
+        d_minus = float(np.max(cdf - (empirical - 1.0 / n)))
+        best = min(best, max(d_plus, d_minus))
+    return best
+
+
+def constellation_symbols(
+    y_up: np.ndarray,
+    fs_up: float,
+    symbol_rate_hz: float,
+    rolloff: float,
+) -> Optional[Dict[str, Any]]:
+    """Filtre adapté SRRC puis prélève les symboles au meilleur calage.
+
+    Le calage temporel est choisi en minimisant l'entropie de l'histogramme
+    de ``|s|`` : un mauvais calage étale les anneaux et augmente
+    l'entropie.  Cette recherche est indépendante du CFO (le module radial
+    y est insensible).
+    """
+    if srrc_taps is None or symbol_rate_hz <= 0.0 or fs_up <= 0.0:
+        return None
+    n = int(y_up.size)
+    if n < 256:
+        return None
+    sps = int(round(fs_up / symbol_rate_hz))
+    if sps < 2 or sps > 32:
+        return None
+    alpha = float(np.clip(rolloff, 0.0, 1.0))
+
+    try:
+        taps = srrc_taps(sps, 16, alpha)
+        z = upfirdn(taps, y_up)
+        delay = (len(taps) - 1) // 2
+        z = z[delay:delay + n]
+    except Exception:
+        return None
+    if z.size < 256:
+        return None
+
+    period = 1.0 / symbol_rate_hz
+    grid = np.arange(z.size, dtype=np.float64)
+    best: Optional[Tuple[float, np.ndarray, float, str]] = None
+    for frac in np.linspace(
+        0.0, 1.0, CONSTELLATION_TIMING_STEPS, endpoint=False
+    ):
+        tau = float(frac) * period
+        n_symbols = int(np.floor((z.size / fs_up - tau) / period)) - 1
+        if n_symbols < 64:
+            continue
+        k = np.arange(n_symbols, dtype=np.float64)
+        pos = (tau + k * period) * fs_up
+        # Deux modes de prélèvement : I/Q au même instant (QPSK, QAM,
+        # APSK) et Q décalé d'un demi-symbole (OQPSK).  Le mode qui
+        # maximise la structure radiale (entropie minimale) est retenu.
+        for mode, pos_q in (
+            ("aligned", pos),
+            ("offset_q", pos + 0.5 * period * fs_up),
+        ):
+            valid = (
+                (pos >= 0.0) & (pos < z.size - 1)
+                & (pos_q >= 0.0) & (pos_q < z.size - 1)
+            )
+            p_i = pos[valid]
+            p_q = pos_q[valid]
+            if p_i.size < 64:
+                continue
+            symbols = (
+                np.interp(p_i, grid, z.real)
+                + 1j * np.interp(p_q, grid, z.imag)
+            )
+            r = np.abs(symbols)
+            r = r / max(float(np.sqrt(np.mean(r ** 2))), EPS)
+            hist, _ = np.histogram(r, bins=np.linspace(0.0, 3.0, 90))
+            p = hist.astype(np.float64) / max(float(np.sum(hist)), EPS)
+            p = p[p > 0.0]
+            entropy = float(-np.sum(p * np.log(p)))
+            if best is None or entropy < best[0]:
+                best = (entropy, symbols, float(frac), mode)
+
+    if best is None:
+        return None
+    return {
+        "symbols": best[1],
+        "timing_fraction": best[2],
+        "sampling": best[3],
+        "entropy": best[0],
+    }
+
+
+def estimate_constellation(
+    y_up: np.ndarray,
+    fs_up: float,
+    symbol_rate_hz: float,
+    rolloff: float,
+) -> Dict[str, Any]:
+    """P2 : ajuste les gabarits de constellation au module des symboles.
+
+    Le nombre d'anneaux est estimé par un mélange gaussien 1D (BIC), puis
+    chaque gabarit (QPSK/8PSK, 16QAM, 16APSK, 32APSK) est comparé à la
+    distribution radiale par une distance KS.  QPSK et 8PSK partagent la
+    même distribution radiale : leur ordre est tranché par les moments et
+    les raies, pas ici.
+    """
+    unavailable = {
+        "available": False,
+        "model": None,
+        "best_ks": float("nan"),
+        "second_model": None,
+        "second_ks": float("nan"),
+        "n_rings": 0,
+        "ring_means": [],
+        "ring_weights": [],
+        "sigma": float("nan"),
+        "single_ring": False,
+        "secondary_weight": float("nan"),
+        "n_symbols": 0,
+        "timing_fraction": float("nan"),
+        "sampling": None,
+        "ks_scores": {},
+    }
+    extracted = constellation_symbols(
+        y_up, fs_up, symbol_rate_hz, rolloff
+    )
+    if extracted is None:
+        return unavailable
+
+    symbols = extracted["symbols"]
+    n_symbols = int(symbols.size)
+    if n_symbols < 256:
+        return unavailable
+
+    r = np.abs(symbols)
+    r = r / max(float(np.sqrt(np.mean(r ** 2))), EPS)
+
+    # Sous-échantillonnage déterministe pour borner le coût de l'ajustement.
+    stride = max(1, int(np.ceil(r.size / CONSTELLATION_MAX_FIT_SYMBOLS)))
+    r_fit = r[::stride]
+    if r_fit.size < 128:
+        return unavailable
+
+    # Nombre d'anneaux par BIC (variance partagée : 2k paramètres).
+    candidates = []
+    for k in range(1, CONSTELLATION_MAX_GMM_RINGS + 1):
+        fit = _shared_gmm_1d(r_fit, k)
+        bic = -2.0 * float(fit["loglik"]) + 2.0 * k * np.log(r_fit.size)
+        candidates.append((bic, k, fit))
+    candidates.sort(key=lambda item: item[0])
+    _, n_rings, ring_fit = candidates[0]
+    means, weights = _merge_close_rings(
+        np.asarray(ring_fit["means"]),
+        np.asarray(ring_fit["weights"]),
+        float(ring_fit["sigma"]),
+    )
+    significant = weights >= CONSTELLATION_MIN_RING_WEIGHT
+    n_significant = int(np.sum(significant))
+    sigma = float(ring_fit["sigma"])
+
+    ks_scores: Dict[str, float] = {}
+    for name, (radii, template_weights) in CONSTELLATION_TEMPLATES.items():
+        ks_scores[name] = _radial_template_ks(
+            r_fit, radii, template_weights, sigma
+        )
+    ordered = sorted(
+        ((name, value) for name, value in ks_scores.items()
+         if np.isfinite(value)),
+        key=lambda item: item[1],
+    )
+    if not ordered:
+        unavailable["n_rings"] = n_significant
+        return unavailable
+
+    best_model, best_ks = ordered[0]
+    second_model, second_ks = (
+        ordered[1] if len(ordered) > 1 else (None, float("nan"))
+    )
+    max_weight = float(np.max(weights)) if weights.size else 0.0
+    secondary_weight = float(max(0.0, 1.0 - max_weight))
+    single_ring = bool(
+        n_significant <= 1
+        or secondary_weight < CONSTELLATION_SINGLE_RING_WEIGHT
+    )
+
+    return {
+        "available": True,
+        "model": best_model,
+        "best_ks": float(best_ks),
+        "second_model": second_model,
+        "second_ks": float(second_ks),
+        "n_rings": int(n_significant),
+        "ring_means": [float(v) for v in means],
+        "ring_weights": [float(v) for v in weights],
+        "sigma": sigma,
+        "single_ring": single_ring,
+        "secondary_weight": secondary_weight,
+        "n_symbols": n_symbols,
+        "timing_fraction": extracted["timing_fraction"],
+        "sampling": extracted.get("sampling"),
+        "ks_scores": {k: float(v) for k, v in ks_scores.items()},
+    }
+
+
+def signal_quality_features(
+    y: np.ndarray,
+    f: np.ndarray,
+    psd: np.ndarray,
+    bandwidth_hz: float,
+    max_samples: int = 200000,
+) -> Dict[str, float]:
+    """P1 : indicateurs de « modulabilité » d'un canal.
+
+    - distance KS à une enveloppe de Rayleigh (bruit complexe gaussien) ;
+    - kurtosis de l'enveloppe et intervalle de confiance par blocs ;
+    - fraction annulaire 0,8–1,2 ;
+    - planarité spectrale (entropie de Wiener de la PSD en bande).
+    """
+    y = np.asarray(y)
+    if y.size > max_samples:
+        start = (y.size - max_samples) // 2
+        y = y[start:start + max_samples]
+    r = np.abs(y).astype(np.float64)
+    power = float(np.mean(r ** 2)) + EPS
+    r = r / np.sqrt(power)
+    n = int(r.size)
+
+    rs = np.sort(r)
+    rayleigh_cdf = 1.0 - np.exp(-rs ** 2)
+    empirical = np.arange(1, n + 1) / n
+    ks_rayleigh = float(max(
+        np.max(empirical - rayleigh_cdf),
+        np.max(rayleigh_cdf - (empirical - 1.0 / n)),
+    ))
+
+    ring_fraction = float(np.mean((r >= 0.8) & (r <= 1.2)))
+    kurtosis = float(np.mean(r ** 4))
+    n_blocks = 16
+    if n >= 16 * n_blocks:
+        blocks = np.array_split(r, n_blocks)
+        block_kurt = np.asarray([np.mean(b ** 4) for b in blocks])
+        kurtosis_ci = float(
+            1.96 * np.std(block_kurt, ddof=1) / np.sqrt(n_blocks)
+        )
+    else:
+        kurtosis_ci = float("nan")
+
+    in_band = np.abs(f) <= bandwidth_hz / 2.0
+    if np.any(in_band):
+        p = psd[in_band].astype(np.float64)
+        p = np.maximum(p, EPS)
+        flatness = float(
+            np.exp(np.mean(np.log(p))) / max(float(np.mean(p)), EPS)
+        )
+    else:
+        flatness = float("nan")
+
+    return {
+        "ks_rayleigh": ks_rayleigh,
+        "ring_fraction": ring_fraction,
+        "kurtosis": kurtosis,
+        "kurtosis_ci": kurtosis_ci,
+        "psd_flatness": flatness,
+    }
+
+
+def _signal_kind(
+    quality: Dict[str, float],
+    cyclo_prominence_db: float,
+    constellation: Dict[str, Any],
+) -> str:
+    """Décide ``carrier`` / ``noise`` / ``unknown`` (P1)."""
+    ks = float(quality.get("ks_rayleigh", np.nan))
+    ring = float(quality.get("ring_fraction", np.nan))
+    prom = float(cyclo_prominence_db) if cyclo_prominence_db is not None else np.nan
+
+    noise_like = (
+        np.isfinite(ks)
+        and np.isfinite(ring)
+        and ks < NOISE_KS_MAX
+        and abs(ring - NOISE_RING_FRACTION) < NOISE_RING_TOLERANCE
+    )
+    if noise_like and not (np.isfinite(prom) and prom >= NOISE_CYCLO_PROMINENCE_DB):
+        return "noise"
+    if (
+        np.isfinite(ks)
+        and ks < AMBIGUOUS_KS_MAX
+        and not (np.isfinite(prom) and prom >= NOISE_CYCLO_PROMINENCE_DB)
+    ):
+        return "unknown"
+    if (
+        constellation.get("available")
+        and np.isfinite(constellation.get("best_ks", np.nan))
+        and float(constellation["best_ks"]) > CONSTELLATION_KS_REJECT
+    ):
+        return "unknown"
+    return "carrier"
+
+
+def _classify_psk_order(
+    p8_corrected: float,
+    offset_ratio: Optional[float],
+    rolloff_raw: float,
+    snr_db: float,
+    rail_prominence_db: Optional[float],
+) -> Dict[str, Any]:
+    """Départage QPSK et OQPSK par les raies I²/Q² et l'énergie à T/2."""
+    alpha = float(np.clip(rolloff_raw, ROLLOFFS[0], ROLLOFFS[-1]))
+    # Seuil du rapport d'énergie I/Q, dépendant du rolloff.
+    offset_threshold = 0.88 + 0.80 * alpha
+    if offset_ratio is not None and np.isfinite(offset_ratio):
+        offset_score = (float(offset_ratio) - offset_threshold) / 0.15
+    else:
+        offset_score = 0.0
+
+    # La raie d'ordre 8 est exploitable à partir de ~6 dB.
+    if snr_db is not None and np.isfinite(snr_db) and snr_db >= 6.0:
+        p8_score = (float(p8_corrected) - P8_QPSK_THRESHOLD) / 0.25
+        w_p8 = float(np.clip((snr_db - 4.0) / 6.0, 0.0, 1.0))
+    else:
+        p8_score = np.nan
+        w_p8 = 0.0
+
+    # Critère principal : les raies I²/Q² sont fortes pour OQPSK et
+    # presque annulées dans |y|², alors que c'est l'inverse pour QPSK.
+    rail_score = np.nan
+    if rail_prominence_db is not None and np.isfinite(rail_prominence_db):
+        # Score orienté comme les autres : positif -> QPSK,
+        # négatif -> OQPSK.
+        rail_score = -(float(rail_prominence_db) - 1.0) / 2.0
+
+    if (
+        np.isfinite(rail_score)
+        and abs(float(rail_prominence_db) - 1.0) > 1.5
+    ):
+        score = rail_score + 0.25 * offset_score
+        if np.isfinite(p8_score):
+            score += 0.25 * p8_score
+        decision = (
+            "p4 élevé ; QPSK/OQPSK via raies I²/Q² vs enveloppe "
+            "(p8 et énergie I/Q en appui)"
+        )
+    elif np.isfinite(p8_score):
+        score = w_p8 * p8_score + (1.0 - w_p8) * offset_score
+        decision = (
+            "p4 élevé ; raie I²/Q² ambiguë ; QPSK/OQPSK via p8 "
+            "et énergie I/Q à T/2"
+        )
+    else:
+        score = offset_score
+        decision = "p4 élevé ; QPSK/OQPSK via énergie I/Q à T/2"
+
+    modulation = "QPSK" if score >= 0.0 else "OQPSK"
+    margin = float(abs(score))
+    confidence = float(np.clip(margin / 1.5, 0.0, 1.0))
+    return {
+        "modulation": modulation,
+        "confidence": confidence,
+        "margin": margin,
+        "decision": decision,
+        "p8_score": p8_score,
+        "offset_score": offset_score,
+        "rail_score": rail_score,
+        "rail_prominence_db": rail_prominence_db,
+    }
+
+
+def _classify_modulation_moments(
     m4_corrected: float,
     p4_corrected: float,
     p8_corrected: float,
@@ -906,7 +1456,7 @@ def classify_modulation(
     snr_db: float,
     rail_prominence_db: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Classe parmi QPSK, OQPSK, 8PSK, 16QAM, 16APSK et 32APSK.
+    """Classification historique par moments ``m4``/``p4``/``p8``.
 
     La classification est hiérarchique :
 
@@ -950,64 +1500,13 @@ def classify_modulation(
                 "offset_score": np.nan,
             }
 
-        alpha = float(np.clip(rolloff_raw, ROLLOFFS[0], ROLLOFFS[-1]))
-        # Seuil du rapport d'énergie I/Q, dépendant du rolloff.
-        offset_threshold = 0.88 + 0.80 * alpha
-        if offset_ratio is not None and np.isfinite(offset_ratio):
-            offset_score = (float(offset_ratio) - offset_threshold) / 0.15
-        else:
-            offset_score = 0.0
-
-        # La raie d'ordre 8 est exploitable à partir de ~6 dB.
-        if snr_db is not None and np.isfinite(snr_db) and snr_db >= 6.0:
-            p8_score = (float(p8_corrected) - P8_QPSK_THRESHOLD) / 0.25
-            w_p8 = float(np.clip((snr_db - 4.0) / 6.0, 0.0, 1.0))
-        else:
-            p8_score = np.nan
-            w_p8 = 0.0
-
-        # Critère principal : les raies I²/Q² sont fortes pour OQPSK et
-        # presque annulées dans |y|², alors que c'est l'inverse pour QPSK.
-        rail_score = np.nan
-        if rail_prominence_db is not None and np.isfinite(rail_prominence_db):
-            # Score orienté comme les autres : positif -> QPSK,
-            # négatif -> OQPSK.
-            rail_score = -(float(rail_prominence_db) - 1.0) / 2.0
-
-        if (
-            np.isfinite(rail_score)
-            and abs(float(rail_prominence_db) - 1.0) > 1.5
-        ):
-            score = rail_score + 0.25 * offset_score
-            if np.isfinite(p8_score):
-                score += 0.25 * p8_score
-            decision = (
-                "p4 élevé ; QPSK/OQPSK via raies I²/Q² vs enveloppe "
-                "(p8 et énergie I/Q en appui)"
-            )
-        elif np.isfinite(p8_score):
-            score = w_p8 * p8_score + (1.0 - w_p8) * offset_score
-            decision = (
-                "p4 élevé ; raie I²/Q² ambiguë ; QPSK/OQPSK via p8 "
-                "et énergie I/Q à T/2"
-            )
-        else:
-            score = offset_score
-            decision = "p4 élevé ; QPSK/OQPSK via énergie I/Q à T/2"
-
-        modulation = "QPSK" if score >= 0.0 else "OQPSK"
-        margin = float(abs(score))
-        confidence = float(np.clip(margin / 1.5, 0.0, 1.0))
-        return {
-            "modulation": modulation,
-            "confidence": confidence,
-            "margin": margin,
-            "decision": decision,
-            "p8_score": p8_score,
-            "offset_score": offset_score,
-            "rail_score": rail_score,
-            "rail_prominence_db": rail_prominence_db,
-        }
+        return _classify_psk_order(
+            p8_corrected=p8_corrected,
+            offset_ratio=offset_ratio,
+            rolloff_raw=rolloff_raw,
+            snr_db=snr_db,
+            rail_prominence_db=rail_prominence_db,
+        )
 
     ####################################################################
     # Famille sans raie d'ordre 4 : 8PSK / 16APSK / 32APSK
@@ -1036,6 +1535,208 @@ def classify_modulation(
         "p8_score": np.nan,
         "offset_score": np.nan,
     }
+
+
+def classify_modulation(
+    m4_corrected: float,
+    p4_corrected: float,
+    p8_corrected: float,
+    offset_ratio: Optional[float],
+    rolloff_raw: float,
+    snr_db: float,
+    rail_prominence_db: Optional[float] = None,
+    constellation: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Classe la modulation en fusionnant moments et constellation (P2).
+
+    Les moments ``m4/p4/p8`` et les raies I²/Q² restent le juge de l'ordre
+    PSK (QPSK vs OQPSK vs 8PSK).  L'ajustement radial tranche les familles
+    d'amplitude (16QAM, 16APSK, 32APSK) et peut corriger un ``m4`` biaisé
+    par un anneau secondaire ou du bruit.  La décision finale conserve la
+    trace du classifieur aveugle et un drapeau de désaccord.
+    """
+    legacy = _classify_modulation_moments(
+        m4_corrected=m4_corrected,
+        p4_corrected=p4_corrected,
+        p8_corrected=p8_corrected,
+        offset_ratio=offset_ratio,
+        rolloff_raw=rolloff_raw,
+        snr_db=snr_db,
+        rail_prominence_db=rail_prominence_db,
+    )
+    result = dict(legacy)
+    result.setdefault("rail_score", np.nan)
+    result["modulation_blind_moments"] = legacy["modulation"]
+    result["modulation_source"] = "moments"
+    result["modulation_constellation"] = None
+    result["modulation_constellation_ks"] = np.nan
+    result["modulation_n_rings"] = np.nan
+    result["modulation_ring_weights"] = []
+    result["modulation_conflict"] = False
+
+    if constellation is None or not constellation.get("available"):
+        return result
+
+    best = constellation.get("model")
+    best_ks = float(constellation.get("best_ks", np.nan))
+    single_ring = bool(constellation.get("single_ring", False))
+    result["modulation_constellation"] = best
+    result["modulation_constellation_ks"] = best_ks
+    result["modulation_n_rings"] = int(constellation.get("n_rings", 0))
+    result["modulation_ring_weights"] = list(
+        constellation.get("ring_weights", [])
+    )
+
+    if not np.isfinite(best_ks) or best_ks > CONSTELLATION_KS_REJECT:
+        # Aucun gabarit ne décrit correctement les symboles : ne pas
+        # inventer une modulation.  Le signal reste signalé comme
+        # « unknown » par P1.
+        result.update({
+            "modulation": "?",
+            "confidence": 0.0,
+            "margin": 0.0,
+            "decision": (
+                f"constellation rejetée (KS={best_ks:.3f} > "
+                f"{CONSTELLATION_KS_REJECT:.3f})"
+            ),
+            "modulation_source": "rejected",
+        })
+        return result
+
+    # Confiance intrinsèque du meilleur gabarit : 1 à KS ≤ 0,03, 0 à 0,09.
+    ks_confidence = float(np.clip(
+        (CONSTELLATION_KS_AMBIGUOUS - best_ks)
+        / (CONSTELLATION_KS_AMBIGUOUS - 0.03),
+        0.0, 1.0,
+    ))
+
+    if best in ("QPSK", "8PSK"):
+        # La distribution radiale ne sépare pas QPSK et 8PSK : elle
+        # confirme seulement l'anneau unique.  L'ordre PSK est tranché
+        # par p4 et les raies.
+        legacy_is_high_order = legacy["modulation"] in (
+            "16QAM", "16APSK", "32APSK"
+        )
+        if (
+            (not single_ring or best_ks > CONSTELLATION_KS_GOOD)
+            and legacy_is_high_order
+        ):
+            # Un seul anneau mal affirmé ne suffit pas à casser un
+            # classement d'ordre supérieur : on conserve la trace du
+            # désaccord sans publier une fausse PSK.
+            result.update({
+                "confidence": min(float(legacy["confidence"]), 0.40),
+                "decision": (
+                    legacy["decision"]
+                    + f" ; constellation PSK ambiguë (KS={best_ks:.3f})"
+                ),
+                "modulation_conflict": True,
+            })
+            return result
+
+        if not single_ring and best_ks > CONSTELLATION_KS_GOOD:
+            result.update({
+                "confidence": min(float(legacy["confidence"]), 0.40),
+                "decision": legacy["decision"] + " ; constellation ambiguë",
+                "modulation_conflict": True,
+            })
+            return result
+
+        if p4_corrected > P4_LIKE_THRESHOLD:
+            psk = _classify_psk_order(
+                p8_corrected=p8_corrected,
+                offset_ratio=offset_ratio,
+                rolloff_raw=rolloff_raw,
+                snr_db=snr_db,
+                rail_prominence_db=rail_prominence_db,
+            )
+        else:
+            margin = float(M4_8PSK_MAX - m4_corrected)
+            psk = {
+                "modulation": "8PSK",
+                "confidence": float(np.clip(margin / 0.08, 0.0, 1.0)),
+                "margin": margin,
+                "decision": "anneau unique ; p4 faible -> 8PSK",
+                "p8_score": np.nan,
+                "offset_score": np.nan,
+                "rail_score": np.nan,
+            }
+
+        conflict = legacy["modulation"] not in (
+            psk["modulation"], "QPSK", "OQPSK", "8PSK"
+        ) and legacy["modulation"] != "?"
+        result.update(psk)
+        result["modulation_source"] = "constellation+psk"
+        result["modulation_conflict"] = bool(conflict)
+        result["confidence"] = float(np.clip(
+            0.35 + 0.65 * ks_confidence, 0.0, 0.85
+        )) if conflict else float(np.clip(
+            0.5 * ks_confidence + 0.5 * psk["confidence"], 0.0, 1.0
+        ))
+        result["decision"] = psk["decision"] + (
+            " ; anneau unique confirmé par constellation"
+        )
+        return result
+
+    # Familles d'amplitude : 16QAM / 16APSK / 32APSK.
+    if best_ks <= CONSTELLATION_KS_GOOD:
+        result.update({
+            "modulation": best,
+            "confidence": float(np.clip(
+                ks_confidence * (
+                    0.70 + 0.30 * float(legacy["confidence"])
+                    if legacy["modulation"] == best
+                    else 0.60
+                ),
+                0.0, 1.0,
+            )),
+            "margin": float(
+                constellation.get("second_ks", np.nan) - best_ks
+            ),
+            "decision": (
+                f"constellation {best} (KS={best_ks:.3f}, "
+                f"{int(constellation.get('n_rings', 0))} anneaux)"
+            ),
+            "modulation_source": "constellation",
+            "modulation_conflict": bool(
+                legacy["modulation"] not in (best, "?")
+            ),
+        })
+        return result
+
+    if best_ks <= CONSTELLATION_KS_AMBIGUOUS:
+        if legacy["modulation"] == best:
+            result.update({
+                "confidence": float(np.clip(
+                    0.5 * ks_confidence + 0.5 * float(legacy["confidence"]),
+                    0.0, 0.60,
+                )),
+                "decision": (
+                    legacy["decision"]
+                    + f" ; constellation {best} concordante "
+                    f"(KS={best_ks:.3f})"
+                ),
+                "modulation_source": "constellation+moments",
+            })
+        else:
+            result.update({
+                "confidence": min(float(legacy["confidence"]), 0.40),
+                "decision": (
+                    legacy["decision"]
+                    + f" ; constellation ambiguë {best} "
+                    f"(KS={best_ks:.3f})"
+                ),
+                "modulation_conflict": True,
+            })
+        return result
+
+    result.update({
+        "confidence": min(float(legacy["confidence"]), 0.35),
+        "decision": legacy["decision"] + " ; constellation peu fiable",
+        "modulation_source": "moments_fallback",
+        "modulation_conflict": True,
+    })
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1161,6 +1862,73 @@ def analyze_carrier(
         center_offset_hz=center_offset,
     )
 
+    # P3 : contre-essai sur une bande réduite (garde de 12 %).  Un écart
+    # notable révèle un biais de bord du filtre de canal ; la valeur n'est
+    # alors pas verrouillée.  Le filtre de canal est un masque FFT
+    # (brick-wall) : sa réponse vaut 1 dans la bande passante, mais ses
+    # bords tronquent la transition SRRC si la porteuse occupe tout le
+    # canal.  On ne « corrige » pas artificiellement la PSD : on signale
+    # l'incertitude.
+    ro_guard = estimate_rolloff(
+        f=f,
+        psd=psd,
+        bandwidth_hz=bandwidth,
+        symbol_rate_hz=symbol_rate,
+        center_offset_hz=center_offset,
+        fit_fraction=ROLLOFF_GUARD_FRACTION,
+    )
+    if ro_guard.get("success") and ro.get("success"):
+        rolloff_consistency = float(
+            abs(ro["rolloff_raw"] - ro_guard["rolloff_raw"])
+        )
+    else:
+        rolloff_consistency = float("nan")
+
+    symbol_rate_consistency = (
+        float(abs(psd_symbol_rate / symbol_rate - 1.0))
+        if symbol_rate > 0.0 else float("nan")
+    )
+
+    filter_bw = carrier.get("channel_filter_bandwidth_hz")
+    filter_bw = float(filter_bw) if filter_bw else float(bandwidth)
+    support_width = carrier.get("bandwidth_refined_hz") if (
+        carrier.get("bandwidth_refined_used")
+        and carrier.get("bandwidth_refined_hz")
+    ) else None
+    if support_width is None:
+        occupied = carrier.get("occupied_band_hz")
+        if isinstance(occupied, (list, tuple)) and len(occupied) >= 2:
+            support_width = abs(float(occupied[-1]) - float(occupied[0]))
+        elif isinstance(occupied, (int, float)):
+            support_width = abs(float(occupied))
+    # Sans bande occupée ni support raffiné (canal fourni à la main,
+    # simulations), il n'existe aucune preuve de troncature : on ne
+    # fabrique pas un support égal à la bande d'analyse.
+    edge_fraction = float(ro.get("edge_fraction", np.nan))
+    rolloff_truncated = bool(
+        np.isfinite(edge_fraction)
+        and edge_fraction > FILTER_EDGE_TOLERANCE
+    )
+    support_truncated = bool(
+        support_width is not None
+        and filter_bw > 0.0
+        and float(support_width) / filter_bw > FILTER_EDGE_TOLERANCE
+    )
+    rolloff_locked = bool(
+        ro.get("success")
+        and not ro.get("saturated")
+        and not rolloff_truncated
+        and not support_truncated
+        and (
+            not np.isfinite(rolloff_consistency)
+            or rolloff_consistency <= ROLLOFF_LOCK_TOLERANCE
+        )
+        and (
+            not np.isfinite(symbol_rate_consistency)
+            or symbol_rate_consistency <= ROLLOFF_LOCK_TOLERANCE
+        )
+    )
+
     # SNR utilisé pour corriger le moment d'ordre 4 et les raies.
     if snr_db is None:
         flat = sr.get("flat_psd", np.max(psd))
@@ -1190,6 +1958,20 @@ def analyze_carrier(
     else:
         y_up = resample(y_feat, n_up)
         fs_up = fs * n_up / y_feat.size
+
+    # P1 : indicateurs de bruit / non modulé, calculés sur le bloc borné
+    # (le canal complet n'apporte rien et coûte cher).
+    quality = signal_quality_features(
+        y_feat, f, psd, bandwidth,
+    )
+
+    # P2 : ajustement radial sur les symboles filtrés (SRRC) et calés.
+    constellation = estimate_constellation(
+        y_up,
+        fs_up,
+        symbol_rate,
+        ro["rolloff_raw"],
+    )
 
     feats = modulation_features(y_up)
     m4 = float(feats["m4"])
@@ -1223,7 +2005,52 @@ def analyze_carrier(
         rolloff_raw=ro["rolloff_raw"],
         snr_db=float(snr_db),
         rail_prominence_db=rail_prominence_db,
+        constellation=constellation,
     )
+
+    # P1 : décision « porteuse / bruit / inconnu ».  Une porteuse de bruit
+    # Rayleigh ne doit pas être publiée comme une 32APSK à confiance 1,00.
+    cyclo_prom_for_kind = (
+        float(cyclo["prominence_db"]) if cyclo.get("success") else float("nan")
+    )
+    signal_kind = _signal_kind(
+        quality, cyclo_prom_for_kind, constellation
+    )
+    if signal_kind == "noise":
+        mod.update({
+            "modulation": "?",
+            "confidence": 0.0,
+            "decision": (
+                "bruit / non modulé : "
+                f"KS={quality['ks_rayleigh']:.3f}, "
+                f"anneau={quality['ring_fraction']:.3f}, "
+                f"pic cyclospectral={cyclo_prom_for_kind:.1f} dB"
+            ),
+            "modulation_source": "noise_rejected",
+        })
+    elif signal_kind == "unknown":
+        mod["confidence"] = min(
+            float(mod["confidence"]), WEAK_SIGNAL_CONFIDENCE_CAP
+        )
+        if (
+            mod.get("modulation") in ("16APSK", "32APSK")
+            and float(mod.get("confidence", 0.0)) < 0.5
+        ):
+            mod.update({
+                "modulation": "?",
+                "confidence": 0.0,
+                "decision": (
+                    "signal ambigu (P1) ; ordre supérieur non confirmé "
+                    f"(KS constellation={mod.get('modulation_constellation_ks', np.nan):.3f})"
+                ),
+                "modulation_source": "weak_signal",
+            })
+        elif mod.get("modulation_source") not in (
+            "rejected", "noise_rejected"
+        ):
+            mod["decision"] = str(mod.get("decision", "")) + (
+                " ; signal ambigu (P1)"
+            )
 
     flat = sr.get("flat_psd", np.nan)
     snr_psd_db = (
@@ -1279,6 +2106,47 @@ def analyze_carrier(
         "rolloff_raw": ro["rolloff_raw"],
         "modulation": mod["modulation"],
         "modulation_confidence": mod["confidence"],
+        "signal_kind": signal_kind,
+        "modulation_source": mod.get("modulation_source", "moments"),
+        "modulation_blind": mod["modulation"],
+        "modulation_legacy": mod.get("modulation_blind_moments"),
+        "modulation_conflict": bool(mod.get("modulation_conflict", False)),
+        "modulation_constellation": mod.get("modulation_constellation"),
+        "modulation_constellation_ks": mod.get(
+            "modulation_constellation_ks", np.nan
+        ),
+        "modulation_n_rings": mod.get("modulation_n_rings", np.nan),
+        "modulation_ring_means": list(
+            constellation.get("ring_means", [])
+        ) if constellation.get("available") else [],
+        "modulation_ring_weights": list(
+            constellation.get("ring_weights", [])
+        ) if constellation.get("available") else [],
+        "modulation_timing_fraction": constellation.get(
+            "timing_fraction", np.nan
+        ),
+        "modulation_sampling": constellation.get("sampling"),
+        "modulation_n_symbols": constellation.get("n_symbols", 0),
+        "ks_rayleigh": quality["ks_rayleigh"],
+        "ring_fraction": quality["ring_fraction"],
+        "kurtosis": quality["kurtosis"],
+        "kurtosis_ci": quality["kurtosis_ci"],
+        "psd_flatness": quality["psd_flatness"],
+        "rolloff_saturated": bool(ro.get("saturated", False)),
+        "rolloff_truncated": bool(
+            rolloff_truncated or support_truncated
+        ),
+        "rolloff_locked": rolloff_locked,
+        "rolloff_consistency": rolloff_consistency,
+        "rolloff_guard_raw": (
+            float(ro_guard["rolloff_raw"])
+            if ro_guard.get("success") else np.nan
+        ),
+        "rolloff_edge_fraction": edge_fraction,
+        "symbol_rate_consistency": symbol_rate_consistency,
+        "support_width_hz": (
+            float(support_width) if support_width is not None else np.nan
+        ),
         "symbol_rate_center_offset_hz": center_offset,
         "snr_db": float(snr_db),
         "snr_psd_db": snr_psd_db,
@@ -1368,6 +2236,10 @@ def _carrier_output(
 ) -> Dict[str, Any]:
     """Fusionne le résultat d'analyse dans le dictionnaire de porteuse."""
     carrier_out = dict(carrier)
+    # Une analyse réussie efface l'échec éventuel d'une exécution
+    # précédente : sinon le JSON et le tableau final restent marqués en
+    # erreur alors que les mesures sont présentes.
+    carrier_out.pop("analysis_error", None)
     carrier_out.update({
         "measured_symbol_rate_hz": result["symbol_rate_hz"],
         "measured_rolloff": result["rolloff"],
@@ -1407,6 +2279,36 @@ def _carrier_output(
             "modulation": result["modulation"],
             "modulation_confidence": result["modulation_confidence"],
             "modulation_margin": result["modulation_margin"],
+            "signal_kind": result.get("signal_kind"),
+            "modulation_source": result.get("modulation_source"),
+            "modulation_blind": result.get("modulation_blind"),
+            "modulation_legacy": result.get("modulation_legacy"),
+            "modulation_conflict": result.get("modulation_conflict"),
+            "modulation_constellation": result.get("modulation_constellation"),
+            "modulation_constellation_ks": result.get(
+                "modulation_constellation_ks"
+            ),
+            "modulation_n_rings": result.get("modulation_n_rings"),
+            "modulation_ring_means": result.get("modulation_ring_means"),
+            "modulation_ring_weights": result.get("modulation_ring_weights"),
+            "modulation_timing_fraction": result.get(
+                "modulation_timing_fraction"
+            ),
+            "modulation_sampling": result.get("modulation_sampling"),
+            "modulation_n_symbols": result.get("modulation_n_symbols"),
+            "ks_rayleigh": result.get("ks_rayleigh"),
+            "ring_fraction": result.get("ring_fraction"),
+            "kurtosis": result.get("kurtosis"),
+            "kurtosis_ci": result.get("kurtosis_ci"),
+            "psd_flatness": result.get("psd_flatness"),
+            "rolloff_saturated": result.get("rolloff_saturated"),
+            "rolloff_truncated": result.get("rolloff_truncated"),
+            "rolloff_locked": result.get("rolloff_locked"),
+            "rolloff_consistency": result.get("rolloff_consistency"),
+            "rolloff_guard_raw": result.get("rolloff_guard_raw"),
+            "rolloff_edge_fraction": result.get("rolloff_edge_fraction"),
+            "symbol_rate_consistency": result.get("symbol_rate_consistency"),
+            "support_width_hz": result.get("support_width_hz"),
             "snr_db": result["snr_db"],
             "snr_psd_db": result["snr_psd_db"],
             "symbol_rate_center_offset_hz": result["symbol_rate_center_offset_hz"],
@@ -1562,9 +2464,19 @@ def analyze_carriers(
             ),
             "rolloff": "ajustement du gabarit SRRC, recherche fine puis arrondi au jeu",
             "modulation": (
-                "classification hiérarchique : p4 élevé -> QPSK/OQPSK/16QAM "
-                "(m4 + p8 + énergie I/Q à T/2) ; sinon 8PSK/16APSK/32APSK "
-                "via m4 corrigé"
+                "P2 : ajustement radial (GMM 1D + distance KS aux gabarits "
+                "QPSK/8PSK/16QAM/16APSK/32APSK), fusionné avec les moments "
+                "m4/p4/p8 et les raies I²/Q² pour l'ordre PSK"
+            ),
+            "signal_kind": (
+                "P1 : distance KS à une Rayleigh, kurtosis et son IC, "
+                "fraction annulaire 0,8–1,2, planarité PSD et proéminence "
+                "cyclospectrale ; classes carrier/noise/unknown"
+            ),
+            "rolloff": (
+                "ajustement du gabarit SRRC ; P3 : contre-essai sur bande "
+                "réduite, saturation aux bornes et troncature du filtre "
+                "signalées, valeur non verrouillée si incohérente"
             ),
         },
         "parameters": {
@@ -1572,6 +2484,18 @@ def analyze_carriers(
             "modulation_analysis_sps": ANALYSIS_SPS,
             "rolloff_grid": list(ROLLOFFS),
             "rolloff_search": [ROLLOFF_MIN, ROLLOFF_MAX, ROLLOFF_STEP],
+            "rolloff_guard_fraction": ROLLOFF_GUARD_FRACTION,
+            "rolloff_lock_tolerance": ROLLOFF_LOCK_TOLERANCE,
+            "noise_ks_max": NOISE_KS_MAX,
+            "noise_ring_fraction": NOISE_RING_FRACTION,
+            "noise_ring_tolerance": NOISE_RING_TOLERANCE,
+            "ambiguous_ks_max": AMBIGUOUS_KS_MAX,
+            "noise_cyclo_prominence_db": NOISE_CYCLO_PROMINENCE_DB,
+            "constellation_ks_good": CONSTELLATION_KS_GOOD,
+            "constellation_ks_ambiguous": CONSTELLATION_KS_AMBIGUOUS,
+            "constellation_ks_reject": CONSTELLATION_KS_REJECT,
+            "constellation_templates": list(CONSTELLATION_TEMPLATES),
+            "constellation_timing_steps": CONSTELLATION_TIMING_STEPS,
             "p4_like_threshold": P4_LIKE_THRESHOLD,
             "m4_16qam_threshold": M4_16QAM_THRESHOLD,
             "m4_8psk_max": M4_8PSK_MAX,

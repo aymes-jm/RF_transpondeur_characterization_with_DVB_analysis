@@ -81,6 +81,12 @@ DEFAULT_RM_METRIC_RATIO = 0.55
 DEFAULT_DVBS_MIN_SYMBOLS = 8000
 DEFAULT_TS_DIR = "dvb_s_ts"
 
+# P3 : roll-offs normalisés DVB.  DVB-S impose 0,35 ; DVB-S2/S2X utilisent
+# 0,20, 0,25 ou 0,35.  La valeur mesurée reste publiée comme résidu.
+DVB_NORMATIVE_ROLLOFFS = (0.20, 0.25, 0.35)
+DVB_S_NORMATIVE_ROLLOFF = 0.35
+ROLLOFF_SNAP_TOLERANCE = 0.05
+
 EPS = 1e-30
 
 
@@ -205,6 +211,82 @@ def read_symbols(path: str) -> np.ndarray:
 # ---------------------------------------------------------------------------
 # Détection sur une porteuse
 # ---------------------------------------------------------------------------
+
+def _reconcile_dvb_with_analysis(
+    carrier_out: Dict[str, Any],
+    result: Dict[str, Any],
+    detected: bool,
+) -> None:
+    """P2/P3 : fusionne le PLS DVB et cale le roll-off sur les normes.
+
+    - Si un en-tête DVB-S2/S2X valide donne la modulation, elle devient la
+      valeur publiée ; ``modulation_blind`` conserve le classifieur aveugle
+      et ``modulation_conflict`` signale un désaccord.
+    - Le roll-off est ramené à 0,20/0,25/0,35 (0,35 pour DVB-S) ; le résidu
+      par rapport à la mesure est publié et la valeur n'est verrouillée que
+      si le résidu reste faible.
+    """
+    analysis = dict(carrier_out.get("analysis") or {})
+    blind = analysis.get("modulation_blind") or carrier_out.get(
+        "measured_modulation"
+    )
+    analysis["modulation_blind"] = blind
+
+    if detected:
+        dvb_modulation = str(result.get("modulation") or "").upper().replace(
+            "-", ""
+        )
+        if dvb_modulation:
+            analysis["modulation_source"] = "dvb_pls"
+            analysis["modulation"] = dvb_modulation
+            analysis["modulation_conflict"] = bool(
+                blind and blind != "?" and blind != dvb_modulation
+            )
+            carrier_out["measured_modulation"] = dvb_modulation
+            carrier_out["modulation_source"] = "dvb_pls"
+            carrier_out["modulation_blind"] = blind
+            carrier_out["modulation_conflict"] = bool(
+                analysis["modulation_conflict"]
+            )
+
+        raw = analysis.get("rolloff_raw")
+        if raw is not None and np.isfinite(float(raw)):
+            raw = float(raw)
+            if result.get("standard") == "DVB-S":
+                snapped = DVB_S_NORMATIVE_ROLLOFF
+            else:
+                snapped = min(
+                    DVB_NORMATIVE_ROLLOFFS,
+                    key=lambda alpha: abs(alpha - raw),
+                )
+            residual = raw - snapped
+            # Idempotence : une seconde exécution ne doit pas remplacer la
+            # mesure d'origine par la valeur déjà calée.
+            analysis["rolloff_measured"] = analysis.get(
+                "rolloff_measured", analysis.get("rolloff")
+            )
+            analysis["rolloff_dvb_normative"] = float(snapped)
+            analysis["rolloff_dvb_residual"] = float(residual)
+            analysis["rolloff_source"] = "dvb_normative"
+            analysis["rolloff"] = float(snapped)
+            analysis["rolloff_saturated"] = False
+            # Un en-tête DVB fixe la valeur normative, mais le verrou de
+            # mesure reste refusé si le filtre de canal tronquait déjà la
+            # transition SRRC.
+            analysis["rolloff_locked"] = bool(
+                abs(residual) <= ROLLOFF_SNAP_TOLERANCE
+                and not analysis.get("rolloff_truncated", False)
+            )
+            carrier_out["measured_rolloff"] = float(snapped)
+            carrier_out["rolloff_measured"] = analysis["rolloff_measured"]
+            carrier_out["rolloff_source"] = "dvb_normative"
+            carrier_out["rolloff_residual"] = float(residual)
+            carrier_out["rolloff_locked"] = bool(
+                analysis["rolloff_locked"]
+            )
+
+    carrier_out["analysis"] = analysis
+
 
 def _empty_result(reason: str) -> Dict[str, Any]:
     return {
@@ -474,6 +556,7 @@ def detect_carriers_dvb(
             result.get("expected_frame_len") if detected else None
         )
         carrier_out["dvb"] = result
+        _reconcile_dvb_with_analysis(carrier_out, result, detected)
 
         if detected:
             n_detected += 1
@@ -520,6 +603,9 @@ def detect_carriers_dvb(
         "parameters": {
             "pfa": float(pfa),
             "rm_metric_ratio": float(rm_metric_ratio),
+            "dvb_normative_rolloffs": list(DVB_NORMATIVE_ROLLOFFS),
+            "dvb_s_normative_rolloff": DVB_S_NORMATIVE_ROLLOFF,
+            "rolloff_snap_tolerance": ROLLOFF_SNAP_TOLERANCE,
             "max_candidates": (
                 int(max_candidates) if max_candidates is not None else None
             ),

@@ -98,11 +98,15 @@ from detect import (
     DEFAULT_EDGE_FLOOR_DB,
     DEFAULT_MERGE_DIP_DB,
     DEFAULT_MERGE_MAX_GAP_RATIO,
+    DEFAULT_MIN_BANDWIDTH_HZ,
+    DEFAULT_MIN_PEAK_DISTANCE_HZ,
+    DEFAULT_PSD_MIN_AVERAGES,
     DEFAULT_PROMINENCE_DB,
     DEFAULT_RADIOMETER_MAX_BW_FRACTION,
     DEFAULT_RADIOMETER_MIN_SNR_DB,
     DEFAULT_RADIOMETER_SIGMA,
     DEFAULT_THRESHOLD_DB,
+    TARGET_DF_HZ,
 )
 from channelize import DEFAULT_FILTER_MARGIN, DEFAULT_OVERSAMPLING
 from analyze import (
@@ -537,6 +541,24 @@ class ParameterPanel(ttk.Frame):
             frame, row, "nperseg (vide = auto)", "det_nperseg", ""
         )
         row = self._entry(
+            frame, row, "Résolution PSD visée (kHz)",
+            "det_target_df_khz", TARGET_DF_HZ / 1e3,
+        )
+        row = self._entry(
+            frame, row, "Moyennes PSD minimales",
+            "det_psd_min_averages", DEFAULT_PSD_MIN_AVERAGES,
+        )
+        row = self._entry(
+            frame, row, "Distance min. pics (kHz)",
+            "det_min_peak_distance_khz",
+            DEFAULT_MIN_PEAK_DISTANCE_HZ / 1e3,
+        )
+        row = self._entry(
+            frame, row, "Largeur min. porteuse (kHz)",
+            "det_min_bandwidth_khz",
+            DEFAULT_MIN_BANDWIDTH_HZ / 1e3,
+        )
+        row = self._entry(
             frame, row, "Seuil CFAR (dB)", "det_threshold_db",
             DEFAULT_THRESHOLD_DB,
         )
@@ -849,6 +871,18 @@ class ParameterPanel(ttk.Frame):
         params["det_nperseg"] = self._int(
             "det_nperseg", "nperseg détection", optional=True, lo=16
         )
+        params["target_df_hz"] = self._float(
+            "det_target_df_khz", "Résolution PSD visée", lo=1e-6
+        ) * 1e3
+        params["psd_min_averages"] = self._int(
+            "det_psd_min_averages", "Moyennes PSD minimales", lo=1
+        )
+        params["min_peak_distance_hz"] = self._float(
+            "det_min_peak_distance_khz", "Distance min. pics", lo=0.0
+        ) * 1e3
+        params["min_bandwidth_hz"] = self._float(
+            "det_min_bandwidth_khz", "Largeur min. porteuse", lo=1e-6
+        ) * 1e3
         params["cfar_mode"] = self._str("det_cfar_mode")
         params["threshold_db"] = self._float(
             "det_threshold_db", "Seuil CFAR"
@@ -2536,6 +2570,12 @@ class CharacterizationApp(tk.Tk):
             "--merge-max-gap-ratio", _g(
                 params["merge_max_gap_ratio"]
             ),
+            "--target-df-hz", _g(params["target_df_hz"]),
+            "--psd-min-averages", str(params["psd_min_averages"]),
+            "--min-peak-distance-hz", _g(
+                params["min_peak_distance_hz"]
+            ),
+            "--min-bandwidth-hz", _g(params["min_bandwidth_hz"]),
             "--radiometer-sigma", _g(params["radiometer_sigma"]),
             "--radiometer-min-snr-db", _g(
                 params["radiometer_min_snr_db"]

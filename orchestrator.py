@@ -63,6 +63,10 @@ from detect import (
     DEFAULT_COARSE_THRESHOLD_DB,
     DEFAULT_MERGE_DIP_DB,
     DEFAULT_MERGE_MAX_GAP_RATIO,
+    DEFAULT_MIN_BANDWIDTH_HZ,
+    DEFAULT_MIN_PEAK_DISTANCE_HZ,
+    DEFAULT_PSD_MIN_AVERAGES,
+    TARGET_DF_HZ,
 )
 from transponder import (
     ABSOLUTE_MAX_CARRIERS,
@@ -248,6 +252,10 @@ def build_commands(
     coarse_threshold_db: float = DEFAULT_COARSE_THRESHOLD_DB,
     merge_dip_db: float = DEFAULT_MERGE_DIP_DB,
     merge_max_gap_ratio: float = DEFAULT_MERGE_MAX_GAP_RATIO,
+    target_df_hz: float = TARGET_DF_HZ,
+    psd_min_averages: int = DEFAULT_PSD_MIN_AVERAGES,
+    min_peak_distance_hz: float = DEFAULT_MIN_PEAK_DISTANCE_HZ,
+    min_bandwidth_hz: float = DEFAULT_MIN_BANDWIDTH_HZ,
     min_carriers: int = MIN_CARRIERS,
     max_carriers: int = MAX_CARRIERS,
     snr_min_db: float = DEFAULT_SNR_MIN_DB,
@@ -296,6 +304,10 @@ def build_commands(
         "--coarse-threshold-db", f"{coarse_threshold_db:g}",
         "--merge-dip-db", f"{merge_dip_db:g}",
         "--merge-max-gap-ratio", f"{merge_max_gap_ratio:g}",
+        "--target-df-hz", f"{target_df_hz:g}",
+        "--psd-min-averages", str(psd_min_averages),
+        "--min-peak-distance-hz", f"{min_peak_distance_hz:g}",
+        "--min-bandwidth-hz", f"{min_bandwidth_hz:g}",
     ]
 
     channelize_args = [
@@ -530,6 +542,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             "petite largeur de support "
                             f"(défaut : {DEFAULT_MERGE_MAX_GAP_RATIO:g})."
                         ))
+    parser.add_argument("--target-df-hz", type=float,
+                        default=TARGET_DF_HZ,
+                        help=(
+                            "Résolution visée de la PSD de Welch, en Hz "
+                            f"(défaut : {TARGET_DF_HZ:g}). Une valeur plus "
+                            "faible affine la détection des porteuses "
+                            "étroites accolées."
+                        ))
+    parser.add_argument("--psd-min-averages", type=int,
+                        default=DEFAULT_PSD_MIN_AVERAGES,
+                        help=(
+                            "Nombre minimal de segments Welch lors du choix "
+                            "automatique de nperseg "
+                            f"(défaut : {DEFAULT_PSD_MIN_AVERAGES})."
+                        ))
+    parser.add_argument("--min-peak-distance-hz", type=float,
+                        default=DEFAULT_MIN_PEAK_DISTANCE_HZ,
+                        help=(
+                            "Distance minimale entre deux pics, en Hz "
+                            f"(défaut : {DEFAULT_MIN_PEAK_DISTANCE_HZ/1e3:g} kHz ; "
+                            "0 = limite de résolution)."
+                        ))
+    parser.add_argument("--min-bandwidth-hz", type=float,
+                        default=DEFAULT_MIN_BANDWIDTH_HZ,
+                        help=(
+                            "Largeur minimale publiée d'une porteuse, en Hz "
+                            f"(défaut : {DEFAULT_MIN_BANDWIDTH_HZ/1e3:g} kHz ; "
+                            "la résolution impose au moins 2 bins)."
+                        ))
     parser.add_argument("--carriers", type=int, default=None,
                         help=(
                             f"Nombre exact de porteuses "
@@ -637,10 +678,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         args.coarse_threshold_db < 0.0
         or args.merge_dip_db < 0.0
         or args.merge_max_gap_ratio < 0.0
+        or args.min_peak_distance_hz < 0.0
     ):
         print(
             "[erreur] les paramètres CFAR de fusion/occupation doivent "
             "être positifs ou nuls.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.target_df_hz <= 0.0:
+        print(
+            "[erreur] --target-df-hz doit être strictement positif.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.psd_min_averages < 1:
+        print(
+            "[erreur] --psd-min-averages doit être ≥ 1.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.min_bandwidth_hz <= 0.0:
+        print(
+            "[erreur] --min-bandwidth-hz doit être > 0.",
             file=sys.stderr,
         )
         return 2
@@ -751,6 +811,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "coarse_threshold_db": float(args.coarse_threshold_db),
             "merge_dip_db": float(args.merge_dip_db),
             "merge_max_gap_ratio": float(args.merge_max_gap_ratio),
+            "target_df_hz": float(args.target_df_hz),
+            "psd_min_averages": int(args.psd_min_averages),
+            "min_peak_distance_hz": float(args.min_peak_distance_hz),
+            "min_bandwidth_hz": float(args.min_bandwidth_hz),
             "carriers_requested": args.carriers,
             "modulations_requested": args.modulations,
             "dvb_share_requested": args.dvb_share,
@@ -783,6 +847,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log_line(
         f"Fusion CFAR       : creux ≤ {args.merge_dip_db:g} dB, "
         f"largeur ≤ {args.merge_max_gap_ratio:g} × support"
+    )
+    log_line(
+        f"Résolution PSD    : df ≈ {args.target_df_hz:g} Hz, "
+        f"moyennes ≥ {args.psd_min_averages}, "
+        f"distance pics ≥ {args.min_peak_distance_hz/1e3:g} kHz, "
+        f"largeur min. {args.min_bandwidth_hz/1e3:g} kHz"
     )
     if args.carriers is None:
         log_line("Porteuses         : aléatoire 10–30 (généré par transponder.py)")
@@ -827,6 +897,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         coarse_threshold_db=args.coarse_threshold_db,
         merge_dip_db=args.merge_dip_db,
         merge_max_gap_ratio=args.merge_max_gap_ratio,
+        target_df_hz=args.target_df_hz,
+        psd_min_averages=args.psd_min_averages,
+        min_peak_distance_hz=args.min_peak_distance_hz,
+        min_bandwidth_hz=args.min_bandwidth_hz,
         min_carriers=args.carriers_min,
         max_carriers=args.carriers_max,
         snr_min_db=args.snr_min_db,
@@ -1036,6 +1110,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--coarse-threshold-db", f"{args.coarse_threshold_db:g}",
         "--merge-dip-db", f"{args.merge_dip_db:g}",
         "--merge-max-gap-ratio", f"{args.merge_max_gap_ratio:g}",
+        "--target-df-hz", f"{args.target_df_hz:g}",
+        "--psd-min-averages", str(args.psd_min_averages),
+        "--min-peak-distance-hz", f"{args.min_peak_distance_hz:g}",
+        "--min-bandwidth-hz", f"{args.min_bandwidth_hz:g}",
         "--carriers-min", str(args.carriers_min),
         "--carriers-max", str(args.carriers_max),
         "--snr-min-db", f"{args.snr_min_db:g}",

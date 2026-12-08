@@ -543,6 +543,9 @@ transitoire SRRC et détection DVB-S avec décalage de symboles).
 python3 detect.py
 python3 detect.py --descriptor acquisition.json
 python3 detect.py --no-show --threshold-db 1.0
+# raies étroites accolées : PSD fine et séparation au bin
+python3 detect.py --target-df-hz 150 --psd-min-averages 32 \
+    --min-peak-distance-hz 0 --min-bandwidth-hz 1000
 ```
 
 Le fichier I/Q est lu selon `signal_file`, `format` et `scale` du
@@ -593,6 +596,38 @@ porteuse à 80 % de la bande, des SNR de 2 dB et un cas bruit seul.
 `test_detection_segmentation.py` couvre spécifiquement la réparation d'une
 porteuse faible découpée, la séparation de quatre porteuses voisines aux
 supports recouvrants et la stabilité d'une porteuse large.
+
+#### Résolution de la PSD et séparation des raies
+
+Trois leviers exposent la résolution sans modifier le comportement par
+défaut (`df ≈ 6 kHz`, distance de 100 kHz, largeur minimale de 20 kHz) :
+
+- `--target-df-hz` : résolution visée de la PSD de Welch. Une valeur plus
+  faible affine la PSD, dans la limite de `--psd-min-averages` (défaut 32).
+  La longueur de segment n'est plus plafonnée à 16384 échantillons : à
+  40 MHz, `--target-df-hz 150 --psd-min-averages 32` donne `nperseg=262144`,
+  `df=152,6 Hz` et 126 moyennes. L'ancien plafond interdisait toute
+  résolution meilleure que `Fs/16384`.
+- `--min-peak-distance-hz` : distance minimale entre deux pics retenus
+  (défaut 100 kHz). `0` laisse la séparation descendre à deux bins, seule
+  façon de séparer des porteuses accolées à quelques dizaines de kHz.
+- `--min-bandwidth-hz` : largeur minimale publiée (défaut 20 kHz). La
+  résolution impose de toute façon `max(min_bandwidth_hz, 2 × df)`.
+
+Chaque porteuse publie `frequency_resolution_hz` et
+`bandwidth_resolution_limited` (vrai lorsque `B ≤ 8 × df`, soit deux lobes
+principaux de Hann) : une bande plus fine que la réponse de la fenêtre est
+signalée, jamais présentée comme une mesure résolue. Le bloc `spectrum` du
+JSON expose `nperseg`, `n_segments`, `frequency_resolution_hz`,
+`target_df_hz`, `min_averages` et `auto_nperseg` ; le bloc `detection`
+expose les seuils effectifs (`effective_min_bandwidth_hz`,
+`effective_min_peak_distance_hz`, `resolution_limit_bandwidth_hz`,
+`n_resolution_limited`). Le zero-padding n'est pas utilisé : il n'ajoute
+aucune information de résolution.
+
+`test_p0_resolution.py` vérifie le choix de `nperseg`, la séparation de
+deux raies à 30 kHz, l'indicateur `bandwidth_resolution_limited` et la
+conservation du comportement par défaut.
 
 ### 3. Canalisation — `channelize.py`
 

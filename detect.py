@@ -81,6 +81,18 @@ DEFAULT_PLOT = "detection.png"
 
 # Résolution fréquentielle visée pour la PSD de Welch.
 TARGET_DF_HZ = 6.0e3
+# Nombre minimal de segments Welch (moyennes) pour stabiliser le plancher.
+# La résolution peut être affinée au-delà de la valeur par défaut, mais le
+# nombre de moyennes ne descend pas sous cette borne (recouvrement 50 %).
+DEFAULT_PSD_MIN_AVERAGES = 32
+# Distance minimale entre deux pics, en Hz.  Une valeur <= 0 laisse la
+# séparation descendre jusqu'à la limite de résolution (2 bins).
+DEFAULT_MIN_PEAK_DISTANCE_HZ = 0.1e6
+# Une bande plus étroite que ce facteur × df est déclarée non résolue.
+# Une fenêtre de Hann étale un delta sur ~4 bins (lobe principal) ; on prend
+# deux lobes principaux comme marge pour ne pas présenter comme « mesurée »
+# une largeur qui n'est que la réponse de la fenêtre.
+RESOLUTION_LIMIT_BANDWIDTH_FACTOR = 8.0
 
 # Paramètres du CFAR.
 DEFAULT_CFAR_PERCENTILE = 20.0       # percentile du filtre OS-CFAR
@@ -209,32 +221,56 @@ def load_signal(
 # PSD de Welch
 # ---------------------------------------------------------------------------
 
-def choose_nperseg(fs: float, n_samples: int, target_df_hz: float = TARGET_DF_HZ) -> int:
-    """Choisit une longueur de segment de Welch donnant ~``target_df_hz``."""
+def choose_nperseg(
+    fs: float,
+    n_samples: int,
+    target_df_hz: float = TARGET_DF_HZ,
+    min_averages: int = DEFAULT_PSD_MIN_AVERAGES,
+) -> int:
+    """Choisit une longueur de segment de Welch donnant ~``target_df_hz``.
+
+    La longueur est arrondie à une puissance de deux, puis bornée par le
+    nombre minimal de segments Welch ``min_averages`` (recouvrement 50 %).
+    Ce plafond remplace l'ancienne limite fixe de 16384 échantillons, qui
+    interdisait toute résolution meilleure que Fs/16384.
+    """
     if n_samples < 256:
         return max(16, n_samples)
-    ideal = max(256.0, fs / max(target_df_hz, 1.0))
+    target = max(float(target_df_hz), 1.0)
+    ideal = max(256.0, fs / target)
     nperseg = int(2 ** round(np.log2(ideal)))
-    nperseg = max(1024, min(nperseg, 16384))
-    nperseg = min(nperseg, n_samples)
-    if nperseg % 2:
-        nperseg -= 1
-    return max(16, nperseg)
+
+    min_avg = max(1, int(min_averages))
+    # N = 1 + (n_samples - nperseg) / (nperseg / 2) >= min_avg
+    max_nperseg = int(n_samples / (1.0 + 0.5 * (min_avg - 1)))
+    nperseg = min(nperseg, max_nperseg, n_samples)
+    # Redescend à la puissance de deux immédiatement inférieure pour garder
+    # une FFT efficace sans violer la borne de moyennes.
+    nperseg = int(2 ** int(np.floor(np.log2(max(16, nperseg)))))
+    return max(16, min(nperseg, n_samples))
 
 
 def compute_psd(
     x: np.ndarray,
     fs: float,
     nperseg: Optional[int] = None,
+    *,
+    target_df_hz: float = TARGET_DF_HZ,
+    min_averages: int = DEFAULT_PSD_MIN_AVERAGES,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Calcule la PSD moyennée (Welch) sur deux bandes latérales.
 
     Retourne ``(f, psd, meta)`` avec les fréquences triées par ordre
-    croissant et une PSD en densité (unité²/Hz).
+    croissant et une PSD en densité (unité²/Hz).  Si ``nperseg`` est omis,
+    il est choisi pour viser ``target_df_hz`` tout en conservant au moins
+    ``min_averages`` segments.
     """
     n_samples = int(x.size)
-    if nperseg is None:
-        nperseg = choose_nperseg(fs, n_samples)
+    auto_nperseg = nperseg is None
+    if auto_nperseg:
+        nperseg = choose_nperseg(
+            fs, n_samples, target_df_hz, min_averages
+        )
     nperseg = int(nperseg)
     if nperseg <= 0 or nperseg > n_samples:
         raise ValueError(
@@ -265,6 +301,9 @@ def compute_psd(
         "window": "hann",
         "n_segments": int(n_segments),
         "frequency_resolution_hz": float(fs / nperseg),
+        "target_df_hz": float(target_df_hz),
+        "min_averages": int(min_averages),
+        "auto_nperseg": bool(auto_nperseg),
     }
     return f, psd, meta
 
@@ -1122,6 +1161,7 @@ def detect_carriers(
     edge_floor_db: float = DEFAULT_EDGE_FLOOR_DB,
     refine: bool = True,
     min_bandwidth_hz: float = DEFAULT_MIN_BANDWIDTH_HZ,
+    min_peak_distance_hz: float = DEFAULT_MIN_PEAK_DISTANCE_HZ,
     psd_segments: int = DEFAULT_PSD_SEGMENTS,
     radiometer_sigma: float = DEFAULT_RADIOMETER_SIGMA,
     radiometer_min_snr_db: float = DEFAULT_RADIOMETER_MIN_SNR_DB,
@@ -1168,7 +1208,16 @@ def detect_carriers(
     refine
         Active le raffinement du plancher de bruit par interpolation.
     min_bandwidth_hz
-        Largeur minimale d'une porteuse détectée.
+        Largeur minimale d'une porteuse détectée.  La largeur effectivement
+        appliquée est ``max(min_bandwidth_hz, 2 * df)`` : on ne publie pas
+        une bande plus étroite que la résolution de la PSD.
+    min_peak_distance_hz
+        Distance minimale entre deux pics retenus.  ``0`` (ou une valeur
+        négative) laisse la séparation descendre jusqu'à la limite de
+        résolution (2 bins), ce qui est nécessaire pour des porteuses
+        étroites accolées et une PSD fine.
+    psd_segments
+        Nombre de moyennes Welch ayant servi à la PSD (variance du CFAR).
 
     Retourne ``(carriers, info)``.
     """
@@ -1266,7 +1315,19 @@ def detect_carriers(
     edge_guard = max(
         1, int(round(min(DEFAULT_EDGE_GUARD_HZ, 0.02 * band_bw) / df))
     )
-    min_distance = max(1, int(round(0.1e6 / df)))
+    # Distance minimale entre pics : paramétrable.  Une valeur nulle laisse
+    # la séparation descendre à deux bins, soit la largeur du lobe principal
+    # d'une fenêtre de Hann.
+    if min_peak_distance_hz is None or float(min_peak_distance_hz) <= 0.0:
+        min_distance = 2
+    else:
+        min_distance = max(1, int(round(float(min_peak_distance_hz) / df)))
+    # Largeur minimale réellement applicable : la résolution ne permet pas
+    # de publier une bande plus fine que deux bins.
+    effective_min_bandwidth_hz = max(float(min_bandwidth_hz), 2.0 * df)
+    resolution_limit_bandwidth_hz = (
+        RESOLUTION_LIMIT_BANDWIDTH_FACTOR * df
+    )
     smooth_sigma = 2.0
 
     def current_peaks(
@@ -1327,7 +1388,7 @@ def detect_carriers(
     for j, peak in enumerate(peaks):
         lo, hi = supports[j]
         bw = float(fb[hi] - fb[lo])
-        if bw < min_bandwidth_hz:
+        if bw < effective_min_bandwidth_hz:
             continue
 
         # Fréquence centrale : milieu du support détecté.
@@ -1358,6 +1419,10 @@ def detect_carriers(
             "noise_psd_db": mean_noise_db,
             "cfar_margin_db": cfar_margin_db,
             "support_bins": int(hi - lo + 1),
+            "frequency_resolution_hz": float(df),
+            "bandwidth_resolution_limited": bool(
+                bw <= resolution_limit_bandwidth_hz
+            ),
         })
 
     # Tri par fréquence croissante et renumérotation.
@@ -1388,6 +1453,26 @@ def detect_carriers(
             "refinement": bool(refine),
             "merge_dip_db": float(merge_dip_db),
             "merge_max_gap_ratio": float(merge_max_gap_ratio),
+            "min_bandwidth_hz": float(min_bandwidth_hz),
+            "effective_min_bandwidth_hz": float(
+                effective_min_bandwidth_hz
+            ),
+            "min_peak_distance_hz": (
+                float(min_peak_distance_hz)
+                if min_peak_distance_hz is not None
+                else 0.0
+            ),
+            "effective_min_peak_distance_hz": float(min_distance * df),
+            "resolution_limit_bandwidth_hz": float(
+                resolution_limit_bandwidth_hz
+            ),
+            "n_resolution_limited": int(
+                sum(
+                    1
+                    for carrier in carriers
+                    if carrier["bandwidth_resolution_limited"]
+                )
+            ),
             **adaptive_meta,
         },
         "noise_floor": {
@@ -1506,6 +1591,8 @@ def build_output(
             "noverlap": psd_meta["noverlap"],
             "n_segments": psd_meta["n_segments"],
             "frequency_resolution_hz": psd_meta["frequency_resolution_hz"],
+            "target_df_hz": psd_meta.get("target_df_hz"),
+            "min_averages": psd_meta.get("min_averages"),
             "n_bins_in_band": info["n_bins_in_band"],
         },
         "detection": info["cfar"],
@@ -1731,7 +1818,21 @@ def print_summary(
             f"{cfar_info.get('radiometer_min_snr_db', 0.0):.1f} dB, "
             f"plancher {cfar_info.get('floor_source', '?')}"
         )
+    n_limited = int(cfar_info.get("n_resolution_limited", 0))
     print(f"  Porteuses détectées : {len(carriers):10d}")
+    if n_limited:
+        limit_bw = cfar_info.get("resolution_limit_bandwidth_hz", 0.0)
+        print(
+            f"  Résolution limitée  : {n_limited:10d} "
+            f"(bande ≤ {limit_bw/1e3:.2f} kHz, soit "
+            f"{RESOLUTION_LIMIT_BANDWIDTH_FACTOR:g} × df)"
+        )
+    else:
+        print(
+            f"  Résolution         : {'non limitante':>10s} "
+            f"(bande minimale publiée = "
+            f"{cfar_info.get('effective_min_bandwidth_hz', 0.0)/1e3:.2f} kHz)"
+        )
     print()
     if carriers:
         print(
@@ -1787,7 +1888,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--plot", default=DEFAULT_PLOT,
                         help=f"Figure de sortie (défaut : {DEFAULT_PLOT})")
     parser.add_argument("--nperseg", type=int, default=None,
-                        help="Longueur de segment Welch (défaut : automatique ~6 kHz)")
+                        help=(
+                            "Longueur de segment Welch (défaut : automatique "
+                            "pour viser --target-df-hz)"
+                        ))
+    parser.add_argument("--target-df-hz", type=float, default=TARGET_DF_HZ,
+                        help=(
+                            "Résolution fréquentielle visée pour la PSD de "
+                            "Welch, en Hz "
+                            f"(défaut : {TARGET_DF_HZ:g} Hz). Une valeur "
+                            "plus faible affine la PSD, au prix du nombre "
+                            "de moyennes."
+                        ))
+    parser.add_argument("--psd-min-averages", type=int,
+                        default=DEFAULT_PSD_MIN_AVERAGES,
+                        help=(
+                            "Nombre minimal de segments Welch (moyennes) "
+                            "lors du choix automatique de nperseg "
+                            f"(défaut : {DEFAULT_PSD_MIN_AVERAGES}). "
+                            "Plus la cible est fine, moins il reste de "
+                            "moyennes pour stabiliser le plancher."
+                        ))
+    parser.add_argument("--min-peak-distance-hz", type=float,
+                        default=DEFAULT_MIN_PEAK_DISTANCE_HZ,
+                        help=(
+                            "Distance minimale entre deux pics, en Hz "
+                            f"(défaut : {DEFAULT_MIN_PEAK_DISTANCE_HZ/1e3:g} kHz). "
+                            "0 = limite de résolution (2 bins), nécessaire "
+                            "pour séparer des porteuses étroites accolées."
+                        ))
+    parser.add_argument("--min-bandwidth-hz", type=float,
+                        default=DEFAULT_MIN_BANDWIDTH_HZ,
+                        help=(
+                            "Largeur minimale publiée d'une porteuse, en Hz "
+                            f"(défaut : {DEFAULT_MIN_BANDWIDTH_HZ/1e3:g} kHz). "
+                            "La résolution impose toutefois au moins 2 bins ; "
+                            "abaisser cette valeur permet de publier des "
+                            "raies étroites."
+                        ))
     parser.add_argument("--threshold-db", type=float, default=DEFAULT_THRESHOLD_DB,
                         help=f"Seuil CFAR en dB (défaut : {DEFAULT_THRESHOLD_DB})")
     parser.add_argument("--cfar-mode",
@@ -1861,6 +1999,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.target_df_hz <= 0.0:
+        print("[erreur] --target-df-hz doit être strictement positif.", file=sys.stderr)
+        return 2
+    if args.psd_min_averages < 1:
+        print("[erreur] --psd-min-averages doit être ≥ 1.", file=sys.stderr)
+        return 2
+    if args.min_peak_distance_hz < 0.0:
+        print("[erreur] --min-peak-distance-hz doit être ≥ 0.", file=sys.stderr)
+        return 2
+    if args.min_bandwidth_hz <= 0.0:
+        print("[erreur] --min-bandwidth-hz doit être > 0.", file=sys.stderr)
+        return 2
+
     params_path = args.descriptor or args.params
     if params_path is None:
         params_path = (
@@ -1881,7 +2032,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         x, params = load_signal(signal_path, params_path)
         params["n_samples_analyzed"] = int(x.size)
-        f, psd, psd_meta = compute_psd(x, float(params["sample_rate_hz"]), args.nperseg)
+        f, psd, psd_meta = compute_psd(
+            x,
+            float(params["sample_rate_hz"]),
+            args.nperseg,
+            target_df_hz=args.target_df_hz,
+            min_averages=args.psd_min_averages,
+        )
 
         cfar_window = (
             None if args.cfar_window_mhz is None
@@ -1902,6 +2059,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             edge_drop_db=args.edge_drop_db,
             edge_floor_db=args.edge_floor_db,
             refine=not args.no_refine,
+            min_bandwidth_hz=args.min_bandwidth_hz,
+            min_peak_distance_hz=args.min_peak_distance_hz,
             psd_segments=int(psd_meta["n_segments"]),
             radiometer_sigma=args.radiometer_sigma,
             radiometer_min_snr_db=args.radiometer_min_snr_db,

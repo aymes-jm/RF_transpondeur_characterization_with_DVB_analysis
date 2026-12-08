@@ -562,6 +562,19 @@ def build_summary_figure(
             fc = None if fc_baseband is None else fc_baseband + f0_hz
         modulation = carrier.get("measured_modulation") or "?"
         modulation = str(modulation)
+        display_modulation = str(
+            carrier.get("modulation_label") or modulation
+        )
+        warnings = []
+        analysis = carrier.get("analysis") or {}
+        if analysis.get("symbol_timing_reliable") is False:
+            warnings.append("timing ?")
+        if carrier.get("modulation_ambiguous") or analysis.get(
+            "modulation_ambiguous"
+        ):
+            warnings.append("mod. ambiguë")
+        if carrier.get("phase_noise_flag") or analysis.get("phase_noise_flag"):
+            warnings.append("bruit de phase")
         rs = _finite(carrier.get("measured_symbol_rate_hz"))
         alpha = _finite(carrier.get("measured_rolloff"))
         snr = _finite(carrier.get("snr_db"))
@@ -593,7 +606,9 @@ def build_summary_figure(
             )
         )
         text_color = _header_text_color(color)
-        header_text = f"#{cid:02d}   {modulation}"
+        header_text = f"#{cid:02d}   {display_modulation}"
+        if warnings:
+            header_text += "   ·   " + ", ".join(warnings)
         if is_dvb and dvb_standard:
             header_text += f"   ·   {dvb_standard}"
         ax.text(

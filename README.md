@@ -703,6 +703,21 @@ Trois contrôles supplémentaires évitent de publier une mesure fausse :
   (`rolloff_truncated`) sont explicitement publiées. Pour DVB, le
   roll-off est ramené à 0,20/0,25/0,35 (0,35 pour DVB-S) avec publication
   du résidu (`rolloff_dvb_residual`) et de la valeur mesurée d'origine.
+- **P8 — timing non fiable et ambiguïté.** Quand le pic cyclospectral est
+  sous le seuil (`symbol_timing_reliable = false`), la modulation n'est
+  plus publiée avec une confiance élevée. Si le fit radial désigne une
+  famille d'amplitude (16QAM/16APSK/32APSK) alors que les moments disent
+  QPSK, la famille la plus probable est publiée avec
+  `modulation_ambiguous = true`, `modulation_label = "16APSK?"` et la
+  liste `modulation_candidates` (test4 : 16APSK/16QAM à 12–13 dB). Un
+  ajustement radial insuffisant reste `modulation = "?"`.
+- **P8 — bruit de phase.** La largeur à −10 dB de la raie M-ième des
+  symboles donne `phase_noise_linewidth_hz` (ramenée à la porteuse) et
+  `phase_noise_flag` au-delà de 12 Hz pour les PSK (30 Hz pour les
+  familles QAM/APSK, dont la raie est naturellement plus large). Un signal
+  propre reste à ~3–6 Hz ; les QPSK affectées du cas réel test4 atteignent
+  35–44 Hz. La GUI et `summarize.py` affichent « bruit de phase » et
+  « timing non fiable » sur la vignette.
 
 Le coût de l'analyse est borné sans changer la mesure de `Rs`/`α` :
 
@@ -739,6 +754,22 @@ cyclospectral. La recherche CFO résiduelle est de **100 kHz** par défaut
 (`--cfo-search-khz`), ce qui couvre l'erreur de centre PSD des porteuses
 larges. Le cas OQPSK est traité spécifiquement. Écrit les symboles
 complex64 et les bits.
+
+Quand `symbol_timing_reliable` est faux, le calage n'est plus pris dans le
+cyclospectre : une recherche aveugle balaie une période symbole en
+minimisant la dispersion radiale (invariante au CFO), puis raffine le Rs si
+l'analyse était en `psd_fallback`. Le JSON publie `timing_source =
+blind_radial`, `timing_unreliable`, `timing_search_metric` et
+`timing_refinement_symbols`.
+
+Après correction du CFO/phase, un **suivi de phase par blocs** de 4096
+symboles est calculé ; il n'est conservé que si l'EVM progresse d'au moins
+0,5 %. Les champs `phase_tracking_applied`, `phase_tracking_evm_before` et
+`phase_tracking_evm_after` documentent la décision. Cela rétablit des
+constellations QPSK cohérentes sur les porteuses affectées par un bruit de
+phase lent (cas réel test4). `test_p8_timing.py` couvre l'arbitrage
+16APSK/16QAM, l'indicateur de bruit de phase, la récupération d'un timing
+faux et l'orientation de la constellation après suivi de phase.
 
 ### 6. Détection DVB — `dvb_detect.py`
 

@@ -271,6 +271,34 @@ def _carrier_fc_rf(carrier: Dict[str, Any], f0_hz: float) -> Optional[float]:
     return fc + float(f0_hz or 0.0)
 
 
+def _display_modulation(carrier: Dict[str, Any]) -> str:
+    """Libellé de modulation, avec marqueur d'ambiguïté/timing."""
+    label = str(
+        carrier.get("modulation_label")
+        or carrier.get("measured_modulation")
+        or "—"
+    )
+    analysis = carrier.get("analysis") or {}
+    if analysis.get("symbol_timing_reliable") is False and not label.endswith("?"):
+        label += " ?"
+    return label
+
+
+def _carrier_warnings(carrier: Dict[str, Any]) -> List[str]:
+    """Avertissements affichés sur la vignette de constellation."""
+    analysis = carrier.get("analysis") or {}
+    warnings: List[str] = []
+    if analysis.get("symbol_timing_reliable") is False:
+        warnings.append("timing non fiable")
+    if carrier.get("modulation_ambiguous") or analysis.get(
+        "modulation_ambiguous"
+    ):
+        warnings.append("modulation ambiguë")
+    if carrier.get("phase_noise_flag") or analysis.get("phase_noise_flag"):
+        warnings.append("bruit de phase")
+    return warnings
+
+
 def _carrier_state(carrier: Dict[str, Any]) -> str:
     if carrier.get("is_dvb"):
         return "DVB"
@@ -1237,7 +1265,7 @@ class CarrierTable(ttk.Frame):
                 fc = _carrier_fc_rf(carrier, f0_hz)
                 bw = _float_or_none(carrier.get("bandwidth_hz"))
                 snr = _float_or_none(carrier.get("snr_db"))
-                modulation = carrier.get("measured_modulation") or "—"
+                modulation = _display_modulation(carrier)
                 rs = _float_or_none(carrier.get("measured_symbol_rate_hz"))
                 alpha = _float_or_none(carrier.get("measured_rolloff"))
                 demod = carrier.get("demodulation") or {}
@@ -1681,7 +1709,8 @@ class ConstellationView(ttk.Frame):
 
         demod = carrier.get("demodulation") or {}
         modulation = (
-            demod.get("modulation")
+            carrier.get("modulation_label")
+            or demod.get("modulation")
             or carrier.get("measured_modulation")
             or ""
         )
@@ -1724,6 +1753,13 @@ class ConstellationView(ttk.Frame):
             fontweight="bold" if selected else "normal",
             color="#b45309" if selected else "#111827",
         )
+        warnings = _carrier_warnings(carrier)
+        if warnings:
+            ax.text(
+                0.02, 0.02, " · ".join(warnings),
+                transform=ax.transAxes, fontsize=5.0,
+                color="#b91c1c", va="bottom", ha="left",
+            )
         if selected:
             ax.set_facecolor("#fff7ed")
             for spine in ax.spines.values():

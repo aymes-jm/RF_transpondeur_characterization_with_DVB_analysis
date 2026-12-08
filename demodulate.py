@@ -561,6 +561,111 @@ def quick_evm_percent(
     return float(np.sqrt(np.mean(np.abs(rotated - decisions) ** 2)) * 100.0)
 
 
+def _radial_timing_metric(
+    z: np.ndarray,
+    fs_up: float,
+    symbol_rate_hz: float,
+    timing_offset_s: float,
+    modulation: str,
+    max_symbols: int = SEARCH_MAX_SYMBOLS,
+) -> float:
+    """Dispersion radiale des symboles : métrique de timing aveugle.
+
+    Elle ne dépend ni du CFO résiduel ni de la phase, contrairement à
+    l'EVM.  Un bon instant d'échantillonnage minimise la dispersion du
+    module pour QPSK/8PSK/16QAM/16APSK.
+    """
+    if symbol_rate_hz <= 0.0 or fs_up <= 0.0:
+        return np.inf
+    n_search = z.size
+    n_search = min(
+        n_search,
+        int(np.ceil((max_symbols + 4) * fs_up / symbol_rate_hz)),
+    )
+    try:
+        s, _, _ = sample_symbols(
+            z[:n_search], fs_up, symbol_rate_hz, timing_offset_s,
+            modulation=modulation,
+        )
+    except ValueError:
+        return np.inf
+    if s.size < 32:
+        return np.inf
+    r = np.abs(s)
+    mean = float(np.mean(r))
+    if mean <= EPS:
+        return np.inf
+    return float(np.std(r) / mean)
+
+
+def _best_timing_radial(
+    z: np.ndarray,
+    fs_up: float,
+    symbol_rate_hz: float,
+    center_s: float,
+    modulation: str,
+    coarse_n: int = 21,
+    fine_n: int = 11,
+) -> Tuple[float, float]:
+    """Recherche le meilleur calage temporel sur une période symbole."""
+    best_metric = np.inf
+    best_dt = 0.0
+    for dt in np.linspace(-0.5, 0.5, coarse_n):
+        metric = _radial_timing_metric(
+            z, fs_up, symbol_rate_hz,
+            center_s + dt / symbol_rate_hz, modulation,
+        )
+        if metric < best_metric:
+            best_metric = metric
+            best_dt = float(dt)
+    if fine_n > 1:
+        for dt in np.linspace(best_dt - 0.05, best_dt + 0.05, fine_n):
+            metric = _radial_timing_metric(
+                z, fs_up, symbol_rate_hz,
+                center_s + dt / symbol_rate_hz, modulation,
+            )
+            if metric < best_metric:
+                best_metric = metric
+                best_dt = float(dt)
+    return best_metric, best_dt
+
+
+def _block_phase_track(
+    symbols: np.ndarray,
+    modulation: str,
+    symbol_rate_hz: float,
+    block_symbols: int = 4096,
+) -> np.ndarray:
+    """P8 : suivi de phase par blocs, sans changer le Rs.
+
+    La phase résiduelle de chaque bloc est estimée par la puissance M-ième
+    (M = ordre de symétrie de la constellation), puis retirée.  Le résultat
+    n'est conservé par l'appelant que si l'EVM s'améliore réellement.
+    """
+    if symbols.size < 4 * block_symbols or block_symbols < 64:
+        return symbols
+    order = MOD_ORDER.get(modulation.upper())
+    if not order:
+        return symbols
+    points = constellation_points(modulation)
+    const_phase = float(np.angle(np.mean(points ** order)))
+    out = symbols.copy()
+    for start in range(0, out.size, block_symbols):
+        stop = min(out.size, start + block_symbols)
+        block = out[start:stop]
+        if block.size < 64:
+            continue
+        weights = _modulation_weights(block, modulation)
+        u = (block ** order) * weights
+        # On retire le résidu par rapport à la phase du gabarit : sans
+        # cela, une QPSK serait tournée de 45° et l'EVM exploserait.
+        phase = float(
+            (np.angle(np.mean(u)) - const_phase) / order
+        )
+        out[start:stop] = block * np.exp(-1j * phase)
+    return out
+
+
 def demap_symbols(
     symbols: np.ndarray,
     modulation: str,
@@ -735,6 +840,11 @@ def demodulate_carrier(
     # le signal continu AVANT le prélèvement I/Q, puis on refait une passe
     # pour estimer le résidu.  Sans cela, le mélange I/Q introduit une ISI
     # que la rotation des symboles ne peut pas défaire.
+    timing_unreliable = not bool(
+        analysis.get("symbol_timing_reliable", True)
+    )
+    timing_source = "analysis"
+    timing_search_metric = float("nan")
     phase_first_pass = 0.0
     if modulation == "OQPSK":
         fine0 = float(cfo_phase["fine_cfo_hz"])
@@ -836,9 +946,79 @@ def demodulate_carrier(
                 symbol_rate = float(symbol_rate_analysis * scale_best)
                 symbol_rate_refined = True
 
-        _, best_dt = _best_timing(symbol_rate, tau0, coarse_n=21, fine_n=21)
+        best_metric, best_dt = _best_timing(
+            symbol_rate, tau0, coarse_n=21, fine_n=21
+        )
         timing_offset = float(tau0 + best_dt / symbol_rate)
         timing_refinement_symbols = float(best_dt)
+        timing_source = "blind_evm"
+        timing_search_metric = float(best_metric)
+        symbols, symbol_indices, rms = sample_symbols(
+            z, fs_up, symbol_rate, timing_offset, modulation=modulation
+        )
+        cfo_phase = estimate_cfo_phase(
+            symbols=symbols,
+            symbol_rate_hz=symbol_rate,
+            modulation=modulation,
+            cfo_search_hz=cfo_search_hz,
+        )
+    elif timing_unreliable:
+        # Le pic cyclospectral est trop faible : la référence de temps de
+        # l'analyse n'est pas fiable.  On recherche le calage sur une
+        # période symbole avec la dispersion radiale (invariante au CFO),
+        # puis on affine éventuellement le Rs si l'analyse l'a déduit de la
+        # seule largeur PSD.
+        z, fs_up = matched_filter_signal(
+            y, fs, symbol_rate, rolloff, sps=sps, span=span
+        )
+        tau0 = float(timing_offset)
+        symbol_rate_analysis = float(symbol_rate)
+        best_metric, _ = _best_timing_radial(
+            z, fs_up, symbol_rate, tau0, modulation,
+            coarse_n=21, fine_n=21,
+        )
+
+        symbol_rate_refined = False
+        if str(analysis.get("symbol_rate_method")) == "psd_fallback":
+            scales = np.linspace(0.98, 1.02, 81)
+            scale_metric = np.asarray([
+                _best_timing_radial(
+                    z, fs_up, symbol_rate * float(scale), tau0,
+                    modulation, coarse_n=9, fine_n=1,
+                )[0]
+                for scale in scales
+            ])
+            if np.any(np.isfinite(scale_metric)):
+                i_best = int(np.nanargmin(scale_metric))
+                if np.isfinite(scale_metric[i_best]):
+                    scale_best = float(scales[i_best])
+                    if 0 < i_best < scales.size - 1:
+                        a = scale_metric[i_best - 1]
+                        b = scale_metric[i_best]
+                        c = scale_metric[i_best + 1]
+                        den = a - 2.0 * b + c
+                        if np.isfinite(den) and abs(den) > EPS:
+                            delta = 0.5 * (a - c) / den
+                            step = scales[1] - scales[0]
+                            scale_best += float(
+                                np.clip(delta, -1.0, 1.0)
+                            ) * step
+                    # On n'accepte le Rs aveugle que s'il améliore
+                    # réellement la dispersion radiale.
+                    if scale_metric[i_best] < best_metric - 5e-4:
+                        symbol_rate = float(
+                            symbol_rate_analysis * scale_best
+                        )
+                        symbol_rate_refined = True
+
+        best_metric, best_dt = _best_timing_radial(
+            z, fs_up, symbol_rate, tau0, modulation,
+            coarse_n=21, fine_n=21,
+        )
+        timing_offset = float(tau0 + best_dt / symbol_rate)
+        timing_refinement_symbols = float(best_dt)
+        timing_source = "blind_radial"
+        timing_search_metric = float(best_metric)
         symbols, symbol_indices, rms = sample_symbols(
             z, fs_up, symbol_rate, timing_offset, modulation=modulation
         )
@@ -873,6 +1053,26 @@ def demodulate_carrier(
     symbols = symbols * np.exp(
         -1j * (2.0 * np.pi * fine_cfo * k / symbol_rate + carrier_phase)
     )
+
+    # P8 : suivi de phase optionnel, conservé uniquement s'il améliore
+    # l'EVM.  Il cible les porteuses dont la raie M-ième est élargie
+    # (bruit de phase) ; un signal déjà propre n'est pas modifié.
+    phase_tracking_applied = False
+    phase_tracking_evm_before = float("nan")
+    phase_tracking_evm_after = float("nan")
+    phase_tracking_block_symbols = 0
+    if symbols.size >= 4 * 4096:
+        evm_before = quick_evm_percent(symbols, modulation, symbol_rate)
+        tracked = _block_phase_track(
+            symbols, modulation, symbol_rate, block_symbols=4096
+        )
+        evm_after = quick_evm_percent(tracked, modulation, symbol_rate)
+        phase_tracking_evm_before = float(evm_before)
+        phase_tracking_evm_after = float(evm_after)
+        if np.isfinite(evm_after) and evm_after < evm_before - 0.5:
+            symbols = tracked
+            phase_tracking_applied = True
+            phase_tracking_block_symbols = 4096
 
     demap = demap_symbols(symbols, modulation)
 
@@ -932,7 +1132,14 @@ def demodulate_carrier(
         "analysis_sample_rate_hz": float(fs_up),
         "rolloff": rolloff,
         "timing_offset_s": timing_offset,
+        "timing_source": timing_source,
+        "timing_unreliable": bool(timing_unreliable),
+        "timing_search_metric": float(timing_search_metric),
         "timing_refinement_symbols": float(timing_refinement_symbols),
+        "phase_tracking_applied": bool(phase_tracking_applied),
+        "phase_tracking_block_symbols": int(phase_tracking_block_symbols),
+        "phase_tracking_evm_before": float(phase_tracking_evm_before),
+        "phase_tracking_evm_after": float(phase_tracking_evm_after),
         "coarse_cfo_hz": coarse_cfo,
         "fine_cfo_hz": fine_cfo,
         "frequency_offset_hz": total_cfo,

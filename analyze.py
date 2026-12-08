@@ -135,6 +135,13 @@ CONSTELLATION_KS_REJECT = 0.120
 CONSTELLATION_MIN_RING_WEIGHT = 0.12
 CONSTELLATION_SINGLE_RING_WEIGHT = 0.20
 CONSTELLATION_TIMING_STEPS = 16
+# P8 : au-delà de cette largeur de raie M-ième (ramenée à la porteuse),
+# le bruit de phase est signalé.  Les QPSK saines de test4 sont à ~3 Hz,
+# les QPSK affectées à 38–44 Hz.  Les familles QAM/APSK ont une raie
+# M-ième naturellement plus large (anneaux et poids non uniformes), d'où
+# un seuil distinct pour éviter les faux positifs.
+PHASE_NOISE_WARN_HZ = 12.0
+PHASE_NOISE_WARN_QAM_HZ = 30.0
 
 # P3 : cohérence Rs / rolloff et biais du filtre de canal.  La PSD est
 # réajustée sur une bande réduite (garde de 12 %) : si le résultat change
@@ -1281,6 +1288,96 @@ def estimate_constellation(
         "timing_fraction": extracted["timing_fraction"],
         "sampling": extracted.get("sampling"),
         "ks_scores": {k: float(v) for k, v in ks_scores.items()},
+        # Symboles conservés pour l'indicateur de bruit de phase (P8).
+        "symbols": symbols,
+    }
+
+
+def estimate_phase_noise(
+    symbols: Optional[np.ndarray],
+    symbol_rate_hz: float,
+    modulation: str,
+    max_symbols: int = 262144,
+) -> Dict[str, Any]:
+    """P8 : largeur de la raie M-ième, révélatrice du bruit de phase.
+
+    Le signal est déjà échantillonné au rythme symbole.  Pour QPSK, 16QAM,
+    16APSK et 32APSK, la puissance 4 donne une raie ; pour 8PSK, la
+    puissance 8.  La largeur à -10 dB de cette raie, divisée par l'ordre M,
+    estime la largeur de raie de la porteuse.  Un signal sans bruit de
+    phase mesurable reste à quelques hertz ; les QPSK affectées du cas réel
+    test4 atteignent 40 Hz.
+    """
+    unavailable = {
+        "available": False,
+        "order": 0,
+        "linewidth_hz": float("nan"),
+        "linewidth_mth_hz": float("nan"),
+        "residual_cfo_hz": float("nan"),
+        "flag": False,
+    }
+    if symbols is None:
+        return unavailable
+    s = np.asarray(symbols, dtype=np.complex128)
+    if s.size < 1024 or symbol_rate_hz <= 0.0:
+        return unavailable
+    mod = str(modulation or "").upper().replace("-", "")
+    if mod == "8PSK":
+        order = 8
+    elif mod in ("QPSK", "OQPSK", "16QAM", "16APSK", "32APSK"):
+        order = 4
+    else:
+        return unavailable
+
+    if s.size > max_symbols:
+        step = int(np.ceil(s.size / float(max_symbols)))
+        s = s[::step]
+    s = s / max(float(np.sqrt(np.mean(np.abs(s) ** 2))), EPS)
+
+    u = s ** order
+    window = np.hanning(u.size)
+    nfft = 1 << int(np.ceil(np.log2(max(2 * u.size, 1024))))
+    spectrum = np.abs(np.fft.fftshift(np.fft.fft(u * window, nfft)))
+    freqs = np.fft.fftshift(np.fft.fftfreq(nfft, d=1.0 / symbol_rate_hz))
+    if not np.any(spectrum > 0.0):
+        return unavailable
+    peak_index = int(np.argmax(spectrum))
+    peak = float(spectrum[peak_index])
+    if peak <= 0.0:
+        return unavailable
+
+    level = 0.10 * peak  # largeur à -10 dB
+    lo = peak_index
+    while lo > 0 and spectrum[lo - 1] >= level:
+        lo -= 1
+    hi = peak_index
+    while hi < spectrum.size - 1 and spectrum[hi + 1] >= level:
+        hi += 1
+    width_mth = float(freqs[hi] - freqs[lo])
+    width_carrier = width_mth / float(order)
+    warn_hz = (
+        PHASE_NOISE_WARN_HZ
+        if mod in ("QPSK", "OQPSK", "8PSK")
+        else PHASE_NOISE_WARN_QAM_HZ
+    )
+    # La largeur mesurée ne peut pas descendre sous ~2 bins de la fenêtre.
+    # Sur une porteuse à fort Rs et un bloc court, ce plancher dépasse le
+    # seuil absolu : on signale alors une mesure limitée par la résolution
+    # au lieu d'un faux bruit de phase.
+    resolution_hz = float(symbol_rate_hz) / max(float(u.size), 1.0)
+    resolution_limited = bool(width_mth < 2.0 * resolution_hz)
+    flag = bool(
+        width_carrier > warn_hz and not resolution_limited
+    )
+    return {
+        "available": True,
+        "order": int(order),
+        "linewidth_hz": width_carrier,
+        "linewidth_mth_hz": width_mth,
+        "resolution_hz": resolution_hz,
+        "resolution_limited": resolution_limited,
+        "residual_cfo_hz": float(freqs[peak_index] / order),
+        "flag": flag,
     }
 
 
@@ -1546,6 +1643,7 @@ def classify_modulation(
     snr_db: float,
     rail_prominence_db: Optional[float] = None,
     constellation: Optional[Dict[str, Any]] = None,
+    timing_reliable: bool = True,
 ) -> Dict[str, Any]:
     """Classe la modulation en fusionnant moments et constellation (P2).
 
@@ -1554,6 +1652,13 @@ def classify_modulation(
     d'amplitude (16QAM, 16APSK, 32APSK) et peut corriger un ``m4`` biaisé
     par un anneau secondaire ou du bruit.  La décision finale conserve la
     trace du classifieur aveugle et un drapeau de désaccord.
+
+    ``timing_reliable`` provient du pic cyclospectral.  Quand il est faux,
+    la référence de temps est mal définie : aucune modulation PSK n'est
+    publiée avec une confiance élevée, et la constellation d'amplitude est
+    préférée aux moments.  Le libellé affichable est alors suffixé d'un
+    ``?`` (``modulation_label``), tandis que ``modulation`` reste une
+    valeur exploitable par ``demodulate.py``.
     """
     legacy = _classify_modulation_moments(
         m4_corrected=m4_corrected,
@@ -1573,9 +1678,30 @@ def classify_modulation(
     result["modulation_n_rings"] = np.nan
     result["modulation_ring_weights"] = []
     result["modulation_conflict"] = False
+    result["modulation_ambiguous"] = False
+    result["modulation_candidates"] = []
+
+    def _finish(res: Dict[str, Any]) -> Dict[str, Any]:
+        """Applique les règles de prudence liées au timing."""
+        if not timing_reliable:
+            res["modulation_ambiguous"] = True
+            res["modulation_conflict"] = True
+            res["confidence"] = min(
+                float(res.get("confidence", 0.0)), 0.40
+            )
+            decision = str(res.get("decision", "")).strip()
+            suffix = "timing non fiable"
+            res["decision"] = (
+                f"{decision} ; {suffix}" if decision else suffix
+            )
+        modulation = str(res.get("modulation", "?"))
+        res["modulation_label"] = (
+            f"{modulation}?" if res.get("modulation_ambiguous") else modulation
+        )
+        return res
 
     if constellation is None or not constellation.get("available"):
-        return result
+        return _finish(result)
 
     best = constellation.get("model")
     best_ks = float(constellation.get("best_ks", np.nan))
@@ -1586,6 +1712,22 @@ def classify_modulation(
     result["modulation_ring_weights"] = list(
         constellation.get("ring_weights", [])
     )
+    # Candidats encore compatibles avec la distribution radiale : ils sont
+    # publiés avec la décision pour rendre l'ambiguïté explicite (test4 :
+    # 16APSK/16QAM à 12–13 dB, indistinguables sur le seul module).
+    ks_scores = constellation.get("ks_scores") or {}
+    candidates = sorted(
+        (
+            (str(name), float(value))
+            for name, value in ks_scores.items()
+            if np.isfinite(value) and value <= CONSTELLATION_KS_AMBIGUOUS
+        ),
+        key=lambda item: item[1],
+    )
+    result["modulation_candidates"] = [
+        {"modulation": name, "ks": value}
+        for name, value in candidates[:3]
+    ]
 
     if not np.isfinite(best_ks) or best_ks > CONSTELLATION_KS_REJECT:
         # Aucun gabarit ne décrit correctement les symboles : ne pas
@@ -1601,7 +1743,7 @@ def classify_modulation(
             ),
             "modulation_source": "rejected",
         })
-        return result
+        return _finish(result)
 
     # Confiance intrinsèque du meilleur gabarit : 1 à KS ≤ 0,03, 0 à 0,09.
     ks_confidence = float(np.clip(
@@ -1632,7 +1774,7 @@ def classify_modulation(
                 ),
                 "modulation_conflict": True,
             })
-            return result
+            return _finish(result)
 
         if not single_ring and best_ks > CONSTELLATION_KS_GOOD:
             result.update({
@@ -1640,7 +1782,7 @@ def classify_modulation(
                 "decision": legacy["decision"] + " ; constellation ambiguë",
                 "modulation_conflict": True,
             })
-            return result
+            return _finish(result)
 
         if p4_corrected > P4_LIKE_THRESHOLD:
             psk = _classify_psk_order(
@@ -1676,7 +1818,7 @@ def classify_modulation(
         result["decision"] = psk["decision"] + (
             " ; anneau unique confirmé par constellation"
         )
-        return result
+        return _finish(result)
 
     # Familles d'amplitude : 16QAM / 16APSK / 32APSK.
     if best_ks <= CONSTELLATION_KS_GOOD:
@@ -1702,9 +1844,13 @@ def classify_modulation(
                 legacy["modulation"] not in (best, "?")
             ),
         })
-        return result
+        return _finish(result)
 
     if best_ks <= CONSTELLATION_KS_AMBIGUOUS:
+        candidate_names = " / ".join(
+            str(item.get("modulation"))
+            for item in result.get("modulation_candidates", [])
+        ) or best
         if legacy["modulation"] == best:
             result.update({
                 "confidence": float(np.clip(
@@ -1719,24 +1865,37 @@ def classify_modulation(
                 "modulation_source": "constellation+moments",
             })
         else:
+            # Le fit radial est ambigu, mais il désigne une famille
+            # d'amplitude (2–3 anneaux) : ne pas retomber sur une QPSK
+            # issue des seuls moments.  On publie la famille la plus
+            # probable et la liste des candidats (test4 : 16APSK/16QAM).
             result.update({
-                "confidence": min(float(legacy["confidence"]), 0.40),
-                "decision": (
-                    legacy["decision"]
-                    + f" ; constellation ambiguë {best} "
-                    f"(KS={best_ks:.3f})"
+                "modulation": best,
+                "confidence": min(
+                    max(float(legacy["confidence"]), 0.20), 0.40
                 ),
+                "margin": float(
+                    constellation.get("second_ks", np.nan) - best_ks
+                ),
+                "decision": (
+                    f"constellation {best} ambiguë (KS={best_ks:.3f}, "
+                    f"{int(constellation.get('n_rings', 0))} anneaux) ; "
+                    f"candidats {candidate_names}"
+                ),
+                "modulation_source": "constellation_ambiguous",
                 "modulation_conflict": True,
+                "modulation_ambiguous": True,
             })
-        return result
+        return _finish(result)
 
     result.update({
         "confidence": min(float(legacy["confidence"]), 0.35),
         "decision": legacy["decision"] + " ; constellation peu fiable",
         "modulation_source": "moments_fallback",
         "modulation_conflict": True,
+        "modulation_ambiguous": True,
     })
-    return result
+    return _finish(result)
 
 
 # ---------------------------------------------------------------------------
@@ -1997,6 +2156,13 @@ def analyze_carrier(
         timing_for_feature,
     )
 
+    timing_reliable = bool(
+        cyclo.get("success")
+        and np.isfinite(float(cyclo.get("prominence_db", np.nan)))
+        and float(cyclo.get("prominence_db", np.nan))
+        >= cyclo_min_prominence_db
+    )
+
     mod = classify_modulation(
         m4_corrected=m4_corrected,
         p4_corrected=p4_corrected,
@@ -2006,6 +2172,7 @@ def analyze_carrier(
         snr_db=float(snr_db),
         rail_prominence_db=rail_prominence_db,
         constellation=constellation,
+        timing_reliable=timing_reliable,
     )
 
     # P1 : décision « porteuse / bruit / inconnu ».  Une porteuse de bruit
@@ -2051,6 +2218,22 @@ def analyze_carrier(
             mod["decision"] = str(mod.get("decision", "")) + (
                 " ; signal ambigu (P1)"
             )
+
+    if mod.get("modulation") == "?":
+        mod["modulation_label"] = "?"
+    elif mod.get("modulation_ambiguous"):
+        mod["modulation_label"] = f"{mod['modulation']}?"
+    else:
+        mod["modulation_label"] = str(mod["modulation"])
+
+    # P8 : bruit de phase estimé sur les symboles déjà calés.  L'indicateur
+    # reste disponible même si la modulation est ambiguë : c'est lui qui
+    # distingue une QPSK bruitée en phase d'un simple manque de SNR.
+    phase_noise = estimate_phase_noise(
+        constellation.get("symbols") if constellation.get("available") else None,
+        symbol_rate,
+        mod["modulation"],
+    )
 
     flat = sr.get("flat_psd", np.nan)
     snr_psd_db = (
@@ -2160,6 +2343,36 @@ def analyze_carrier(
             float(offset_ratio) if offset_ratio is not None else float("nan")
         ),
         "modulation_decision": mod["decision"],
+        "modulation_ambiguous": bool(
+            mod.get("modulation_ambiguous", False)
+        ),
+        "modulation_candidates": list(
+            mod.get("modulation_candidates", [])
+        ),
+        "modulation_label": mod.get(
+            "modulation_label", mod["modulation"]
+        ),
+        "timing_reliable": bool(timing_reliable),
+        "phase_noise_available": bool(
+            phase_noise.get("available", False)
+        ),
+        "phase_noise_linewidth_hz": float(
+            phase_noise.get("linewidth_hz", np.nan)
+        ),
+        "phase_noise_linewidth_mth_hz": float(
+            phase_noise.get("linewidth_mth_hz", np.nan)
+        ),
+        "phase_noise_order": int(phase_noise.get("order", 0)),
+        "phase_noise_residual_cfo_hz": float(
+            phase_noise.get("residual_cfo_hz", np.nan)
+        ),
+        "phase_noise_resolution_hz": float(
+            phase_noise.get("resolution_hz", np.nan)
+        ),
+        "phase_noise_resolution_limited": bool(
+            phase_noise.get("resolution_limited", False)
+        ),
+        "phase_noise_flag": bool(phase_noise.get("flag", False)),
         "modulation_p8_score": mod["p8_score"],
         "modulation_offset_score": mod["offset_score"],
         "modulation_rail_score": mod.get("rail_score", np.nan),
@@ -2245,6 +2458,22 @@ def _carrier_output(
         "measured_rolloff": result["rolloff"],
         "measured_modulation": result["modulation"],
         "measured_modulation_confidence": result["modulation_confidence"],
+        "modulation_label": result.get(
+            "modulation_label", result["modulation"]
+        ),
+        "modulation_ambiguous": bool(
+            result.get("modulation_ambiguous", False)
+        ),
+        "modulation_candidates": list(
+            result.get("modulation_candidates", [])
+        ),
+        "symbol_timing_reliable": bool(
+            result.get("cyclospectrum_phase_reliable", True)
+        ),
+        "phase_noise_flag": bool(result.get("phase_noise_flag", False)),
+        "phase_noise_linewidth_hz": result.get(
+            "phase_noise_linewidth_hz", np.nan
+        ),
         "cyclospectrum_peak_phase_rad": result["cyclospectrum_peak_phase_rad"],
         "symbol_timing_offset_s": result["symbol_timing_offset_s"],
         "analysis": {
@@ -2320,6 +2549,32 @@ def _carrier_output(
             "p8_corrected": result["p8_corrected"],
             "iq_offset_ratio": result["iq_offset_ratio"],
             "modulation_decision": result["modulation_decision"],
+            "modulation_ambiguous": result.get("modulation_ambiguous", False),
+            "modulation_candidates": result.get("modulation_candidates", []),
+            "modulation_label": result.get(
+                "modulation_label", result["modulation"]
+            ),
+            "timing_reliable": result.get("timing_reliable", True),
+            "phase_noise_available": result.get(
+                "phase_noise_available", False
+            ),
+            "phase_noise_linewidth_hz": result.get(
+                "phase_noise_linewidth_hz", np.nan
+            ),
+            "phase_noise_linewidth_mth_hz": result.get(
+                "phase_noise_linewidth_mth_hz", np.nan
+            ),
+            "phase_noise_order": result.get("phase_noise_order", 0),
+            "phase_noise_residual_cfo_hz": result.get(
+                "phase_noise_residual_cfo_hz", np.nan
+            ),
+            "phase_noise_resolution_hz": result.get(
+                "phase_noise_resolution_hz", np.nan
+            ),
+            "phase_noise_resolution_limited": result.get(
+                "phase_noise_resolution_limited", False
+            ),
+            "phase_noise_flag": result.get("phase_noise_flag", False),
             "rail_prominence_db": result.get("rail_prominence_db"),
             "modulation_rail_score": result.get("modulation_rail_score"),
             "modulation_p8_score": result["modulation_p8_score"],

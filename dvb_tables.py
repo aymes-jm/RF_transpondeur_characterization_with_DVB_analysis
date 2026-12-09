@@ -151,6 +151,11 @@ HEADER_LEN = 90
 PLS_LEN = 64
 PILOT_BLOCK = 36
 SLOT_LEN = 90
+# Trame dummy DVB-S2 : PLHEADER + 36 slots de symboles non modulés.
+# Réf. EN 302 307-1 §5.5.1 (37 slots au total).  Le PLS vaut 0
+# (MODCOD=0, FECFRAME normal, sans pilotes), d'où l'ambiguïté avec une
+# trame QPSK 1/4 normale : seule la longueur permet de trancher.
+DUMMY_FRAME_LEN = 37 * SLOT_LEN
 
 
 def frame_length(standard, modcod, pilots, fec_type="NORMAL"):

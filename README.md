@@ -800,6 +800,29 @@ publiée (`modulation_source = "dvb_pls"`, `modulation_blind` conservé) et
 le roll-off est calé sur 0,20/0,25/0,35 avec `rolloff_dvb_residual` ; le
 verrou de mesure reste refusé si le canal était déjà tronqué.
 
+#### Trames dummy DVB-S2
+
+Une trame dummy DVB-S2 est un PLHEADER suivi de **36 slots de symboles non
+modulés**, soit `37 × 90 = 3330` symboles. Son PLS vaut 0 (MODCOD 0,
+FECFRAME normal, sans pilotes) — la même valeur qu'une trame QPSK 1/4
+normale. Le détecteur tranche sur la position du SOF suivant :
+
+- SOF trouvé à **3330 symboles** → `dummy = true`, `frame_type = "dummy"`,
+  `dvb_modcod = "DUMMY"`, `dvb_frame_len = 3330` ;
+- SOF trouvé à la longueur FEC normale (32 490 pour QPSK 1/4) → trame
+  normale, `dummy = false`.
+
+Une trame dummy ne porte pas de modulation de charge utile : la modulation
+mesurée par `analyze.py` est **conservée** (`modulation_source =
+"dvb_dummy"`) au lieu d'être remplacée par le QPSK 1/4 du PLS. Le compteur
+`dvb_detection.n_dummy` et les champs `dvb_dummy` / `dvb_frame_type` sont
+publiés par porteuse.
+
+`test_dvb_dummy.py` vérifie trois trames dummy, une trame QPSK 1/4 normale,
+les champs de `detect_one` et l'intégration `detect_carriers_dvb`. Cette
+détection couvre **DVB-S2** ; le PLS 0 des trames dummy DVB-S2X n'est pas
+encore ajouté au codebook S2X.
+
 ### 7. Synthèse — `summarize.py`
 
 ```bash

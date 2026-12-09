@@ -19,6 +19,7 @@ from scipy import signal
 
 from dvb_tables import (
     SOF_LEN, SOF_BITS, HEADER_LEN,
+    DUMMY_FRAME_LEN,
     S2_CODES, S2X_CODES,
     S2_MODCOD_TABLE, S2X_MODCOD_TABLE,
     frame_length, pi2_bpsk_modulate, pi2_bpsk_soft,
@@ -277,6 +278,19 @@ class DVB_Detector:
             expected_len = frame_length(
                 std_key, modcod_key, pilots, fec_type
             )
+            # Trame dummy DVB-S2 : PLS = 0 (MODCOD 0, FECFRAME normal,
+            # sans pilotes), PLHEADER + 36 slots non modulés = 3330
+            # symboles.  Le même PLS désigne une QPSK 1/4 normale ; on
+            # tranche sur la position du SOF suivant.
+            dummy = False
+            frame_type = "normal"
+            if std_key == "S2" and key == (0, 0, 0):
+                if self._verify_next_sof(
+                    iq, start, DUMMY_FRAME_LEN, pn
+                ):
+                    dummy = True
+                    frame_type = "dummy"
+                    expected_len = int(DUMMY_FRAME_LEN)
             next_ok = self._verify_next_sof(iq, start, expected_len, pn)
 
             score = metric + (0.01 if next_ok else 0.0)
@@ -286,6 +300,7 @@ class DVB_Detector:
                 "metric": metric, "margin": margin,
                 "standard": std_key,
                 "key": key, "rotation": rotation,
+                "dummy": bool(dummy), "frame_type": frame_type,
                 "expected_frame_len": expected_len,
                 "next_sof": next_ok, "accepted": True,
             })
@@ -294,6 +309,7 @@ class DVB_Detector:
                 best = (
                     score, standard, modcod_key, pilots, fec_type,
                     expected_len, metric, start, peak, rotation, next_ok,
+                    dummy, frame_type,
                 )
 
         if best is None:
@@ -302,14 +318,19 @@ class DVB_Detector:
 
         (_score, standard, modcod_key, pilots, fec_type,
          expected_frame_len, metric, start, peak, rotation,
-         next_ok) = best
-        name = self._modcod_name(standard, modcod_key)
+         next_ok, dummy, frame_type) = best
+        name = (
+            "DUMMY" if dummy
+            else self._modcod_name(standard, modcod_key)
+        )
         debug["best"] = {
             "standard": standard,
             "modcod": modcod_key,
             "name": name,
             "pilots": pilots,
             "fec_type": fec_type,
+            "dummy": bool(dummy),
+            "frame_type": frame_type,
             "expected_frame_len": expected_frame_len,
             "metric": metric,
             "start": start,

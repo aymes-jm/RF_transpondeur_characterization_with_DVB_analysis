@@ -59,6 +59,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 from detector import DVB_Detector
+from dvb_tables import DUMMY_FRAME_LEN
 
 try:
     import detecteur_dvbs as dvbs_detector
@@ -233,21 +234,30 @@ def _reconcile_dvb_with_analysis(
     analysis["modulation_blind"] = blind
 
     if detected:
-        dvb_modulation = str(result.get("modulation") or "").upper().replace(
-            "-", ""
-        )
-        if dvb_modulation:
-            analysis["modulation_source"] = "dvb_pls"
-            analysis["modulation"] = dvb_modulation
-            analysis["modulation_conflict"] = bool(
-                blind and blind != "?" and blind != dvb_modulation
-            )
-            carrier_out["measured_modulation"] = dvb_modulation
-            carrier_out["modulation_source"] = "dvb_pls"
-            carrier_out["modulation_blind"] = blind
-            carrier_out["modulation_conflict"] = bool(
-                analysis["modulation_conflict"]
-            )
+        # Une trame dummy n'a pas de modulation de charge utile : le PLS
+        # vaut 0 (QPSK 1/4) mais les 36 slots sont non modulés.  On ne
+        # remplace donc pas la modulation mesurée par l'analyse.
+        if not result.get("dummy"):
+            dvb_modulation = str(
+                result.get("modulation") or ""
+            ).upper().replace("-", "")
+            if dvb_modulation:
+                analysis["modulation_source"] = "dvb_pls"
+                analysis["modulation"] = dvb_modulation
+                analysis["modulation_conflict"] = bool(
+                    blind and blind != "?" and blind != dvb_modulation
+                )
+                carrier_out["measured_modulation"] = dvb_modulation
+                carrier_out["modulation_source"] = "dvb_pls"
+                carrier_out["modulation_blind"] = blind
+                carrier_out["modulation_conflict"] = bool(
+                    analysis["modulation_conflict"]
+                )
+        else:
+            analysis["modulation_source"] = "dvb_dummy"
+            analysis["dvb_dummy"] = True
+            carrier_out["dvb_dummy"] = True
+            carrier_out["modulation_source"] = "dvb_dummy"
 
         raw = analysis.get("rolloff_raw")
         if raw is not None and np.isfinite(float(raw)):
@@ -294,6 +304,8 @@ def _empty_result(reason: str) -> Dict[str, Any]:
         "standard": "AUTRE",
         "modcod": None,
         "modcod_key": None,
+        "dummy": False,
+        "frame_type": None,
         "modulation": None,
         "pilots": None,
         "fec_type": None,
@@ -332,16 +344,25 @@ def detect_one(
 
     best = debug.get("best")
     detected = standard in ("DVB-S2", "DVB-S2X") and best is not None
+    is_dummy = bool(detected and best and best.get("dummy"))
     result: Dict[str, Any] = {
         "detected": bool(detected),
         "standard": standard,
         "modcod": modcod if detected else None,
         "modcod_key": best.get("modcod") if best else None,
+        "dummy": is_dummy,
+        "frame_type": (
+            best.get("frame_type", "normal") if detected and best else None
+        ),
         "modulation": (
-            str(modcod).split()[0] if detected and modcod else None
+            None if is_dummy
+            else (str(modcod).split()[0] if detected and modcod else None)
         ),
         "pilots": bool(pilots) if detected and pilots is not None else None,
-        "fec_type": best.get("fec_type") if best else None,
+        "fec_type": (
+            "DUMMY" if is_dummy
+            else (best.get("fec_type") if best else None)
+        ),
         "metric": float(best["metric"]) if best else None,
         "margin": None,
         "start_symbol": int(best["start"]) if best else None,
@@ -468,6 +489,7 @@ def detect_carriers_dvb(
     n_detected = 0
     n_s2 = 0
     n_s2x = 0
+    n_dummy = 0
     n_dvbs = 0
     n_dvbs_attempts = 0
     n_no_symbols = 0
@@ -552,6 +574,12 @@ def detect_carriers_dvb(
         carrier_out["dvb_fec_type"] = (
             result.get("fec_type") if detected else None
         )
+        carrier_out["dvb_dummy"] = (
+            bool(result.get("dummy")) if detected else False
+        )
+        carrier_out["dvb_frame_type"] = (
+            result.get("frame_type") if detected else None
+        )
         carrier_out["dvb_frame_len"] = (
             result.get("expected_frame_len") if detected else None
         )
@@ -560,6 +588,8 @@ def detect_carriers_dvb(
 
         if detected:
             n_detected += 1
+            if result.get("dummy"):
+                n_dummy += 1
             if result["standard"] == "DVB-S":
                 n_dvbs += 1
             elif result["standard"] == "DVB-S2":
@@ -578,12 +608,13 @@ def detect_carriers_dvb(
                     f"TS={result['n_ts_packets']} paquets"
                 )
             elif detected:
+                frame = "dummy" if result.get("dummy") else "normale"
                 print(
                     f"  [#{cid:02d}] {result['standard']:7s}  "
                     f"{str(result['modcod']):14s}  "
                     f"pilotes={'oui' if result['pilots'] else 'non':3s}  "
                     f"metric={result['metric']:.3f}  "
-                    f"SOF@{result['start_symbol']}"
+                    f"trame={frame:7s} SOF@{result['start_symbol']}"
                 )
             else:
                 reason = result.get("reason") or "pas d'en-tête DVB"
@@ -624,6 +655,8 @@ def detect_carriers_dvb(
         "n_dvb_s": int(n_dvbs),
         "n_dvb_s2": int(n_s2),
         "n_dvb_s2x": int(n_s2x),
+        "n_dummy": int(n_dummy),
+        "dummy_frame_len": int(DUMMY_FRAME_LEN),
         "n_dvbs_attempts": int(n_dvbs_attempts),
         "n_ts_written": int(n_ts_written),
         "n_no_symbols": int(n_no_symbols),
@@ -649,6 +682,7 @@ def print_summary(
     print(f"    dont DVB-S         : {metadata['n_dvb_s']:10d}")
     print(f"    dont DVB-S2        : {metadata['n_dvb_s2']:10d}")
     print(f"    dont DVB-S2X       : {metadata['n_dvb_s2x']:10d}")
+    print(f"    dont trames dummy  : {metadata.get('n_dummy', 0):10d}")
     print(f"  Essais DVB-S         : {metadata['n_dvbs_attempts']:10d}")
     print(f"  Trames TS écrites    : {metadata.get('n_ts_written', 0):10d}")
     ts_dir = (metadata.get("parameters") or {}).get("ts_dir")

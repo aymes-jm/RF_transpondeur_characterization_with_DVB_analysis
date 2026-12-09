@@ -173,6 +173,25 @@ class DVB_Detector:
     # ------------------------------------------------------------
     # Vérification du SOF suivant
     # ------------------------------------------------------------
+    def _payload_flatness(self, iq, start):
+        """Dispersion complexe du payload d'une trame dummy S2.
+
+        Les 36 slots d'une dummy sont non modulés : le symbole est
+        constant.  Une charge utile QPSK normale a une dispersion
+        complexe de l'ordre de l'amplitude du signal.  Ce critère sert
+        de repli lorsque la dummy est la dernière trame du fichier et
+        qu'aucun SOF suivant ne permet de vérifier la longueur 3330.
+        """
+        lo = int(start) + HEADER_LEN
+        hi = min(int(iq.size), int(start) + int(DUMMY_FRAME_LEN))
+        if hi - lo < 100:
+            return float("nan")
+        payload = iq[lo:hi]
+        mean_abs = float(np.mean(np.abs(payload)))
+        if mean_abs <= 1e-12:
+            return float("inf")
+        return float(np.std(payload) / mean_abs)
+
     def _verify_next_sof(self, iq, start, expected_length, pn):
         """Cherche un SOF à start + expected_length (± tolérance)."""
         if expected_length is None:
@@ -284,16 +303,34 @@ class DVB_Detector:
             # tranche sur la position du SOF suivant.
             dummy = False
             frame_type = "normal"
+            payload_flatness = float("nan")
             if std_key == "S2" and key == (0, 0, 0):
-                if self._verify_next_sof(
+                payload_flatness = self._payload_flatness(iq, start)
+                dummy_next = self._verify_next_sof(
                     iq, start, DUMMY_FRAME_LEN, pn
-                ):
+                )
+                dummy_flat = bool(
+                    np.isfinite(payload_flatness)
+                    and payload_flatness < 0.60
+                )
+                if dummy_next or dummy_flat:
                     dummy = True
                     frame_type = "dummy"
                     expected_len = int(DUMMY_FRAME_LEN)
+            elif std_key == "S2X" and key == (0, 0):
+                # En DVB-S2X, PLS = 0 est le code dédié des trames dummy
+                # conventionnelles : aucune ambiguïté avec un MODCOD.
+                payload_flatness = self._payload_flatness(iq, start)
+                dummy = True
+                frame_type = "dummy"
+                expected_len = int(DUMMY_FRAME_LEN)
             next_ok = self._verify_next_sof(iq, start, expected_len, pn)
 
             score = metric + (0.01 if next_ok else 0.0)
+            candidate_name = (
+                "DUMMY" if dummy
+                else self._modcod_name(standard, modcod_key)
+            )
             debug["candidates"].append({
                 "start": start, "peak": peak,
                 "threshold_sof": threshold_sof,
@@ -301,6 +338,8 @@ class DVB_Detector:
                 "standard": std_key,
                 "key": key, "rotation": rotation,
                 "dummy": bool(dummy), "frame_type": frame_type,
+                "payload_flatness": float(payload_flatness),
+                "name": candidate_name,
                 "expected_frame_len": expected_len,
                 "next_sof": next_ok, "accepted": True,
             })
@@ -311,6 +350,26 @@ class DVB_Detector:
                     expected_len, metric, start, peak, rotation, next_ok,
                     dummy, frame_type,
                 )
+
+        # Inventaire des MODCOD réellement décodés dans le flux : VCM/ACM
+        # (plusieurs MODCOD) et trames dummy (nom "DUMMY").  Les doublons
+        # sont comptés pour distinguer un MODCOD majoritaire d'un candidat
+        # isolé, mais tous les noms acceptés restent publiés.
+        accepted = [
+            c for c in debug["candidates"] if c.get("accepted")
+        ]
+        counts: dict[str, int] = {}
+        for candidate in accepted:
+            name = str(candidate.get("name") or "?")
+            counts[name] = counts.get(name, 0) + 1
+        ordered_counts = sorted(
+            counts.items(), key=lambda item: (-item[1], item[0])
+        )
+        debug["modcod_list"] = [name for name, _ in ordered_counts]
+        debug["modcod_counts"] = {
+            name: int(count) for name, count in ordered_counts
+        }
+        debug["n_pls_accepted"] = int(len(accepted))
 
         if best is None:
             debug["reason"] = "aucun PLS valide"
@@ -348,6 +407,8 @@ class DVB_Detector:
             fec_type = "SHORT" if short else "NORMAL"
             return "DVB-S2", modcod, pilots, fec_type
         pls_no_pilots, pilots = key
+        if int(pls_no_pilots) == 0:
+            return "DVB-S2X", 0, pilots, "DUMMY"
         fec_type = S2X_MODCOD_TABLE.get(
             pls_no_pilots, (None, None, "NORMAL")
         )[2]
@@ -359,6 +420,8 @@ class DVB_Detector:
             return S2_MODCOD_TABLE.get(
                 modcod_key, (f"MODCOD {modcod_key}", 0)
             )[0]
+        if int(modcod_key) == 0:
+            return "DUMMY"
         return S2X_MODCOD_TABLE.get(
             modcod_key, (f"PLS {modcod_key}", 0, "NORMAL")
         )[0]

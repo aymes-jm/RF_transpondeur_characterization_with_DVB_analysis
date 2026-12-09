@@ -306,6 +306,10 @@ def _empty_result(reason: str) -> Dict[str, Any]:
         "modcod_key": None,
         "dummy": False,
         "frame_type": None,
+        "modcod_list": [],
+        "modcod_counts": {},
+        "n_pls_accepted": 0,
+        "multi_modcod": False,
         "modulation": None,
         "pilots": None,
         "fec_type": None,
@@ -350,6 +354,18 @@ def detect_one(
         "standard": standard,
         "modcod": modcod if detected else None,
         "modcod_key": best.get("modcod") if best else None,
+        "modcod_list": (
+            list(debug.get("modcod_list", [])) if detected else []
+        ),
+        "modcod_counts": (
+            dict(debug.get("modcod_counts", {})) if detected else {}
+        ),
+        "n_pls_accepted": (
+            int(debug.get("n_pls_accepted", 0)) if detected else 0
+        ),
+        "multi_modcod": bool(
+            detected and len(debug.get("modcod_list", [])) > 1
+        ),
         "dummy": is_dummy,
         "frame_type": (
             best.get("frame_type", "normal") if detected and best else None
@@ -490,6 +506,7 @@ def detect_carriers_dvb(
     n_s2 = 0
     n_s2x = 0
     n_dummy = 0
+    n_multi_modcod = 0
     n_dvbs = 0
     n_dvbs_attempts = 0
     n_no_symbols = 0
@@ -564,6 +581,16 @@ def detect_carriers_dvb(
             result["standard"] if detected else None
         )
         carrier_out["dvb_modcod"] = result["modcod"] if detected else None
+        carrier_out["dvb_modcod_list"] = (
+            list(result.get("modcod_list") or []) if detected else None
+        )
+        carrier_out["dvb_modcod_counts"] = (
+            dict(result.get("modcod_counts") or {})
+            if detected else None
+        )
+        carrier_out["dvb_multi_modcod"] = bool(
+            detected and result.get("multi_modcod")
+        )
         carrier_out["dvb_modulation"] = (
             result["modulation"] if detected else None
         )
@@ -590,6 +617,8 @@ def detect_carriers_dvb(
             n_detected += 1
             if result.get("dummy"):
                 n_dummy += 1
+            if result.get("multi_modcod"):
+                n_multi_modcod += 1
             if result["standard"] == "DVB-S":
                 n_dvbs += 1
             elif result["standard"] == "DVB-S2":
@@ -656,6 +685,7 @@ def detect_carriers_dvb(
         "n_dvb_s2": int(n_s2),
         "n_dvb_s2x": int(n_s2x),
         "n_dummy": int(n_dummy),
+        "n_multi_modcod": int(n_multi_modcod),
         "dummy_frame_len": int(DUMMY_FRAME_LEN),
         "n_dvbs_attempts": int(n_dvbs_attempts),
         "n_ts_written": int(n_ts_written),
@@ -683,6 +713,7 @@ def print_summary(
     print(f"    dont DVB-S2        : {metadata['n_dvb_s2']:10d}")
     print(f"    dont DVB-S2X       : {metadata['n_dvb_s2x']:10d}")
     print(f"    dont trames dummy  : {metadata.get('n_dummy', 0):10d}")
+    print(f"    dont VCM/ACM       : {metadata.get('n_multi_modcod', 0):10d}")
     print(f"  Essais DVB-S         : {metadata['n_dvbs_attempts']:10d}")
     print(f"  Trames TS écrites    : {metadata.get('n_ts_written', 0):10d}")
     ts_dir = (metadata.get("parameters") or {}).get("ts_dir")
@@ -713,6 +744,15 @@ def print_summary(
                     f"{str(dvb.get('modcod', '?')):19s} "
                     f"{pilots:7s} {metric}"
                 )
+                modcods = dvb.get("modcod_list") or []
+                if len(modcods) > 1 or "DUMMY" in modcods:
+                    counts = dvb.get("modcod_counts") or {}
+                    detail = ", ".join(
+                        f"{name}×{int(counts.get(name, 1))}"
+                        for name in modcods
+                    )
+                    kind = "VCM/ACM" if len(modcods) > 1 else "dummy"
+                    print(f"       MODCODs PLS ({kind}) : {detail}")
             else:
                 reason = str(dvb.get("reason") or "pas d'en-tête")
                 dvbs_reason = dvb.get("dvbs_reason")

@@ -310,6 +310,9 @@ def _carrier_state(carrier: Dict[str, Any]) -> str:
 
 
 def _carrier_modcod(carrier: Dict[str, Any]) -> str:
+    modcods = carrier.get("dvb_modcod_list") or []
+    if modcods:
+        return " / ".join(str(name) for name in modcods)
     if carrier.get("dvb_modcod"):
         return str(carrier["dvb_modcod"])
     if carrier.get("dvb_code_rate"):
@@ -1208,7 +1211,7 @@ class CarrierTable(ttk.Frame):
         ("evm", "EVM (%)", 72),
         ("dvb", "DVB", 75),
         ("fec", "Trame", 70),
-        ("modcod", "MODCOD / rendement", 150),
+        ("modcod", "MODCODs (PLS)", 240),
         ("pilots", "Pilotes", 65),
         ("state", "État", 90),
     )

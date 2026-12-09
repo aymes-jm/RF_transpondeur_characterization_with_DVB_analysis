@@ -809,17 +809,41 @@ publiée (`modulation_source = "dvb_pls"`, `modulation_blind` conservé) et
 le roll-off est calé sur 0,20/0,25/0,35 avec `rolloff_dvb_residual` ; le
 verrou de mesure reste refusé si le canal était déjà tronqué.
 
-#### Trames dummy DVB-S2
+#### Inventaire des MODCOD (VCM/ACM)
 
-Une trame dummy DVB-S2 est un PLHEADER suivi de **36 slots de symboles non
+Le détecteur ne publie pas seulement le MODCOD de la meilleure trame : il
+inventorie **tous les PLS acceptés** dans le flux. Par porteuse :
+
+- `dvb_modcod_list` : noms uniques triés par nombre de décodages
+  (`["QPSK 2/3", "8PSK 3/4", "DUMMY"]`) ;
+- `dvb_modcod_counts` : nombre de trames par nom ;
+- `dvb_multi_modcod` : vrai si plusieurs MODCOD ou `DUMMY` coexistent
+  (VCM/ACM ou flux avec dummy) ;
+- `dvb_modcod` reste le MODCOD dominant de la trame la mieux notée.
+
+Le terminal affiche une ligne `MODCODs PLS (VCM/ACM) : …` et
+`summarize.py`/la GUI affichent la liste. L’inventaire est borné par
+`--max-candidates` (nombre de pics SOF examinés) ; l’augmenter permet de
+couvrir davantage de trames d’un long flux VCM.
+
+#### Trames dummy DVB-S2 / DVB-S2X
+
+Une trame dummy est un PLHEADER suivi de **36 slots de symboles non
 modulés**, soit `37 × 90 = 3330` symboles. Son PLS vaut 0 (MODCOD 0,
-FECFRAME normal, sans pilotes) — la même valeur qu'une trame QPSK 1/4
-normale. Le détecteur tranche sur la position du SOF suivant :
+FECFRAME normal, sans pilotes). En DVB-S2, c'est la même valeur qu'une
+trame QPSK 1/4 normale ; en DVB-S2X, PLS 0 est le code dédié aux trames
+dummy. Pour DVB-S2, le détecteur tranche sur la position du SOF suivant :
 
 - SOF trouvé à **3330 symboles** → `dummy = true`, `frame_type = "dummy"`,
   `dvb_modcod = "DUMMY"`, `dvb_frame_len = 3330` ;
 - SOF trouvé à la longueur FEC normale (32 490 pour QPSK 1/4) → trame
-  normale, `dummy = false`.
+  normale, `dummy = false` ;
+- si aucun SOF suivant n'est disponible (dummy en fin de fichier), la
+  **dispersion complexe du payload** après le PLHEADER tranche : un
+  payload non modulé (constante) est classé dummy, un payload QPSK
+  aléatoire reste normal.
+
+`DUMMY` apparaît aussi dans `dvb_modcod_list` / `dvb_modcod_counts`.
 
 Une trame dummy ne porte pas de modulation de charge utile : la modulation
 mesurée par `analyze.py` est **conservée** (`modulation_source =
@@ -827,10 +851,13 @@ mesurée par `analyze.py` est **conservée** (`modulation_source =
 `dvb_detection.n_dummy` et les champs `dvb_dummy` / `dvb_frame_type` sont
 publiés par porteuse.
 
-`test_dvb_dummy.py` vérifie trois trames dummy, une trame QPSK 1/4 normale,
-les champs de `detect_one` et l'intégration `detect_carriers_dvb`. Cette
-détection couvre **DVB-S2** ; le PLS 0 des trames dummy DVB-S2X n'est pas
-encore ajouté au codebook S2X.
+`test_dvb_dummy.py` vérifie trois trames dummy DVB-S2, une trame QPSK 1/4
+normale, les champs de `detect_one` et l'intégration
+`detect_carriers_dvb`. `test_dvb_modcod_list.py` vérifie l'inventaire VCM
+DVB-S2 (QPSK 1/4, 8PSK 3/5, 16APSK 2/3), l'inventaire VCM DVB-S2X
+(QPSK 13/45, 8PSK 23/36, 16APSK 1/2-L), les trames dummy S2 et S2X, et la
+présence de `DUMMY` dans la liste. Le PLS 0 des trames dummy DVB-S2X est
+ajouté au codebook S2X et publié comme `DUMMY`.
 
 ### 7. Synthèse — `summarize.py`
 

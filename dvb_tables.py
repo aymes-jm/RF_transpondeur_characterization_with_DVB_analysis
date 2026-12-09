@@ -173,6 +173,9 @@ def frame_length(standard, modcod, pilots, fec_type="NORMAL"):
         table = S2_MODCOD_TABLE
         key = modcod
     else:
+        # En DVB-S2X, PLS 0 désigne la trame dummy conventionnelle.
+        if int(modcod) == 0:
+            return int(DUMMY_FRAME_LEN)
         table = S2X_MODCOD_TABLE
         key = modcod
 
@@ -242,6 +245,11 @@ def build_codebooks():
     for pls in sorted(S2X_MODCOD_TABLE):
         for pilots in (0, 1):
             s2x_codes[(pls, pilots)] = encode_pls_s2x(pls, pilots)
+
+    # Trame dummy DVB-S2X : PLS = 0 (conventionnelle, sans pilotes).
+    # Ce code n'est pas un MODCOD de la table 17a ; il est ajouté au
+    # codebook pour pouvoir le décoder et le publier comme "DUMMY".
+    s2x_codes[(0, 0)] = encode_pls_s2x(0, 0)
 
     return s2_codes, s2x_codes
 

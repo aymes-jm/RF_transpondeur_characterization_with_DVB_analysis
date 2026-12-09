@@ -724,6 +724,25 @@ def build_summary_figure(
                 family="monospace",
                 color="#0f766e", zorder=3,
             )
+            modcods = carrier.get("dvb_modcod_list") or []
+            if len(modcods) > 1 or "DUMMY" in modcods:
+                counts = carrier.get("dvb_modcod_counts") or {}
+                shown = modcods if len(modcods) <= 3 else modcods[:3] + [
+                    f"+{len(modcods) - 3}"
+                ]
+                detail = ", ".join(
+                    f"{name}×{int(counts.get(name, 1))}"
+                    for name in shown
+                )
+                ax.text(
+                    text_x, 0.165,
+                    f"MODCODs: {detail}",
+                    transform=ax.transAxes,
+                    ha="left", va="top",
+                    fontsize=5.2,
+                    family="monospace",
+                    color="#0f766e", zorder=3,
+                )
 
         extra = []
         if snr is not None:

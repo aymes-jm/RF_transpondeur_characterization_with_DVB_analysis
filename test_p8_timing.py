@@ -189,6 +189,79 @@ def check_modulation_arbitration() -> bool:
     return ok and ok_qpsk
 
 
+def check_oqpsk_vs_16qam() -> bool:
+    print("\n=== P8 : OQPSK bas SNR vs constellation 16QAM ===")
+    # Constellation radiale d'un OQPSK échantillonné en mode aligné : deux
+    # anneaux apparents qui ressemblent à du 16QAM (cas du dernier run).
+    constellation = {
+        "available": True,
+        "model": "16QAM",
+        "best_ks": 0.057,
+        "second_model": "16APSK",
+        "second_ks": 0.062,
+        "n_rings": 2,
+        "ring_weights": [0.72, 0.28],
+        "single_ring": False,
+        "ks_scores": {"16QAM": 0.057, "16APSK": 0.062, "QPSK": 0.090},
+    }
+    oqpsk = An.classify_modulation(
+        m4_corrected=1.278,
+        p4_corrected=0.672,
+        p8_corrected=0.742,
+        offset_ratio=1.002,
+        rolloff_raw=0.10,
+        snr_db=5.4,
+        rail_prominence_db=19.9,
+        constellation=constellation,
+        timing_reliable=True,
+    )
+    ok_oqpsk = (
+        oqpsk.get("modulation") == "OQPSK"
+        and oqpsk.get("modulation_source") == "oqpsk_evidence"
+        and oqpsk.get("modulation_label") == "OQPSK?"
+        and float(oqpsk.get("confidence", 1.0)) <= 0.40
+    )
+    print(
+        f"  {'OK' if ok_oqpsk else 'ÉCHEC'}    OQPSK 5,4 dB : "
+        f"mod={oqpsk.get('modulation')} "
+        f"label={oqpsk.get('modulation_label')} "
+        f"src={oqpsk.get('modulation_source')} "
+        f"conf={oqpsk.get('confidence'):.2f}"
+    )
+
+    # Vrai 16QAM : offset_ratio ~1,19 et raies négatives -> 16QAM conservé.
+    true_qam = An.classify_modulation(
+        m4_corrected=1.502,
+        p4_corrected=0.458,
+        p8_corrected=1.538,
+        offset_ratio=1.186,
+        rolloff_raw=0.15,
+        snr_db=12.2,
+        rail_prominence_db=-2.99,
+        constellation={
+            **constellation,
+            "model": "16QAM",
+            "best_ks": 0.015,
+            "second_model": "16APSK",
+            "second_ks": 0.050,
+            "n_rings": 3,
+            "ring_weights": [0.25, 0.50, 0.25],
+            "ks_scores": {"16QAM": 0.015, "16APSK": 0.050},
+        },
+        timing_reliable=True,
+    )
+    ok_qam = (
+        true_qam.get("modulation") == "16QAM"
+        and true_qam.get("modulation_source") == "constellation"
+    )
+    print(
+        f"  {'OK' if ok_qam else 'ÉCHEC'}    16QAM réel : "
+        f"mod={true_qam.get('modulation')} "
+        f"src={true_qam.get('modulation_source')}"
+    )
+    return ok_oqpsk and ok_qam
+
+
 # ---------------------------------------------------------------------------
 # 2. Bruit de phase
 # ---------------------------------------------------------------------------
@@ -308,6 +381,7 @@ def main() -> int:
     print("=" * 74)
     checks = [
         ("arbitrage modulation", check_modulation_arbitration()),
+        ("OQPSK vs 16QAM", check_oqpsk_vs_16qam()),
         ("bruit de phase", check_phase_noise_indicator()),
         ("timing aveugle", check_blind_timing()),
         ("suivi de phase", check_phase_tracking()),

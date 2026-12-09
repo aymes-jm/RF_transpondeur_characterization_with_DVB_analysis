@@ -718,6 +718,15 @@ Trois contrôles supplémentaires évitent de publier une mesure fausse :
   propre reste à ~3–6 Hz ; les QPSK affectées du cas réel test4 atteignent
   35–44 Hz. La GUI et `summarize.py` affichent « bruit de phase » et
   « timing non fiable » sur la vignette.
+- **P8 — OQPSK bas SNR.** Une constellation d'amplitude calculée en
+  échantillonnage **aligné** ne masque plus une OQPSK : si le rapport
+  d'énergie I/Q à T/2 vaut ~1 (`offset_ratio`) ou si les moments
+  désignent OQPSK, la modulation publiée reste `OQPSK?`
+  (`modulation_source = "oqpsk_evidence"`), et non `16QAM?`. Sans cette
+  règle, les deux raies d'une OQPSK échantillonnée au même instant
+  forment deux nuages elliptiques (horizontal ou vertical) que le fit
+  radial prend pour deux anneaux 16QAM. La démodulation OQPSK prélève
+  alors Q à +T/2 et retrouve les quatre amas.
 
 Le coût de l'analyse est borné sans changer la mesure de `Rs`/`α` :
 

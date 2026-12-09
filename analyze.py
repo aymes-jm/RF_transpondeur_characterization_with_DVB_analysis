@@ -1820,6 +1820,43 @@ def classify_modulation(
         )
         return _finish(result)
 
+    # Une constellation d'amplitude calculée en échantillonnage aligné ne
+    # doit pas masquer une OQPSK : le rapport d'énergie I/Q à T/2 vaut ~1
+    # pour OQPSK (~1,2 pour QPSK/16QAM), et les raies I²/Q² sont fortes.
+    offset_is_oqpsk = bool(
+        offset_ratio is not None
+        and np.isfinite(offset_ratio)
+        and abs(float(offset_ratio) - 1.0) <= 0.01
+    )
+    if best in ("16QAM", "16APSK", "32APSK") and (
+        legacy["modulation"] == "OQPSK"
+        or offset_is_oqpsk
+    ):
+        offset_text = (
+            f"{float(offset_ratio):.3f}"
+            if offset_ratio is not None else "n/a"
+        )
+        rail_text = (
+            f"{float(rail_prominence_db):.1f} dB"
+            if rail_prominence_db is not None else "n/a"
+        )
+        result.update({
+            "modulation": "OQPSK",
+            "confidence": min(
+                float(legacy.get("confidence", 0.0)), 0.40
+            ),
+            "margin": float(legacy.get("margin", 0.0)),
+            "decision": (
+                f"OQPSK (offset_ratio={offset_text}, "
+                f"raies I²/Q²={rail_text}) ; constellation {best} "
+                "ignorée car calculée en échantillonnage aligné"
+            ),
+            "modulation_source": "oqpsk_evidence",
+            "modulation_conflict": True,
+            "modulation_ambiguous": True,
+        })
+        return _finish(result)
+
     # Familles d'amplitude : 16QAM / 16APSK / 32APSK.
     if best_ks <= CONSTELLATION_KS_GOOD:
         result.update({

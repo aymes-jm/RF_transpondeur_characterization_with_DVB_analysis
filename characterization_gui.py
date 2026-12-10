@@ -320,21 +320,83 @@ def _carrier_modcod(carrier: Dict[str, Any]) -> str:
     return "—"
 
 
+def _carrier_majority_modcod(carrier: Dict[str, Any]) -> Optional[str]:
+    modcod = carrier.get("dvb_majority_modcod")
+    if modcod:
+        return str(modcod)
+    if carrier.get("dvb_modcod"):
+        return str(carrier["dvb_modcod"])
+    return None
+
+
 def _carrier_pilots(carrier: Dict[str, Any]) -> str:
     standard = str(carrier.get("dvb_standard") or "")
     if "S2" not in standard:
         return "—"
-    pilots = carrier.get("dvb_pilots")
+    pilots = carrier.get("dvb_majority_pilots")
+    if pilots is None:
+        pilots = carrier.get("dvb_pilots")
     if pilots is None:
         return "—"
     return "oui" if pilots else "non"
 
 
 def _carrier_fec_type(carrier: Dict[str, Any]) -> str:
-    fec_type = carrier.get("dvb_fec_type")
+    fec_type = carrier.get("dvb_majority_fec_type")
+    if not fec_type:
+        fec_type = carrier.get("dvb_fec_type")
     if not fec_type:
         fec_type = (carrier.get("dvb") or {}).get("fec_type")
     return str(fec_type) if fec_type else "—"
+
+
+def _carrier_pls_flags(carrier: Dict[str, Any]) -> List[str]:
+    """Flags DUMMY / MULTI du résumé PLS.
+
+    - DUMMY : au moins une trame dummy a été détectée ;
+    - MULTI : au moins un PLS non dummy diffère du PLS majoritaire.
+    """
+    flags: List[str] = []
+    dummy_present = carrier.get("dvb_dummy_present")
+    if dummy_present is None:
+        dummy_present = (
+            carrier.get("dvb_dummy")
+            or "DUMMY" in (carrier.get("dvb_modcod_list") or [])
+        )
+    if dummy_present:
+        flags.append("DUMMY")
+    multi_pls = carrier.get("dvb_multi_pls")
+    if multi_pls is None:
+        # Repli pour un carriers.json antérieur : la liste brute permet de
+        # recalculer le flag sans compter les trames dummy.
+        names = {
+            str(name)
+            for name in (carrier.get("dvb_modcod_list") or [])
+            if str(name) != "DUMMY"
+        }
+        multi_pls = len(names) > 1
+    if multi_pls:
+        flags.append("MULTI")
+    return flags
+
+
+def _carrier_pls_summary(carrier: Dict[str, Any]) -> str:
+    """Résumé du PLS majoritaire : MODCOD, trame, pilotes et flags."""
+    standard = str(carrier.get("dvb_standard") or "")
+    if "S2" not in standard:
+        return "—"
+    modcod = _carrier_majority_modcod(carrier)
+    if not modcod:
+        return "—"
+    frame_type = _carrier_fec_type(carrier)
+    pilots = _carrier_pilots(carrier)
+    text = (
+        f"{modcod} · trame {frame_type} · pilotes {pilots}"
+    )
+    flags = _carrier_pls_flags(carrier)
+    if flags:
+        text += "  [" + " ".join(flags) + "]"
+    return text
 
 
 def _pastel(color: Sequence[float], alpha: float = 0.12) -> str:
@@ -1211,7 +1273,8 @@ class CarrierTable(ttk.Frame):
         ("evm", "EVM (%)", 72),
         ("dvb", "DVB", 75),
         ("fec", "Trame", 70),
-        ("modcod", "MODCODs (PLS)", 240),
+        ("modcod", "MODCODs (PLS)", 200),
+        ("pls", "PLS majoritaire", 260),
         ("pilots", "Pilotes", 65),
         ("state", "État", 90),
     )
@@ -1230,6 +1293,7 @@ class CarrierTable(ttk.Frame):
                 key, width=width, minwidth=40, anchor="w", stretch=False
             )
         self.tree.column("modcod", stretch=True)
+        self.tree.column("pls", stretch=True)
         self.tree.column("state", stretch=True)
 
         ybar = ttk.Scrollbar(self, orient="vertical", command=self.tree.yview)
@@ -1289,6 +1353,7 @@ class CarrierTable(ttk.Frame):
                     str(carrier.get("dvb_standard") or "—"),
                     _carrier_fec_type(carrier),
                     _carrier_modcod(carrier),
+                    _carrier_pls_summary(carrier),
                     _carrier_pilots(carrier),
                     _carrier_state(carrier),
                 )
@@ -2702,6 +2767,7 @@ class CharacterizationApp(tk.Tk):
             "--carriers", "carriers.json",
             "--symbols-dir", "symbols",
             "--ts-dir", "dvb_s_ts",
+            "--frames-dir", "dvb_frames",
             "--pfa", _g(params["dvb_pfa"]),
             "--rm-metric-ratio", _g(params["dvb_rm_metric_ratio"]),
             "--dvbs-min-symbols", str(params["dvb_min_symbols"]),

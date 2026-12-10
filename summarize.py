@@ -696,21 +696,54 @@ def build_summary_figure(
 
         if is_dvb and dvb_standard:
             # Toutes les caractéristiques DVB tiennent sur une seule ligne :
-            # norme, modulation/rendement (MODCOD), type de FECFRAME et
-            # pilotes.  Les pilotes n'ont pas de sens en DVB-S.
-            modcod_text = dvb_modcod or "?"
+            # norme, PLS majoritaire (MODCOD), type de FECFRAME et pilotes.
+            # Les pilotes n'ont pas de sens en DVB-S.
             dvb_block = carrier.get("dvb", {}) or {}
+            modcod_text = (
+                carrier.get("dvb_majority_modcod")
+                or dvb_modcod
+                or "?"
+            )
             fec_type = (
-                carrier.get("dvb_fec_type")
+                carrier.get("dvb_majority_fec_type")
+                or carrier.get("dvb_fec_type")
                 or dvb_block.get("fec_type")
             )
+            majority_pilots = carrier.get("dvb_majority_pilots")
+            if majority_pilots is None:
+                majority_pilots = dvb_pilots
+            flags = []
+            dummy_present = carrier.get("dvb_dummy_present")
+            if dummy_present is None:
+                dummy_present = (
+                    carrier.get("dvb_dummy")
+                    or "DUMMY" in (carrier.get("dvb_modcod_list") or [])
+                )
+            if dummy_present:
+                flags.append("DUMMY")
+            multi_pls = carrier.get("dvb_multi_pls")
+            if multi_pls is None:
+                names = {
+                    str(name)
+                    for name in (carrier.get("dvb_modcod_list") or [])
+                    if str(name) != "DUMMY"
+                }
+                multi_pls = len(names) > 1
+            if multi_pls:
+                flags.append("MULTI")
+            flag_text = (
+                "  [" + " ".join(flags) + "]" if flags else ""
+            )
             if dvb_standard == "DVB-S":
-                dvb_text = f"{dvb_standard} {modcod_text}"
+                dvb_text = f"{dvb_standard} {modcod_text}{flag_text}"
             else:
-                pilot_text = "pilotes" if dvb_pilots else "sans pilotes"
+                pilot_text = (
+                    "pilotes" if majority_pilots else "sans pilotes"
+                )
                 fec_text = f" {fec_type}" if fec_type else ""
                 dvb_text = (
-                    f"{dvb_standard} {modcod_text}{fec_text} · {pilot_text}"
+                    f"{dvb_standard} {modcod_text}{fec_text} · "
+                    f"{pilot_text}{flag_text}"
                 )
             ax.text(
                 text_x, 0.265,

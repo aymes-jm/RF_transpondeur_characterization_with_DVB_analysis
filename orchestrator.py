@@ -333,6 +333,7 @@ def build_commands(
     dvb_detect_args = [
         "--carriers", "carriers.json",
         "--ts-dir", "dvb_s_ts",
+        "--frames-dir", "dvb_frames",
         "--quiet",
     ]
 

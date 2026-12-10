@@ -799,6 +799,7 @@ python3 dvb_detect.py --no-dvbs
 | `--no-dvbs` | — | Désactive le second recours DVB-S |
 | `--dvbs-min-symbols` | `8000` | Seuil minimal pour tenter DVB-S |
 | `--ts-dir` | `dvb_s_ts` | Répertoire des trames MPEG-TS DVB-S (relatif au run) |
+| `--frames-dir` | `dvb_frames` | Répertoire des inventaires JSON de trames DVB-S2/S2X (relatif au run) |
 | `--quiet` | — | Réduit les messages |
 
 Le script met à jour `carriers.json` de façon atomique et ajoute un bloc
@@ -817,14 +818,54 @@ inventorie **tous les PLS acceptés** dans le flux. Par porteuse :
 - `dvb_modcod_list` : noms uniques triés par nombre de décodages
   (`["QPSK 2/3", "8PSK 3/4", "DUMMY"]`) ;
 - `dvb_modcod_counts` : nombre de trames par nom ;
-- `dvb_multi_modcod` : vrai si plusieurs MODCOD ou `DUMMY` coexistent
-  (VCM/ACM ou flux avec dummy) ;
-- `dvb_modcod` reste le MODCOD dominant de la trame la mieux notée.
+- `dvb_multi_modcod` : vrai si plusieurs MODCOD ou `DUMMY` coexistent ;
+- `dvb_multi_pls` : vrai si au moins un PLS **non dummy** diffère du PLS
+  majoritaire (flag `MULTI` de la GUI) ;
+- `dvb_dummy_present` : vrai si au moins une trame dummy a été vue (flag
+  `DUMMY` de la GUI) ;
+- `dvb_majority_modcod`, `dvb_majority_frame_type`,
+  `dvb_majority_fec_type`, `dvb_majority_pilots` : caractéristiques du
+  PLS majoritaire (les dummy ne participent pas au vote ; un flux 100 %
+  dummy donne `DUMMY`) ;
+- `dvb_modcod` reste le MODCOD de la trame la mieux notée.
 
-Le terminal affiche une ligne `MODCODs PLS (VCM/ACM) : …` et
-`summarize.py`/la GUI affichent la liste. L’inventaire est borné par
+Le terminal affiche une ligne `MODCODs PLS (VCM/ACM) : …` et une ligne
+`PLS majoritaire : … [DUMMY] [MULTI]`. Dans la GUI, la colonne
+`MODCODs (PLS)` garde la liste complète et la colonne `PLS majoritaire`
+affiche MODCOD, type de trame, pilotes et les flags `DUMMY`/`MULTI` ;
+`summarize.py` reprend ce résumé. L’inventaire est borné par
 `--max-candidates` (nombre de pics SOF examinés) ; l’augmenter permet de
 couvrir davantage de trames d’un long flux VCM.
+
+#### Inventaire JSON des trames
+
+Pour chaque porteuse DVB-S2/S2X, `dvb_detect.py` écrit
+`dvb_frames/carrier_XX.json` (répertoire configurable par
+`--frames-dir`). Le chemin relatif est publié dans `dvb_frames_file` et
+le nombre de trames dans `dvb_n_frames`. Le fichier contient :
+
+```json
+{
+  "carrier_id": 0,
+  "standard": "DVB-S2",
+  "symbols_file": "symbols/carrier_00.iq",
+  "n_frames": 2,
+  "frames": [
+    {"sof_symbol_index": 0, "frame_len_symbols": 33282,
+     "modcod": "QPSK 1/4", "frame_type": "normal",
+     "fec_type": "NORMAL", "pilots": true, "dummy": false,
+     "standard": "DVB-S2"},
+    {"sof_symbol_index": 33282, "frame_len_symbols": 3330,
+     "modcod": "DUMMY", "frame_type": "dummy",
+     "fec_type": "DUMMY", "pilots": false, "dummy": true,
+     "standard": "DVB-S2"}
+  ]
+}
+```
+
+`frame_len_symbols` est la longueur totale SOF + PLS + charge utile +
+pilotes. Un fichier est produit même lorsqu’aucune trame n’est acceptée
+(`n_frames = 0`).
 
 #### Trames dummy DVB-S2 / DVB-S2X
 
@@ -848,16 +889,19 @@ dummy. Pour DVB-S2, le détecteur tranche sur la position du SOF suivant :
 Une trame dummy ne porte pas de modulation de charge utile : la modulation
 mesurée par `analyze.py` est **conservée** (`modulation_source =
 "dvb_dummy"`) au lieu d'être remplacée par le QPSK 1/4 du PLS. Le compteur
-`dvb_detection.n_dummy` et les champs `dvb_dummy` / `dvb_frame_type` sont
-publiés par porteuse.
+`dvb_detection.n_dummy` compte les porteuses où **au moins une** trame
+dummy a été vue ; `dvb_dummy_present` porte ce flag par porteuse (tandis
+que `dvb_dummy` reste vrai si la meilleure trame est dummy). `dvb_frame_type`
+et `dvb_n_frames` complètent le résumé.
 
 `test_dvb_dummy.py` vérifie trois trames dummy DVB-S2, une trame QPSK 1/4
 normale, les champs de `detect_one` et l'intégration
 `detect_carriers_dvb`. `test_dvb_modcod_list.py` vérifie l'inventaire VCM
 DVB-S2 (QPSK 1/4, 8PSK 3/5, 16APSK 2/3), l'inventaire VCM DVB-S2X
-(QPSK 13/45, 8PSK 23/36, 16APSK 1/2-L), les trames dummy S2 et S2X, et la
-présence de `DUMMY` dans la liste. Le PLS 0 des trames dummy DVB-S2X est
-ajouté au codebook S2X et publié comme `DUMMY`.
+(QPSK 13/45, 8PSK 23/36, 16APSK 1/2-L), les trames dummy S2 et S2X,
+l'inventaire par trame (index SOF, longueur, pilotes), les flags
+`DUMMY`/`MULTI` et le fichier `dvb_frames/carrier_00.json`. Le PLS 0 des
+trames dummy DVB-S2X est ajouté au codebook S2X et publié comme `DUMMY`.
 
 ### 7. Synthèse — `summarize.py`
 

@@ -26,6 +26,12 @@ porteuse est enrichie avec :
                        ``"QPSK <rendement>"`` pour DVB-S ;
   * ``dvb_code_rate``: rendement DVB-S (1/2 à 7/8) ;
   * ``dvb_pilots``   : présence de pilotes (DVB-S2/S2X, ``None`` en DVB-S) ;
+  * ``dvb_majority_*`` : caractéristiques du PLS majoritaire (MODCOD, type
+                       de trame, FECFRAME, pilotes) ;
+  * ``dvb_multi_pls`` / ``dvb_dummy_present`` : flags MULTI (plusieurs PLS
+                       non dummy) et DUMMY (au moins une trame dummy) ;
+  * ``dvb_frames_file`` : inventaire JSON des trames DVB-S2/S2X de la
+                       porteuse (index SOF, longueur, MODCOD, type, pilotes) ;
   * ``is_dvb``       : indicateur booléen de détection ;
   * ``dvb``          : bloc détaillé (métrique PLS, marge, SOF, type de
                        FECFRAME, score DVB-S, paquets TS...).
@@ -81,6 +87,7 @@ DEFAULT_PFA = 1e-6
 DEFAULT_RM_METRIC_RATIO = 0.55
 DEFAULT_DVBS_MIN_SYMBOLS = 8000
 DEFAULT_TS_DIR = "dvb_s_ts"
+DEFAULT_FRAMES_DIR = "dvb_frames"
 
 # P3 : roll-offs normalisés DVB.  DVB-S impose 0,35 ; DVB-S2/S2X utilisent
 # 0,20, 0,25 ou 0,35.  La valeur mesurée reste publiée comme résidu.
@@ -150,6 +157,41 @@ def _update_carriers_json(
         json.dump(data, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
     os.replace(tmp_path, path)
+
+
+def _write_carrier_frames_json(
+    frames: Sequence[Dict[str, Any]],
+    carrier_id: int,
+    standard: str,
+    symbols_file: Optional[str],
+    frames_dir: str,
+    base_dir: str,
+) -> str:
+    """Écrit l'inventaire des trames DVB-S2/S2X d'une porteuse.
+
+    Un fichier par porteuse (``dvb_frames/carrier_XX.json``) contient,
+    pour chaque trame détectée, l'index du premier symbole du SOF, la
+    longueur totale de la trame (SOF + PLS + payload + pilotes), le
+    MODCOD, le type de trame et la présence de pilotes.
+    """
+    os.makedirs(frames_dir, exist_ok=True)
+    frames_path = os.path.join(
+        frames_dir, f"carrier_{carrier_id:02d}.json"
+    )
+    payload = {
+        "script": "dvb_detect.py",
+        "carrier_id": int(carrier_id),
+        "standard": standard,
+        "symbols_file": symbols_file,
+        "n_frames": int(len(frames)),
+        "frames": list(frames),
+    }
+    tmp_path = f"{frames_path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2, ensure_ascii=False)
+        fh.write("\n")
+    os.replace(tmp_path, frames_path)
+    return frames_path
 
 
 def _write_ts_frames(
@@ -310,6 +352,14 @@ def _empty_result(reason: str) -> Dict[str, Any]:
         "modcod_counts": {},
         "n_pls_accepted": 0,
         "multi_modcod": False,
+        "frames": [],
+        "n_frames": 0,
+        "majority_modcod": None,
+        "majority_frame_type": None,
+        "majority_fec_type": None,
+        "majority_pilots": None,
+        "dummy_present": False,
+        "multi_pls": False,
         "modulation": None,
         "pilots": None,
         "fec_type": None,
@@ -366,6 +416,32 @@ def detect_one(
         "multi_modcod": bool(
             detected and len(debug.get("modcod_list", [])) > 1
         ),
+        "frames": (
+            list(debug.get("frames", [])) if detected else []
+        ),
+        "n_frames": (
+            int(len(debug.get("frames", []))) if detected else 0
+        ),
+        "majority_modcod": (
+            (debug.get("majority_pls") or {}).get("modcod")
+            if detected else None
+        ),
+        "majority_frame_type": (
+            (debug.get("majority_pls") or {}).get("frame_type")
+            if detected else None
+        ),
+        "majority_fec_type": (
+            (debug.get("majority_pls") or {}).get("fec_type")
+            if detected else None
+        ),
+        "majority_pilots": (
+            (debug.get("majority_pls") or {}).get("pilots")
+            if detected else None
+        ),
+        "dummy_present": bool(
+            detected and debug.get("dummy_present")
+        ),
+        "multi_pls": bool(detected and debug.get("multi_pls")),
         "dummy": is_dummy,
         "frame_type": (
             best.get("frame_type", "normal") if detected and best else None
@@ -480,6 +556,7 @@ def detect_carriers_dvb(
     dvbs: bool = True,
     dvbs_min_symbols: int = DEFAULT_DVBS_MIN_SYMBOLS,
     ts_dir: Optional[str] = None,
+    frames_dir: Optional[str] = None,
     progress: bool = True,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Enrichit chaque porteuse avec le résultat de la détection DVB.
@@ -495,6 +572,11 @@ def detect_carriers_dvb(
     elif ts_dir and not os.path.isabs(ts_dir):
         ts_dir = os.path.join(base_dir, ts_dir)
 
+    if frames_dir is None:
+        frames_dir = os.path.join(base_dir, DEFAULT_FRAMES_DIR)
+    elif frames_dir and not os.path.isabs(frames_dir):
+        frames_dir = os.path.join(base_dir, frames_dir)
+
     detector = DVB_Detector(pfa=pfa, rm_metric_ratio=rm_metric_ratio)
     if max_candidates is not None:
         detector.max_candidates = int(max_candidates)
@@ -507,6 +589,7 @@ def detect_carriers_dvb(
     n_s2x = 0
     n_dummy = 0
     n_multi_modcod = 0
+    n_frames_files = 0
     n_dvbs = 0
     n_dvbs_attempts = 0
     n_no_symbols = 0
@@ -571,6 +654,35 @@ def detect_carriers_dvb(
                     symbols_path, base_dir
                 )
                 result["n_symbols_analyzed"] = int(symbols.size)
+
+                # Inventaire des trames DVB-S2/S2X : un fichier JSON par
+                # porteuse, écrit même si aucune trame n'a été acceptée.
+                if (
+                    result.get("detected")
+                    and result.get("standard") in ("DVB-S2", "DVB-S2X")
+                ):
+                    try:
+                        frames_path = _write_carrier_frames_json(
+                            result.get("frames") or [],
+                            cid,
+                            str(result.get("standard")),
+                            result.get("symbols_file"),
+                            frames_dir,
+                            base_dir,
+                        )
+                        result["frames_file"] = _relpath_for_json(
+                            frames_path, base_dir
+                        )
+                        n_frames_files += 1
+                    except OSError as exc:
+                        # Une erreur d'écriture ne doit pas masquer la
+                        # détection DVB elle-même.
+                        result["frames_file"] = None
+                        result["frames_error"] = str(exc)
+                        errors.append({
+                            "id": cid,
+                            "error": f"inventaire des trames : {exc}",
+                        })
             except Exception as exc:  # porteuse non bloquante
                 result = _empty_result(f"erreur de détection : {exc}")
                 errors.append({"id": cid, "error": str(exc)})
@@ -590,6 +702,30 @@ def detect_carriers_dvb(
         )
         carrier_out["dvb_multi_modcod"] = bool(
             detected and result.get("multi_modcod")
+        )
+        carrier_out["dvb_multi_pls"] = bool(
+            detected and result.get("multi_pls")
+        )
+        carrier_out["dvb_dummy_present"] = bool(
+            detected and result.get("dummy_present")
+        )
+        carrier_out["dvb_n_frames"] = (
+            int(result.get("n_frames", 0)) if detected else 0
+        )
+        carrier_out["dvb_frames_file"] = (
+            result.get("frames_file") if detected else None
+        )
+        carrier_out["dvb_majority_modcod"] = (
+            result.get("majority_modcod") if detected else None
+        )
+        carrier_out["dvb_majority_frame_type"] = (
+            result.get("majority_frame_type") if detected else None
+        )
+        carrier_out["dvb_majority_fec_type"] = (
+            result.get("majority_fec_type") if detected else None
+        )
+        carrier_out["dvb_majority_pilots"] = (
+            result.get("majority_pilots") if detected else None
         )
         carrier_out["dvb_modulation"] = (
             result["modulation"] if detected else None
@@ -615,9 +751,9 @@ def detect_carriers_dvb(
 
         if detected:
             n_detected += 1
-            if result.get("dummy"):
+            if result.get("dummy_present") or result.get("dummy"):
                 n_dummy += 1
-            if result.get("multi_modcod"):
+            if result.get("multi_pls"):
                 n_multi_modcod += 1
             if result["standard"] == "DVB-S":
                 n_dvbs += 1
@@ -645,6 +781,28 @@ def detect_carriers_dvb(
                     f"metric={result['metric']:.3f}  "
                     f"trame={frame:7s} SOF@{result['start_symbol']}"
                 )
+                if result["standard"] in ("DVB-S2", "DVB-S2X"):
+                    majority = result.get("majority_modcod") or "?"
+                    m_pilots = result.get("majority_pilots")
+                    pilot_text = (
+                        "?" if m_pilots is None
+                        else ("oui" if m_pilots else "non")
+                    )
+                    flags = []
+                    if result.get("dummy_present"):
+                        flags.append("DUMMY")
+                    if result.get("multi_pls"):
+                        flags.append("MULTI")
+                    flag_text = (
+                        "  " + " ".join(f"[{f}]" for f in flags)
+                        if flags else ""
+                    )
+                    print(
+                        f"       PLS majoritaire : {majority} · "
+                        f"trame {result.get('majority_fec_type') or '?'} · "
+                        f"pilotes {pilot_text}{flag_text} · "
+                        f"{result.get('n_frames', 0)} trame(s)"
+                    )
             else:
                 reason = result.get("reason") or "pas d'en-tête DVB"
                 dvbs_reason = result.get("dvbs_reason")
@@ -674,6 +832,10 @@ def detect_carriers_dvb(
             "dvbs_available": bool(DVBS_AVAILABLE),
             "dvbs_import_error": DVBS_IMPORT_ERROR,
             "ts_dir": _relpath_for_json(ts_dir, base_dir) if ts_dir else None,
+            "frames_dir": (
+                _relpath_for_json(frames_dir, base_dir)
+                if frames_dir else None
+            ),
         },
         "n_carriers": len(carriers),
         "n_symbols_analyzed": int(sum(
@@ -686,6 +848,7 @@ def detect_carriers_dvb(
         "n_dvb_s2x": int(n_s2x),
         "n_dummy": int(n_dummy),
         "n_multi_modcod": int(n_multi_modcod),
+        "n_frames_files": int(n_frames_files),
         "dummy_frame_len": int(DUMMY_FRAME_LEN),
         "n_dvbs_attempts": int(n_dvbs_attempts),
         "n_ts_written": int(n_ts_written),
@@ -712,13 +875,20 @@ def print_summary(
     print(f"    dont DVB-S         : {metadata['n_dvb_s']:10d}")
     print(f"    dont DVB-S2        : {metadata['n_dvb_s2']:10d}")
     print(f"    dont DVB-S2X       : {metadata['n_dvb_s2x']:10d}")
-    print(f"    dont trames dummy  : {metadata.get('n_dummy', 0):10d}")
+    print(f"    dont porteuses dummy: {metadata.get('n_dummy', 0):9d}")
     print(f"    dont VCM/ACM       : {metadata.get('n_multi_modcod', 0):10d}")
     print(f"  Essais DVB-S         : {metadata['n_dvbs_attempts']:10d}")
     print(f"  Trames TS écrites    : {metadata.get('n_ts_written', 0):10d}")
     ts_dir = (metadata.get("parameters") or {}).get("ts_dir")
     if ts_dir:
         print(f"  Répertoire TS        : {ts_dir}")
+    print(
+        f"  Fichiers de trames   : "
+        f"{metadata.get('n_frames_files', 0):10d}"
+    )
+    frames_dir = (metadata.get("parameters") or {}).get("frames_dir")
+    if frames_dir:
+        print(f"  Répertoire trames    : {frames_dir}")
     print(f"  Sans symboles        : {metadata['n_no_symbols']:10d}")
     print(f"  Erreurs              : {metadata['n_errors']:10d}")
     print()
@@ -751,7 +921,15 @@ def print_summary(
                         f"{name}×{int(counts.get(name, 1))}"
                         for name in modcods
                     )
-                    kind = "VCM/ACM" if len(modcods) > 1 else "dummy"
+                    non_dummy_names = [
+                        name for name in modcods if name != "DUMMY"
+                    ]
+                    if len(non_dummy_names) > 1:
+                        kind = "VCM/ACM"
+                    elif "DUMMY" in modcods:
+                        kind = "dummy"
+                    else:
+                        kind = "PLS"
                     print(f"       MODCODs PLS ({kind}) : {detail}")
             else:
                 reason = str(dvb.get("reason") or "pas d'en-tête")
@@ -802,6 +980,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=("Répertoire des trames MPEG-TS DVB-S, relatif "
                               "au répertoire de run "
                               f"(défaut : {DEFAULT_TS_DIR})"))
+    parser.add_argument("--frames-dir", default=DEFAULT_FRAMES_DIR,
+                        help=("Répertoire des inventaires JSON de trames "
+                              "DVB-S2/S2X, relatif au répertoire de run "
+                              f"(défaut : {DEFAULT_FRAMES_DIR})"))
     parser.add_argument("--quiet", action="store_true",
                         help="Réduit les messages de progression")
     return parser
@@ -831,6 +1013,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if ts_dir and not os.path.isabs(ts_dir):
             ts_dir = os.path.join(base_dir, ts_dir)
 
+        frames_dir = args.frames_dir
+        if frames_dir and not os.path.isabs(frames_dir):
+            frames_dir = os.path.join(base_dir, frames_dir)
+
         if not args.quiet:
             print(f"[dvb_detect] {len(data['carriers'])} porteuse(s) à analyser")
 
@@ -844,6 +1030,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             dvbs=not args.no_dvbs,
             dvbs_min_symbols=args.dvbs_min_symbols,
             ts_dir=ts_dir,
+            frames_dir=frames_dir,
             progress=not args.quiet,
         )
 

@@ -10,8 +10,13 @@ VCM/ACM et les trames dummy DVB-S2 :
 - plusieurs trames de MODCOD différents dans un même flux → liste
   `modcod_list` et compteurs `modcod_counts` ;
 - une trame dummy est publiée sous le nom **DUMMY** ;
-- l'intégration `dvb_detect.detect_carriers_dvb` expose
-  `dvb_modcod_list`, `dvb_modcod_counts` et `dvb_multi_modcod`.
+- l'inventaire des trames donne l'index SOF, la longueur totale, le
+  MODCOD, le type de trame et les pilotes ;
+- le PLS majoritaire et les flags `DUMMY` / `MULTI` sont cohérents ;
+- l'intégration `dvb_detect.detect_carriers_dvb` écrit un fichier
+  `dvb_frames/carrier_XX.json` et expose `dvb_modcod_list`,
+  `dvb_modcod_counts`, `dvb_majority_*`, `dvb_multi_pls` et
+  `dvb_dummy_present`.
 
 Exécution :
     python3 test_dvb_modcod_list.py
@@ -19,6 +24,7 @@ Exécution :
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from typing import Any, Dict
@@ -171,6 +177,193 @@ def check_s2x_dummy() -> bool:
     return ok
 
 
+def check_frame_inventory() -> bool:
+    print("\n=== Inventaire des trames (SOF, longueur, pilotes) ===")
+    frames = [
+        _frame(0, seed=60, pilots=1),    # QPSK 1/4 avec pilotes
+        _frame(11, seed=61),             # 8PSK 3/5 sans pilotes
+        _dummy_frame(),                  # dummy
+        _frame(0, seed=62, pilots=1),    # QPSK 1/4 avec pilotes
+    ]
+    raw_frames = [
+        ("QPSK 1/4", "normal", True, int(frames[0].size)),
+        ("8PSK 3/5", "normal", False, int(frames[1].size)),
+        ("DUMMY", "dummy", False, int(DUMMY_FRAME_LEN)),
+        ("QPSK 1/4", "normal", True, int(frames[3].size)),
+    ]
+    stream = np.concatenate(frames)
+    detector = DVB_Detector(pfa=1e-6)
+    _standard, _name, _pilots, debug = detector.detect(iq_complex=stream)
+    inventory = list(debug.get("frames") or [])
+
+    expected_starts = []
+    offset = 0
+    for _modcod, _type, _pilots_flag, length in raw_frames:
+        expected_starts.append(offset)
+        offset += length
+
+    ok = len(inventory) == len(raw_frames)
+    if ok:
+        for item, (modcod, ftype, pilots, length), start in zip(
+            inventory, raw_frames, expected_starts
+        ):
+            ok = ok and (
+                int(item.get("sof_symbol_index", -1)) == start
+                and int(item.get("frame_len_symbols", -1)) == length
+                and item.get("modcod") == modcod
+                and item.get("frame_type") == ftype
+                and bool(item.get("pilots")) is bool(pilots)
+                and int(item.get("frame_len_symbols", 0)) > HEADER_LEN
+            )
+            if not ok:
+                break
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    {len(inventory)} trame(s) : "
+        + ", ".join(
+            f"{f.get('modcod')}@{f.get('sof_symbol_index')}"
+            f"/{f.get('frame_len_symbols')}"
+            f"{' pilotes' if f.get('pilots') else ''}"
+            for f in inventory
+        )
+    )
+    return ok
+
+
+def check_majority_flags() -> bool:
+    print("\n=== PLS majoritaire et flags DUMMY / MULTI ===")
+    detector = DVB_Detector(pfa=1e-6)
+
+    multi_stream = np.concatenate([
+        _frame(0, seed=70),
+        _frame(11, seed=71),
+        _frame(0, seed=72),
+        _dummy_frame(),
+    ])
+    _s, _n, _p, multi_debug = detector.detect(iq_complex=multi_stream)
+    multi_major = dict(multi_debug.get("majority_pls") or {})
+
+    dummy_stream = np.concatenate([
+        _frame(0, seed=73),
+        _dummy_frame(),
+    ])
+    _s, _n, _p, dummy_debug = detector.detect(iq_complex=dummy_stream)
+    dummy_major = dict(dummy_debug.get("majority_pls") or {})
+
+    pure_stream = np.concatenate([
+        _frame(0, seed=74),
+        _frame(0, seed=75),
+    ])
+    _s, _n, _p, pure_debug = detector.detect(iq_complex=pure_stream)
+
+    all_dummy_stream = np.concatenate([
+        _dummy_frame(),
+        _dummy_frame(),
+    ])
+    _s, _n, _p, all_dummy_debug = detector.detect(
+        iq_complex=all_dummy_stream
+    )
+    all_dummy_major = dict(
+        all_dummy_debug.get("majority_pls") or {}
+    )
+
+    ok = (
+        multi_major.get("modcod") == "QPSK 1/4"
+        and int(multi_major.get("count", 0)) == 2
+        and multi_debug.get("dummy_present") is True
+        and multi_debug.get("multi_pls") is True
+        and dummy_major.get("modcod") == "QPSK 1/4"
+        and dummy_debug.get("dummy_present") is True
+        and dummy_debug.get("multi_pls") is False
+        and pure_debug.get("dummy_present") is False
+        and pure_debug.get("multi_pls") is False
+        and all_dummy_major.get("modcod") == "DUMMY"
+        and all_dummy_debug.get("dummy_present") is True
+        and all_dummy_debug.get("multi_pls") is False
+    )
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    multi={multi_major.get('modcod')}"
+        f"×{multi_major.get('count')} dummy={multi_debug.get('dummy_present')}"
+        f" multi_flag={multi_debug.get('multi_pls')} ; "
+        f"dummy seul={dummy_major.get('modcod')}"
+        f" multi_flag={dummy_debug.get('multi_pls')} ; "
+        f"pur={pure_debug.get('dummy_present')}/"
+        f"{pure_debug.get('multi_pls')} ; "
+        f"100% dummy={all_dummy_major.get('modcod')}"
+    )
+    return ok
+
+
+def check_frames_json() -> bool:
+    print("\n=== Fichier JSON des trames par porteuse ===")
+    directory = tempfile.mkdtemp(prefix="dvb_frames_")
+    symbols_dir = os.path.join(directory, "symbols")
+    os.makedirs(symbols_dir, exist_ok=True)
+    frames = [
+        _frame(0, seed=80, pilots=1),
+        _frame(0, seed=81, pilots=1),
+        _dummy_frame(),
+    ]
+    np.concatenate(frames).astype(np.complex64).tofile(
+        os.path.join(symbols_dir, "carrier_00.iq")
+    )
+    data: Dict[str, Any] = {
+        "source": {"f0_hz": 0.0, "sample_rate_hz": 1.0e6},
+        "carriers": [{
+            "id": 0,
+            "measured_modulation": "QPSK",
+            "measured_symbol_rate_hz": 1.0e6,
+            "demodulation": {"symbols_file": "symbols/carrier_00.iq"},
+        }],
+    }
+    carriers, metadata = Dvb.detect_carriers_dvb(
+        data, directory, progress=False, dvbs=False
+    )
+    carrier = carriers[0]
+    rel_path = carrier.get("dvb_frames_file")
+    frames_path = (
+        os.path.join(directory, str(rel_path)) if rel_path else None
+    )
+    payload = None
+    if frames_path and os.path.isfile(frames_path):
+        with open(frames_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+
+    expected_starts = [0, int(frames[0].size),
+                       int(frames[0].size + frames[1].size)]
+    expected_lens = [int(frames[0].size), int(frames[1].size),
+                     int(DUMMY_FRAME_LEN)]
+    expected_pilots = [True, True, False]
+    stored = (payload or {}).get("frames") or []
+    ok = (
+        payload is not None
+        and int(payload.get("carrier_id", -1)) == 0
+        and payload.get("standard") == "DVB-S2"
+        and int(payload.get("n_frames", 0)) == len(frames)
+        and len(stored) == len(frames)
+        and carrier.get("dvb_majority_modcod") == "QPSK 1/4"
+        and carrier.get("dvb_dummy_present") is True
+        and carrier.get("dvb_multi_pls") is False
+        and int(metadata.get("n_frames_files", 0)) == 1
+    )
+    if ok:
+        for item, start, length, pilots in zip(
+            stored, expected_starts, expected_lens, expected_pilots
+        ):
+            ok = ok and (
+                int(item.get("sof_symbol_index", -1)) == start
+                and int(item.get("frame_len_symbols", -1)) == length
+                and bool(item.get("pilots")) is pilots
+            )
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    fichier={rel_path} "
+        f"trames={len(stored)} majoritaire="
+        f"{carrier.get('dvb_majority_modcod')} "
+        f"dummy={carrier.get('dvb_dummy_present')} "
+        f"multi={carrier.get('dvb_multi_pls')}"
+    )
+    return ok
+
+
 def check_integration() -> bool:
     print("\n=== Intégration detect_carriers_dvb ===")
     directory = tempfile.mkdtemp(prefix="dvb_list_")
@@ -203,11 +396,13 @@ def check_integration() -> bool:
         carrier.get("is_dvb") is True
         and expected.issubset(set(modcods))
         and carrier.get("dvb_multi_modcod") is True
+        and carrier.get("dvb_multi_pls") is True
+        and carrier.get("dvb_dummy_present") is False
         and int(metadata.get("n_multi_modcod", 0)) == 1
     )
     print(
         f"  {'OK' if ok else 'ÉCHEC'}    liste={modcods} "
-        f"multi={carrier.get('dvb_multi_modcod')} "
+        f"multi={carrier.get('dvb_multi_pls')} "
         f"n_multi={metadata.get('n_multi_modcod')}"
     )
     return ok
@@ -222,6 +417,9 @@ def main() -> int:
         ("dummy dans la liste", check_dummy_in_list()),
         ("liste VCM S2X", check_s2x_vcm_list()),
         ("dummy S2X", check_s2x_dummy()),
+        ("inventaire des trames", check_frame_inventory()),
+        ("flags majoritaire", check_majority_flags()),
+        ("fichier JSON des trames", check_frames_json()),
         ("intégration", check_integration()),
     ]
     failures = [name for name, ok in checks if not ok]

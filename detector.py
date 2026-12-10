@@ -14,6 +14,8 @@ c'est indispensable car les codes PLS sont invariants par complémentation
 lève l'ambiguïté).
 """
 
+from typing import Any
+
 import numpy as np
 from scipy import signal
 
@@ -336,8 +338,11 @@ class DVB_Detector:
                 "threshold_sof": threshold_sof,
                 "metric": metric, "margin": margin,
                 "standard": std_key,
+                "standard_name": standard,
                 "key": key, "rotation": rotation,
                 "dummy": bool(dummy), "frame_type": frame_type,
+                "fec_type": ("DUMMY" if dummy else fec_type),
+                "pilots": bool(pilots),
                 "payload_flatness": float(payload_flatness),
                 "name": candidate_name,
                 "expected_frame_len": expected_len,
@@ -370,6 +375,115 @@ class DVB_Detector:
             name: int(count) for name, count in ordered_counts
         }
         debug["n_pls_accepted"] = int(len(accepted))
+
+        # Liste des trames individuelles : un enregistrement par SOF
+        # accepté, trié par position dans le flux.  C'est la source du
+        # fichier JSON par porteuse (index SOF, longueur totale, MODCOD,
+        # type de trame, pilotes).
+        frames = []
+        seen_starts = set()
+        for candidate in sorted(
+            accepted, key=lambda item: int(item.get("start", 0))
+        ):
+            start = int(candidate.get("start", 0))
+            if start in seen_starts:
+                continue
+            seen_starts.add(start)
+            frame_len = candidate.get("expected_frame_len")
+            frames.append({
+                "sof_symbol_index": start,
+                "frame_len_symbols": (
+                    int(frame_len) if frame_len is not None else None
+                ),
+                "modcod": str(candidate.get("name") or "?"),
+                "frame_type": str(
+                    candidate.get("frame_type") or "normal"
+                ),
+                "fec_type": candidate.get("fec_type"),
+                "pilots": bool(candidate.get("pilots")),
+                "dummy": bool(candidate.get("dummy")),
+                "standard": (
+                    candidate.get("standard_name")
+                    or candidate.get("standard")
+                ),
+            })
+        debug["frames"] = frames
+
+        # PLS majoritaire : on ignore les trames dummy, qui ne portent pas
+        # de MODCOD de charge utile.  Si le flux n'est composé que de
+        # dummy, le majoritaire est "DUMMY".
+        non_dummy = [c for c in accepted if not c.get("dummy")]
+        non_dummy_counts: dict[str, int] = {}
+        first_start: dict[str, int] = {}
+        for candidate in non_dummy:
+            name = str(candidate.get("name") or "?")
+            non_dummy_counts[name] = non_dummy_counts.get(name, 0) + 1
+            first_start.setdefault(
+                name, int(candidate.get("start", 0))
+            )
+        # À nombre de trames égal, le premier MODCOD rencontré dans le flux
+        # est retenu comme majoritaire (plutôt qu'un ordre alphabétique).
+        ordered_non_dummy = sorted(
+            non_dummy_counts.items(),
+            key=lambda item: (
+                -item[1], first_start.get(item[0], 0), item[0]
+            ),
+        )
+        if ordered_non_dummy:
+            majority_name = ordered_non_dummy[0][0]
+            majority_frames = [
+                c for c in non_dummy
+                if str(c.get("name") or "?") == majority_name
+            ]
+        elif accepted:
+            majority_name = "DUMMY"
+            majority_frames = [
+                c for c in accepted if c.get("dummy")
+            ]
+        else:
+            majority_name = None
+            majority_frames = []
+
+        def _most_common(values):
+            """Valeur la plus fréquente, None si la liste est vide."""
+            if not values:
+                return None
+            counts_local: dict[Any, int] = {}
+            for value in values:
+                counts_local[value] = counts_local.get(value, 0) + 1
+            return sorted(
+                counts_local.items(), key=lambda item: (-item[1], str(item[0]))
+            )[0][0]
+
+        majority_frame_type = _most_common([
+            str(c.get("frame_type") or "normal") for c in majority_frames
+        ])
+        majority_fec_type = _most_common([
+            c.get("fec_type") for c in majority_frames
+        ])
+        majority_pilots = _most_common([
+            bool(c.get("pilots")) for c in majority_frames
+        ])
+        majority_standard = _most_common([
+            c.get("standard_name") for c in majority_frames
+        ])
+        debug["majority_pls"] = {
+            "modcod": majority_name,
+            "count": int(
+                non_dummy_counts.get(majority_name, 0)
+                if majority_name is not None else 0
+            ) or int(len(majority_frames)),
+            "standard": majority_standard,
+            "frame_type": majority_frame_type,
+            "fec_type": majority_fec_type,
+            "pilots": majority_pilots,
+        }
+        debug["dummy_present"] = bool(any(
+            c.get("dummy") for c in accepted
+        ))
+        # MULTI ne compte que les PLS de charge utile : une trame dummy
+        # en plus d'un PLS unique ne rend pas le flux multi-PLS.
+        debug["multi_pls"] = bool(len(ordered_non_dummy) > 1)
 
         if best is None:
             debug["reason"] = "aucun PLS valide"

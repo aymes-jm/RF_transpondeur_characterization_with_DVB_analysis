@@ -21,7 +21,7 @@ from scipy import signal
 
 from dvb_tables import (
     SOF_LEN, SOF_BITS, HEADER_LEN,
-    DUMMY_FRAME_LEN,
+    DUMMY_FRAME_LEN, S2_DUMMY_MODCOD,
     S2_CODES, S2X_CODES,
     S2_MODCOD_TABLE, S2X_MODCOD_TABLE,
     frame_length, pi2_bpsk_modulate, pi2_bpsk_soft,
@@ -299,29 +299,20 @@ class DVB_Detector:
             expected_len = frame_length(
                 std_key, modcod_key, pilots, fec_type
             )
-            # Trame dummy DVB-S2 : PLS = 0 (MODCOD 0, FECFRAME normal,
-            # sans pilotes), PLHEADER + 36 slots non modulés = 3330
-            # symboles.  Le même PLS désigne une QPSK 1/4 normale ; on
-            # tranche sur la position du SOF suivant.
+            # Trame dummy DVB-S2 : MODCOD 0D (PLS 0), FECFRAME normal,
+            # sans pilotes.  EN 302 307-1 Table 12 réserve explicitement
+            # MODCOD 0D à la dummy : aucune ambiguïté avec QPSK 1/4 (1D).
             dummy = False
             frame_type = "normal"
             payload_flatness = float("nan")
-            if std_key == "S2" and key == (0, 0, 0):
+            if std_key == "S2" and key == (S2_DUMMY_MODCOD, 0, 0):
                 payload_flatness = self._payload_flatness(iq, start)
-                dummy_next = self._verify_next_sof(
-                    iq, start, DUMMY_FRAME_LEN, pn
-                )
-                dummy_flat = bool(
-                    np.isfinite(payload_flatness)
-                    and payload_flatness < 0.60
-                )
-                if dummy_next or dummy_flat:
-                    dummy = True
-                    frame_type = "dummy"
-                    expected_len = int(DUMMY_FRAME_LEN)
+                dummy = True
+                frame_type = "dummy"
+                expected_len = int(DUMMY_FRAME_LEN)
             elif std_key == "S2X" and key == (0, 0):
-                # En DVB-S2X, PLS = 0 est le code dédié des trames dummy
-                # conventionnelles : aucune ambiguïté avec un MODCOD.
+                # En DVB-S2X, PLS 0 est aussi le code dédié des trames
+                # dummy conventionnelles.
                 payload_flatness = self._payload_flatness(iq, start)
                 dummy = True
                 frame_type = "dummy"
@@ -519,6 +510,8 @@ class DVB_Detector:
         if std_key == "S2":
             modcod, short, pilots = key
             fec_type = "SHORT" if short else "NORMAL"
+            if int(modcod) == S2_DUMMY_MODCOD:
+                fec_type = "DUMMY"
             return "DVB-S2", modcod, pilots, fec_type
         pls_no_pilots, pilots = key
         if int(pls_no_pilots) == 0:
@@ -531,6 +524,8 @@ class DVB_Detector:
     @staticmethod
     def _modcod_name(standard, modcod_key):
         if standard == "DVB-S2":
+            if int(modcod_key) == S2_DUMMY_MODCOD:
+                return "DUMMY"
             return S2_MODCOD_TABLE.get(
                 modcod_key, (f"MODCOD {modcod_key}", 0)
             )[0]

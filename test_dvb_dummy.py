@@ -8,10 +8,11 @@ Vérifie la détection des trames **dummy DVB-S2** :
 
 - une trame dummy est un PLHEADER suivi de 36 slots de symboles non
   modulés, soit ``DUMMY_FRAME_LEN = 37 * 90 = 3330`` symboles ;
-- son PLS vaut 0 (MODCOD 0, FECFRAME normal, sans pilotes), ce qui est
-  aussi la valeur d'une trame QPSK 1/4 normale ;
-- le détecteur tranche sur la position du SOF suivant : 3330 symboles
-  pour une dummy, longueur FEC normale pour une QPSK 1/4.
+- son PLS vaut 0 (MODCOD 0D, FECFRAME normal, sans pilotes) : EN 302
+  307-1 Table 12 réserve MODCOD 0D à la dummy, sans ambiguïté avec la
+  QPSK 1/4 qui est le MODCOD 1D ;
+- ``expected_frame_len`` vaut donc 3330 pour une dummy et la longueur
+  FEC normale pour une QPSK 1/4.
 
 Objectifs
 ---------
@@ -59,9 +60,9 @@ def _dummy_frame(seed: int = 0) -> np.ndarray:
 
 
 def _normal_qpsk14_frame(seed: int = 1) -> np.ndarray:
-    """PLHEADER S2 (MODCOD 0) + charge utile QPSK de longueur normale."""
-    header, _ = modulate_plheader("DVB-S2", 0, 0, 0)
-    total = frame_length("S2", 0, False, "NORMAL")
+    """PLHEADER S2 (MODCOD 1 = QPSK 1/4) + charge utile QPSK normale."""
+    header, _ = modulate_plheader("DVB-S2", 1, 0, 0)
+    total = frame_length("S2", 1, False, "NORMAL")
     assert total is not None
     rng = np.random.default_rng(seed)
     n_payload = int(total) - HEADER_LEN
@@ -103,7 +104,7 @@ def check_normal_qpsk14_not_dummy() -> bool:
     detector = DVB_Detector(pfa=1e-6)
     standard, name, pilots, debug = detector.detect(iq_complex=stream)
     best = debug.get("best") or {}
-    expected = frame_length("S2", 0, False, "NORMAL")
+    expected = frame_length("S2", 1, False, "NORMAL")
     ok = (
         standard == "DVB-S2"
         and name == "QPSK 1/4"

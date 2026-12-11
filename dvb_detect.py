@@ -276,9 +276,9 @@ def _reconcile_dvb_with_analysis(
     analysis["modulation_blind"] = blind
 
     if detected:
-        # Une trame dummy n'a pas de modulation de charge utile : le PLS
-        # vaut 0 (QPSK 1/4) mais les 36 slots sont non modulés.  On ne
-        # remplace donc pas la modulation mesurée par l'analyse.
+        # Une trame dummy (MODCOD 0D) n'a pas de modulation de charge
+        # utile : les 36 slots sont non modulés.  On ne remplace donc pas
+        # la modulation mesurée par l'analyse.
         if not result.get("dummy"):
             dvb_modulation = str(
                 result.get("modulation") or ""

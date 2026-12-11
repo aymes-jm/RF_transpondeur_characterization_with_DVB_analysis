@@ -870,38 +870,33 @@ pilotes. Un fichier est produit même lorsqu’aucune trame n’est acceptée
 #### Trames dummy DVB-S2 / DVB-S2X
 
 Une trame dummy est un PLHEADER suivi de **36 slots de symboles non
-modulés**, soit `37 × 90 = 3330` symboles. Son PLS vaut 0 (MODCOD 0,
-FECFRAME normal, sans pilotes). En DVB-S2, c'est la même valeur qu'une
-trame QPSK 1/4 normale ; en DVB-S2X, PLS 0 est le code dédié aux trames
-dummy. Pour DVB-S2, le détecteur tranche sur la position du SOF suivant :
-
-- SOF trouvé à **3330 symboles** → `dummy = true`, `frame_type = "dummy"`,
-  `dvb_modcod = "DUMMY"`, `dvb_frame_len = 3330` ;
-- SOF trouvé à la longueur FEC normale (32 490 pour QPSK 1/4) → trame
-  normale, `dummy = false` ;
-- si aucun SOF suivant n'est disponible (dummy en fin de fichier), la
-  **dispersion complexe du payload** après le PLHEADER tranche : un
-  payload non modulé (constante) est classé dummy, un payload QPSK
-  aléatoire reste normal.
+modulés**, soit `37 × 90 = 3330` symboles. Son PLS vaut 0 et son MODCOD
+vaut 0D. EN 302 307-1 Table 12 réserve explicitement MODCOD 0D à la trame
+dummy, en DVB-S2 comme en DVB-S2X ; la QPSK 1/4 est le MODCOD 1D. Il n'y
+a donc pas d'ambiguïté : un PLS 0 est publié directement comme `DUMMY`,
+avec `dummy = true`, `frame_type = "dummy"`, `dvb_modcod = "DUMMY"` et
+`dvb_frame_len = 3330`. La dispersion complexe du payload reste exposée à
+titre diagnostique (`payload_flatness`), mais ne sert plus à distinguer
+une dummy d'une QPSK 1/4.
 
 `DUMMY` apparaît aussi dans `dvb_modcod_list` / `dvb_modcod_counts`.
 
 Une trame dummy ne porte pas de modulation de charge utile : la modulation
 mesurée par `analyze.py` est **conservée** (`modulation_source =
-"dvb_dummy"`) au lieu d'être remplacée par le QPSK 1/4 du PLS. Le compteur
+"dvb_dummy"`) au lieu d'être remplacée par une modulation de payload. Le compteur
 `dvb_detection.n_dummy` compte les porteuses où **au moins une** trame
 dummy a été vue ; `dvb_dummy_present` porte ce flag par porteuse (tandis
 que `dvb_dummy` reste vrai si la meilleure trame est dummy). `dvb_frame_type`
 et `dvb_n_frames` complètent le résumé.
 
 `test_dvb_dummy.py` vérifie trois trames dummy DVB-S2, une trame QPSK 1/4
-normale, les champs de `detect_one` et l'intégration
+normale (MODCOD 1D), les champs de `detect_one` et l'intégration
 `detect_carriers_dvb`. `test_dvb_modcod_list.py` vérifie l'inventaire VCM
 DVB-S2 (QPSK 1/4, 8PSK 3/5, 16APSK 2/3), l'inventaire VCM DVB-S2X
 (QPSK 13/45, 8PSK 23/36, 16APSK 1/2-L), les trames dummy S2 et S2X,
 l'inventaire par trame (index SOF, longueur, pilotes), les flags
 `DUMMY`/`MULTI` et le fichier `dvb_frames/carrier_00.json`. Le PLS 0 des
-trames dummy DVB-S2X est ajouté au codebook S2X et publié comme `DUMMY`.
+trames dummy est ajouté aux codebooks S2 et S2X et publié comme `DUMMY`.
 
 ### 7. Synthèse — `summarize.py`
 

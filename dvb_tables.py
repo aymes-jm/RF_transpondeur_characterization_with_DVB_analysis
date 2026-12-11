@@ -59,28 +59,33 @@ RM_S2X_MATRIX = _matrix_from_rows([
 # ============================================================
 # Tables MODCOD DVB-S2 (5 bits, 0..31)
 # Chaque entrée : (nom canonique, bits par symbole)
+#
+# EN 302 307-1, table 12 : la valeur 0D est réservée à la trame
+# dummy ; les MODCOD de charge utile commencent à 1D (QPSK 1/4) et
+# vont jusqu'à 28D (32APSK 9/10).
 # ============================================================
+S2_DUMMY_MODCOD = 0
 S2_MODCOD_TABLE = {
-    0:  ("QPSK 1/4", 2),    1:  ("QPSK 1/3", 2),
-    2:  ("QPSK 2/5", 2),    3:  ("QPSK 1/2", 2),
-    4:  ("QPSK 3/5", 2),    5:  ("QPSK 2/3", 2),
-    6:  ("QPSK 3/4", 2),    7:  ("QPSK 4/5", 2),
-    8:  ("QPSK 5/6", 2),    9:  ("QPSK 8/9", 2),
-    10: ("QPSK 9/10", 2),   11: ("8PSK 3/5", 3),
-    12: ("8PSK 2/3", 3),    13: ("8PSK 3/4", 3),
-    14: ("8PSK 5/6", 3),    15: ("8PSK 8/9", 3),
-    16: ("8PSK 9/10", 3),   17: ("16APSK 2/3", 4),
-    18: ("16APSK 3/4", 4),  19: ("16APSK 4/5", 4),
-    20: ("16APSK 5/6", 4),  21: ("16APSK 8/9", 4),
-    22: ("16APSK 9/10", 4), 23: ("32APSK 3/4", 5),
-    24: ("32APSK 4/5", 5),  25: ("32APSK 5/6", 5),
-    26: ("32APSK 8/9", 5),  27: ("32APSK 9/10", 5),
+    1:  ("QPSK 1/4", 2),    2:  ("QPSK 1/3", 2),
+    3:  ("QPSK 2/5", 2),    4:  ("QPSK 1/2", 2),
+    5:  ("QPSK 3/5", 2),    6:  ("QPSK 2/3", 2),
+    7:  ("QPSK 3/4", 2),    8:  ("QPSK 4/5", 2),
+    9:  ("QPSK 5/6", 2),    10: ("QPSK 8/9", 2),
+    11: ("QPSK 9/10", 2),   12: ("8PSK 3/5", 3),
+    13: ("8PSK 2/3", 3),    14: ("8PSK 3/4", 3),
+    15: ("8PSK 5/6", 3),    16: ("8PSK 8/9", 3),
+    17: ("8PSK 9/10", 3),   18: ("16APSK 2/3", 4),
+    19: ("16APSK 3/4", 4),  20: ("16APSK 4/5", 4),
+    21: ("16APSK 5/6", 4),  22: ("16APSK 8/9", 4),
+    23: ("16APSK 9/10", 4), 24: ("32APSK 3/4", 5),
+    25: ("32APSK 4/5", 5),  26: ("32APSK 5/6", 5),
+    27: ("32APSK 8/9", 5),  28: ("32APSK 9/10", 5),
 }
 
 # ============================================================
 # Tables MODCOD DVB-S2X (EN 302 307-2, Table 17a)
-# Clé = valeur PLS décimale (b0..b7) SANS pilotes (b7 = 0), donc paire.
-# Valeur = (nom canonique, bits/symbole, type de FECFRAME)
+# Clé = valeur PLS décimale (b7..b0) SANS pilotes (bit LSB = 0),
+# donc paire.  Valeur = (nom canonique, bits/symbole, type FECFRAME)
 # ============================================================
 S2X_MODCOD_TABLE = {
     # ---- FECFRAME normal ----
@@ -151,10 +156,10 @@ HEADER_LEN = 90
 PLS_LEN = 64
 PILOT_BLOCK = 36
 SLOT_LEN = 90
-# Trame dummy DVB-S2 : PLHEADER + 36 slots de symboles non modulés.
+# Trame dummy : PLHEADER + 36 slots de symboles non modulés.
 # Réf. EN 302 307-1 §5.5.1 (37 slots au total).  Le PLS vaut 0
-# (MODCOD=0, FECFRAME normal, sans pilotes), d'où l'ambiguïté avec une
-# trame QPSK 1/4 normale : seule la longueur permet de trancher.
+# (MODCOD 0D, FECFRAME normal, sans pilotes) : en DVB-S2 comme en
+# DVB-S2X, MODCOD 0D désigne sans ambiguïté la trame dummy.
 DUMMY_FRAME_LEN = 37 * SLOT_LEN
 
 
@@ -167,15 +172,16 @@ def frame_length(standard, modcod, pilots, fec_type="NORMAL"):
         longueur = 90 * (S + 1) + pilotes
 
     Pour DVB-S2X, le type de FECFRAME est imposé par la table (Table 17a).
+    MODCOD 0D (dummy) renvoie toujours DUMMY_FRAME_LEN.
     Retourne None si le MODCOD est inconnu.
     """
+    if int(modcod) == 0:
+        return int(DUMMY_FRAME_LEN)
+
     if standard.upper() in ("S2", "DVB-S2"):
         table = S2_MODCOD_TABLE
         key = modcod
     else:
-        # En DVB-S2X, PLS 0 désigne la trame dummy conventionnelle.
-        if int(modcod) == 0:
-            return int(DUMMY_FRAME_LEN)
         table = S2X_MODCOD_TABLE
         key = modcod
 
@@ -240,6 +246,10 @@ def build_codebooks():
                 s2_codes[(modcod, short, pilots)] = encode_pls_s2(
                     modcod, short, pilots
                 )
+    # Trame dummy DVB-S2 : MODCOD 0D, FECFRAME normal, sans pilotes.
+    s2_codes[(S2_DUMMY_MODCOD, 0, 0)] = encode_pls_s2(
+        S2_DUMMY_MODCOD, 0, 0
+    )
 
     s2x_codes = {}
     for pls in sorted(S2X_MODCOD_TABLE):

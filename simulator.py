@@ -97,7 +97,7 @@ class DVB_Simulator:
     # ------------------------------------------------------------
     # Génération d'une trame
     # ------------------------------------------------------------
-    def build_frame(self, standard='S2', modcod=0, pilots=0,
+    def build_frame(self, standard='S2', modcod=1, pilots=0,
                     frame_type='NORMAL', payload_constellation=None):
         """Construit une PLFRAME complète **sans bruit** (1 sym./symbole).
 
@@ -131,7 +131,7 @@ class DVB_Simulator:
         )
         return frame
 
-    def generate_frame(self, standard='S2', modcod=0, pilots=0,
+    def generate_frame(self, standard='S2', modcod=1, pilots=0,
                        frame_type='NORMAL'):
         """
         Génère une PLFRAME complète (en-tête + payload + pilotes),
@@ -155,7 +155,7 @@ class DVB_Simulator:
     # ------------------------------------------------------------
     # Flux
     # ------------------------------------------------------------
-    def generate_stream(self, n_frames=3, standard='S2', modcod=0,
+    def generate_stream(self, n_frames=3, standard='S2', modcod=1,
                         pilots=0, frame_type='NORMAL'):
         """Génère un flux de n_frames trames consécutives."""
         frames = [

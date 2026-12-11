@@ -37,9 +37,39 @@ from dvb_tables import (
     DUMMY_FRAME_LEN,
     HEADER_LEN,
     SLOT_LEN,
+    S2_MODCOD_TABLE,
+    encode_pls_s2,
     frame_length,
     modulate_plheader,
 )
+
+
+# Séquence PLS de référence pour QPSK 1/2, FECFRAME normal, sans pilotes.
+# MODCOD 4D selon EN 302 307-1 Table 12 ; mot de code (64 bits, déjà
+# scramblé) identique à l'implémentation de référence GNU Radio
+# ``dvbs2_physical_cc_impl.cc`` (b_64_8_code).
+PLS_QPSK_1_2_NORMAL = (
+    "0111000101100010100000110011011001010011101111010010110100000101"
+)
+
+
+def check_modcod_indexing() -> bool:
+    """Garde-fou contre le décalage MODCOD 0-based / 1-based."""
+    print("\n=== Indexation MODCOD normative (Table 12) ===")
+    bits = "".join(str(int(b)) for b in encode_pls_s2(4, 0, 0))
+    ok = (
+        S2_MODCOD_TABLE.get(4, (None,))[0] == "QPSK 1/2"
+        and S2_MODCOD_TABLE.get(1, (None,))[0] == "QPSK 1/4"
+        and 0 not in S2_MODCOD_TABLE
+        and bits == PLS_QPSK_1_2_NORMAL
+        and frame_length("S2", 0, False) == DUMMY_FRAME_LEN
+    )
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    MODCOD 4={S2_MODCOD_TABLE.get(4)} "
+        f"PLS={bits[:16]}… "
+        f"dummy(0)={frame_length('S2', 0, False)}"
+    )
+    return ok
 
 
 def _payload(n_symbols: int, seed: int) -> np.ndarray:
@@ -79,9 +109,9 @@ def _dummy_frame(standard: str = "DVB-S2") -> np.ndarray:
 def check_vcm_list() -> bool:
     print("\n=== VCM : trois MODCOD dans le même flux ===")
     frames = [
-        _frame(0, seed=10),    # QPSK 1/4
-        _frame(11, seed=11),   # 8PSK 3/5
-        _frame(17, seed=12),   # 16APSK 2/3
+        _frame(1, seed=10),    # QPSK 1/4
+        _frame(12, seed=11),   # 8PSK 3/5
+        _frame(18, seed=12),   # 16APSK 2/3
     ]
     stream = np.concatenate(frames)
     detector = DVB_Detector(pfa=1e-6)
@@ -105,9 +135,9 @@ def check_vcm_list() -> bool:
 def check_dummy_in_list() -> bool:
     print("\n=== Liste : trames normales + dummy ===")
     stream = np.concatenate([
-        _frame(0, seed=20),
+        _frame(1, seed=20),
         _dummy_frame(),
-        _frame(0, seed=21),
+        _frame(1, seed=21),
         _dummy_frame(),
     ])
     detector = DVB_Detector(pfa=1e-6)
@@ -180,10 +210,10 @@ def check_s2x_dummy() -> bool:
 def check_frame_inventory() -> bool:
     print("\n=== Inventaire des trames (SOF, longueur, pilotes) ===")
     frames = [
-        _frame(0, seed=60, pilots=1),    # QPSK 1/4 avec pilotes
-        _frame(11, seed=61),             # 8PSK 3/5 sans pilotes
+        _frame(1, seed=60, pilots=1),    # QPSK 1/4 avec pilotes
+        _frame(12, seed=61),             # 8PSK 3/5 sans pilotes
         _dummy_frame(),                  # dummy
-        _frame(0, seed=62, pilots=1),    # QPSK 1/4 avec pilotes
+        _frame(1, seed=62, pilots=1),    # QPSK 1/4 avec pilotes
     ]
     raw_frames = [
         ("QPSK 1/4", "normal", True, int(frames[0].size)),
@@ -234,24 +264,24 @@ def check_majority_flags() -> bool:
     detector = DVB_Detector(pfa=1e-6)
 
     multi_stream = np.concatenate([
-        _frame(0, seed=70),
-        _frame(11, seed=71),
-        _frame(0, seed=72),
+        _frame(1, seed=70),
+        _frame(12, seed=71),
+        _frame(1, seed=72),
         _dummy_frame(),
     ])
     _s, _n, _p, multi_debug = detector.detect(iq_complex=multi_stream)
     multi_major = dict(multi_debug.get("majority_pls") or {})
 
     dummy_stream = np.concatenate([
-        _frame(0, seed=73),
+        _frame(1, seed=73),
         _dummy_frame(),
     ])
     _s, _n, _p, dummy_debug = detector.detect(iq_complex=dummy_stream)
     dummy_major = dict(dummy_debug.get("majority_pls") or {})
 
     pure_stream = np.concatenate([
-        _frame(0, seed=74),
-        _frame(0, seed=75),
+        _frame(1, seed=74),
+        _frame(1, seed=75),
     ])
     _s, _n, _p, pure_debug = detector.detect(iq_complex=pure_stream)
 
@@ -299,8 +329,8 @@ def check_frames_json() -> bool:
     symbols_dir = os.path.join(directory, "symbols")
     os.makedirs(symbols_dir, exist_ok=True)
     frames = [
-        _frame(0, seed=80, pilots=1),
-        _frame(0, seed=81, pilots=1),
+        _frame(1, seed=80, pilots=1),
+        _frame(1, seed=81, pilots=1),
         _dummy_frame(),
     ]
     np.concatenate(frames).astype(np.complex64).tofile(
@@ -370,9 +400,9 @@ def check_integration() -> bool:
     symbols_dir = os.path.join(directory, "symbols")
     os.makedirs(symbols_dir, exist_ok=True)
     stream = np.concatenate([
-        _frame(0, seed=30),
-        _frame(11, seed=31),
-        _frame(17, seed=32),
+        _frame(1, seed=30),
+        _frame(12, seed=31),
+        _frame(18, seed=32),
     ])
     stream.astype(np.complex64).tofile(
         os.path.join(symbols_dir, "carrier_00.iq")
@@ -413,6 +443,7 @@ def main() -> int:
     print("test_dvb_modcod_list.py — inventaire MODCOD / VCM / dummy")
     print("=" * 74)
     checks = [
+        ("indexation MODCOD", check_modcod_indexing()),
         ("liste VCM", check_vcm_list()),
         ("dummy dans la liste", check_dummy_in_list()),
         ("liste VCM S2X", check_s2x_vcm_list()),

@@ -191,10 +191,15 @@ def check_constellation_reject() -> bool:
         [rng.normal(level, 0.03, 6000) for level in rings]
     )
     r = np.abs(r) / np.sqrt(np.mean(r ** 2))
-    scores = {
-        name: An._radial_template_ks(r, radii, weights, 0.03)
-        for name, (radii, weights) in An.CONSTELLATION_TEMPLATES.items()
-    }
+    scores = {}
+    for name, variants in An.CONSTELLATION_TEMPLATES.items():
+        scores[name] = min(
+            An._radial_template_ks(
+                r, variant["template_radii"],
+                variant["template_weights"], 0.03,
+            )
+            for variant in variants
+        )
     best_model, best_ks = min(scores.items(), key=lambda item: item[1])
     ok = _verdict(
         best_ks > An.CONSTELLATION_KS_REJECT,

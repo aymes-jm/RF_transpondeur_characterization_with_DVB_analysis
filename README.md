@@ -690,7 +690,13 @@ Trois contrôles supplémentaires évitent de publier une mesure fausse :
   minimale de `|s|`, avec un mode Q décalé d'un demi-symbole pour OQPSK).
   Un mélange gaussien 1D à variance partagée compte les anneaux (BIC), puis
   la distance KS aux gabarits QPSK/8PSK/16QAM/16APSK/32APSK tranche la
-  famille. QPSK/OQPSK restent départagés par les raies I²/Q². En cas de
+  famille. Pour les APSK, plusieurs variantes de rapports de rayons sont
+  comparées par famille (16APSK 2/3 à 9/10, 32APSK DVB-S2 et 4+8+4+16
+  DVB-S2X 128/180, 132/180, 140/180) ; la variante retenue est publiée
+  dans `modulation_constellation_variant`, avec
+  `modulation_ring_ratios` et `modulation_ring_counts`, ce qui permet à
+  `demodulate.py` de reconstruire la constellation exacte du MODCOD.
+  QPSK/OQPSK restent départagés par les raies I²/Q². En cas de
   désaccord avec les moments, le JSON expose `modulation_blind`,
   `modulation_source`, `modulation_conflict` et les paramètres du fit ;
   un fit de qualité insuffisante produit `modulation = "?"`, jamais une
@@ -875,7 +881,13 @@ vaut 0D. EN 302 307-1 Table 12 réserve explicitement MODCOD 0D à la trame
 dummy, en DVB-S2 comme en DVB-S2X ; la QPSK 1/4 est le MODCOD 1D. Il n'y
 a donc pas d'ambiguïté : un PLS 0 est publié directement comme `DUMMY`,
 avec `dummy = true`, `frame_type = "dummy"`, `dvb_modcod = "DUMMY"` et
-`dvb_frame_len = 3330`. La dispersion complexe du payload reste exposée à
+`dvb_frame_len = 3330`. Le mot PLS dummy est identique en S2 et S2X. Sur
+une trame dummy, la charge utile non modulée ne fournit aucune référence
+de phase : la phase absolue du PLS peut être décalée de π/2 ou de π par
+rapport au pic SOF. Le détecteur balaie donc les huit rotations et retient
+la meilleure corrélation avec le mot PLS 0 ; la norme déjà décodée
+(S2/S2X) est conservée, sinon l'étiquette est alignée sur la norme
+majoritaire du flux. La dispersion complexe du payload reste exposée à
 titre diagnostique (`payload_flatness`), mais ne sert plus à distinguer
 une dummy d'une QPSK 1/4.
 

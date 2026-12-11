@@ -975,14 +975,84 @@ def _normalized_template(
     return radii_arr / max(rms, EPS), weights_arr
 
 
-CONSTELLATION_TEMPLATES: Dict[str, Tuple[np.ndarray, np.ndarray]] = {
-    "QPSK": _normalized_template([1.0], [1.0]),
-    "8PSK": _normalized_template([1.0], [1.0]),
-    "16QAM": _normalized_template(
-        [np.sqrt(2.0), np.sqrt(10.0), np.sqrt(18.0)], [4.0, 8.0, 4.0]
-    ),
-    "16APSK": _normalized_template([1.0, 2.57], [4.0, 12.0]),
-    "32APSK": _normalized_template([1.0, 2.84, 5.27], [4.0, 12.0, 16.0]),
+def _constellation_template(
+    label: str,
+    radii: Sequence[float],
+    weights: Sequence[float],
+    counts: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    """Gabarit radial avec ses paramètres de constellation.
+
+    ``radii`` sont les rapports de rayons bruts (R1 = 1) et ``counts`` le
+    nombre de points par anneau pour les APSK.  Ces valeurs permettent au
+    démodulateur de reconstruire la constellation exacte du MODCOD.
+    """
+    template_radii, template_weights = _normalized_template(radii, weights)
+    return {
+        "label": label,
+        "radii": np.asarray(radii, dtype=np.float64),
+        "counts": None if counts is None else tuple(int(c) for c in counts),
+        "template_radii": template_radii,
+        "template_weights": template_weights,
+    }
+
+
+# Les rapports de rayons des APSK dépendent du MODCOD (EN 302 307-1/-2).
+# Un gabarit unique par famille rejetait à tort les constellations dont
+# le rapport diffère, par exemple la 32APSK 11/15 de DVB-S2X.
+CONSTELLATION_TEMPLATES: Dict[str, List[Dict[str, Any]]] = {
+    "QPSK": [
+        _constellation_template("single ring", [1.0], [1.0]),
+    ],
+    "8PSK": [
+        _constellation_template("single ring", [1.0], [1.0]),
+    ],
+    "16QAM": [
+        _constellation_template(
+            "square 16QAM",
+            [np.sqrt(2.0), np.sqrt(10.0), np.sqrt(18.0)],
+            [4.0, 8.0, 4.0],
+        ),
+    ],
+    "16APSK": [
+        _constellation_template("DVB-S2 2/3", [1.0, 3.15], [4, 12], (4, 12)),
+        _constellation_template("DVB-S2 3/4", [1.0, 2.85], [4, 12], (4, 12)),
+        _constellation_template("DVB-S2 4/5", [1.0, 2.75], [4, 12], (4, 12)),
+        _constellation_template("DVB-S2 5/6", [1.0, 2.70], [4, 12], (4, 12)),
+        _constellation_template("DVB-S2 8/9", [1.0, 2.60], [4, 12], (4, 12)),
+        _constellation_template("DVB-S2 9/10", [1.0, 2.57], [4, 12], (4, 12)),
+    ],
+    "32APSK": [
+        _constellation_template(
+            "DVB-S2 3/4", [1.0, 2.84, 5.27], [4, 12, 16], (4, 12, 16)
+        ),
+        _constellation_template(
+            "DVB-S2 4/5", [1.0, 2.72, 4.87], [4, 12, 16], (4, 12, 16)
+        ),
+        _constellation_template(
+            "DVB-S2 5/6", [1.0, 2.64, 4.64], [4, 12, 16], (4, 12, 16)
+        ),
+        _constellation_template(
+            "DVB-S2 8/9", [1.0, 2.54, 4.33], [4, 12, 16], (4, 12, 16)
+        ),
+        _constellation_template(
+            "DVB-S2 9/10", [1.0, 2.53, 4.30], [4, 12, 16], (4, 12, 16)
+        ),
+        # DVB-S2X 4+8+4+16 (EN 302 307-2 Table 12e) : rayons différents
+        # et deux anneaux proches que le GMM peut fusionner.
+        _constellation_template(
+            "DVB-S2X 4+8+4+16 128/180",
+            [1.0, 2.6, 2.99, 5.6], [4, 8, 4, 16], (4, 8, 4, 16)
+        ),
+        _constellation_template(
+            "DVB-S2X 4+8+4+16 132/180",
+            [1.0, 2.6, 2.86, 5.6], [4, 8, 4, 16], (4, 8, 4, 16)
+        ),
+        _constellation_template(
+            "DVB-S2X 4+8+4+16 140/180",
+            [1.0, 2.8, 3.08, 5.6], [4, 8, 4, 16], (4, 8, 4, 16)
+        ),
+    ],
 }
 
 
@@ -1196,6 +1266,9 @@ def estimate_constellation(
     unavailable = {
         "available": False,
         "model": None,
+        "model_variant": None,
+        "ring_ratios": [],
+        "ring_counts": [],
         "best_ks": float("nan"),
         "second_model": None,
         "second_ks": float("nan"),
@@ -1248,10 +1321,23 @@ def estimate_constellation(
     sigma = float(ring_fit["sigma"])
 
     ks_scores: Dict[str, float] = {}
-    for name, (radii, template_weights) in CONSTELLATION_TEMPLATES.items():
-        ks_scores[name] = _radial_template_ks(
-            r_fit, radii, template_weights, sigma
-        )
+    variant_by_family: Dict[str, Dict[str, Any]] = {}
+    for name, variants in CONSTELLATION_TEMPLATES.items():
+        best_variant = None
+        best_value = float("inf")
+        for variant in variants:
+            value = _radial_template_ks(
+                r_fit,
+                variant["template_radii"],
+                variant["template_weights"],
+                sigma,
+            )
+            if np.isfinite(value) and value < best_value:
+                best_value = float(value)
+                best_variant = variant
+        if best_variant is not None:
+            ks_scores[name] = best_value
+            variant_by_family[name] = best_variant
     ordered = sorted(
         ((name, value) for name, value in ks_scores.items()
          if np.isfinite(value)),
@@ -1262,6 +1348,7 @@ def estimate_constellation(
         return unavailable
 
     best_model, best_ks = ordered[0]
+    best_variant = variant_by_family.get(best_model, {})
     second_model, second_ks = (
         ordered[1] if len(ordered) > 1 else (None, float("nan"))
     )
@@ -1275,6 +1362,15 @@ def estimate_constellation(
     return {
         "available": True,
         "model": best_model,
+        "model_variant": best_variant.get("label"),
+        "ring_ratios": (
+            [float(v) for v in best_variant.get("radii", [])]
+            if best_variant else []
+        ),
+        "ring_counts": (
+            list(best_variant.get("counts") or [])
+            if best_variant else []
+        ),
         "best_ks": float(best_ks),
         "second_model": second_model,
         "second_ks": float(second_ks),
@@ -1708,6 +1804,15 @@ def classify_modulation(
     single_ring = bool(constellation.get("single_ring", False))
     result["modulation_constellation"] = best
     result["modulation_constellation_ks"] = best_ks
+    result["modulation_constellation_variant"] = constellation.get(
+        "model_variant"
+    )
+    result["modulation_ring_ratios"] = list(
+        constellation.get("ring_ratios", [])
+    )
+    result["modulation_ring_counts"] = list(
+        constellation.get("ring_counts", [])
+    )
     result["modulation_n_rings"] = int(constellation.get("n_rings", 0))
     result["modulation_ring_weights"] = list(
         constellation.get("ring_weights", [])
@@ -2335,6 +2440,15 @@ def analyze_carrier(
         "modulation_constellation_ks": mod.get(
             "modulation_constellation_ks", np.nan
         ),
+        "modulation_constellation_variant": mod.get(
+            "modulation_constellation_variant"
+        ),
+        "modulation_ring_ratios": list(
+            mod.get("modulation_ring_ratios") or []
+        ),
+        "modulation_ring_counts": list(
+            mod.get("modulation_ring_counts") or []
+        ),
         "modulation_n_rings": mod.get("modulation_n_rings", np.nan),
         "modulation_ring_means": list(
             constellation.get("ring_means", [])
@@ -2554,6 +2668,11 @@ def _carrier_output(
             "modulation_constellation_ks": result.get(
                 "modulation_constellation_ks"
             ),
+            "modulation_constellation_variant": result.get(
+                "modulation_constellation_variant"
+            ),
+            "modulation_ring_ratios": result.get("modulation_ring_ratios", []),
+            "modulation_ring_counts": result.get("modulation_ring_counts", []),
             "modulation_n_rings": result.get("modulation_n_rings"),
             "modulation_ring_means": result.get("modulation_ring_means"),
             "modulation_ring_weights": result.get("modulation_ring_weights"),

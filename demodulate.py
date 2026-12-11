@@ -105,11 +105,15 @@ from scipy.signal.windows import hann
 from acquisition import DEFAULT_FORMAT, read_iq_file
 
 try:
-    from transponder import constellation_points, srrc_taps
+    from transponder import (
+        constellation_points,
+        dvbs2x_32apsk_4_8_4_16_points,
+        srrc_taps,
+    )
 except Exception as exc:  # pragma: no cover
     raise ImportError(
         "demodulate.py nécessite transponder.py (constellation_points, "
-        "srrc_taps) dans le même répertoire."
+        "dvbs2x_32apsk_4_8_4_16_points, srrc_taps) dans le même répertoire."
     ) from exc
 
 # ---------------------------------------------------------------------------
@@ -192,6 +196,48 @@ MAPPING_BITS = {
     "16APSK": APSK16_BITS,
     "32APSK": APSK32_BITS,
 }
+
+
+def resolved_constellation(
+    modulation: str,
+    analysis: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Constellation et table de bits à utiliser pour un MODCOD donné.
+
+    La 32APSK DVB-S2X 11/15 (et 32/45, 7/9) utilise la constellation
+    ``4+8+4+16`` du Tableau 12d/12e de l'EN 302 307-2, dont les rapports
+    de rayons diffèrent de la 32APSK DVB-S2.  Quand ``analyze.py`` a
+    identifié cette variante, on reconstruit la constellation exacte ; le
+    tableau de bits reste celui du standard.
+    """
+    analysis = analysis or {}
+    if modulation.upper() == "32APSK":
+        variant = str(
+            analysis.get("modulation_constellation_variant") or ""
+        )
+        ratios = analysis.get("modulation_ring_ratios") or []
+        counts = analysis.get("modulation_ring_counts") or []
+        if (
+            "4+8+4+16" in variant
+            and list(counts) == [4, 8, 4, 16]
+            and len(ratios) == 4
+        ):
+            points, bits = dvbs2x_32apsk_4_8_4_16_points(
+                float(ratios[1]), float(ratios[2]), float(ratios[3])
+            )
+            return {
+                "points": points,
+                "bits": bits,
+                "mapping": "dvbs2x_32apsk_4_8_4_16",
+                "variant": variant,
+            }
+    modulation = modulation.upper()
+    return {
+        "points": constellation_points(modulation),
+        "bits": MAPPING_BITS[modulation],
+        "mapping": MAPPING_NAMES[modulation],
+        "variant": None,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -405,16 +451,19 @@ def estimate_phase_for_cfo(
     modulation: str,
     fine_cfo_hz: float,
     symbol_rate_hz: float,
+    points: Optional[np.ndarray] = None,
 ) -> Tuple[float, float]:
     """Phase initiale et cohérence pour un CFO fin donné.
 
     Retourne ``(phase_rad, coherence)``.  La cohérence est le module de
     la moyenne de ``(s e^{-j2π f k/Rs})^M`` normalisé par la moyenne des
     modules ; elle vaut ~1 pour une estimation CFO cohérente.
+    ``points`` permet d'imposer une constellation de MODCOD (32APSK S2X).
     """
     modulation = modulation.upper()
     m_order = MOD_ORDER[modulation]
-    points = constellation_points(modulation)
+    if points is None:
+        points = constellation_points(modulation)
     const_phase = float(np.angle(np.mean(points ** m_order)))
     n = int(symbols.size)
     weights = _modulation_weights(symbols, modulation)
@@ -435,19 +484,22 @@ def estimate_cfo_phase(
     symbol_rate_hz: float,
     modulation: str,
     cfo_search_hz: float = DEFAULT_CFO_SEARCH_KHZ * 1e3,
+    points: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Estime le CFO résiduel et la phase initiale par puissance M-ième.
 
     Pour 16APSK, seuls les symboles de l'anneau intérieur sont utilisés
     pour renforcer la raie à ``4 f`` (les contributions de l'anneau
     extérieur s'annulent en moyenne, mais ajoutent du bruit).
+    ``points`` permet d'imposer la constellation exacte du MODCOD.
     """
     modulation = modulation.upper()
     if modulation not in MOD_ORDER:
         raise ValueError(f"Modulation non supportée : {modulation}")
 
     m_order = MOD_ORDER[modulation]
-    points = constellation_points(modulation)
+    if points is None:
+        points = constellation_points(modulation)
     const_phase = float(np.angle(np.mean(points ** m_order)))
 
     n = int(symbols.size)
@@ -504,7 +556,7 @@ def estimate_cfo_phase(
 
     # Phase après correction du CFO fin, moyennée sur les symboles retenus.
     carrier_phase, coherence = estimate_phase_for_cfo(
-        symbols, modulation, fine_cfo, symbol_rate_hz
+        symbols, modulation, fine_cfo, symbol_rate_hz, points=points
     )
     # Un pic peu proéminent est souvent un artefact de la modulation.
     # On l'accepte s'il est proéminent, ou s'il est très proche du centre
@@ -538,6 +590,7 @@ def quick_evm_percent(
     symbols: np.ndarray,
     modulation: str,
     symbol_rate_hz: float,
+    points: Optional[np.ndarray] = None,
 ) -> float:
     """EVM approximatif après correction d'une phase constante.
 
@@ -551,10 +604,11 @@ def quick_evm_percent(
         symbols = symbols[::step]
 
     phase, _ = estimate_phase_for_cfo(
-        symbols, modulation, 0.0, symbol_rate_hz
+        symbols, modulation, 0.0, symbol_rate_hz, points=points
     )
     rotated = symbols * np.exp(-1j * phase)
-    points = constellation_points(modulation)
+    if points is None:
+        points = constellation_points(modulation)
     decisions = points[np.argmin(
         np.abs(rotated[:, None] - points[None, :]), axis=1
     )]
@@ -635,6 +689,7 @@ def _block_phase_track(
     modulation: str,
     symbol_rate_hz: float,
     block_symbols: int = 4096,
+    points: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """P8 : suivi de phase par blocs, sans changer le Rs.
 
@@ -647,7 +702,8 @@ def _block_phase_track(
     order = MOD_ORDER.get(modulation.upper())
     if not order:
         return symbols
-    points = constellation_points(modulation)
+    if points is None:
+        points = constellation_points(modulation)
     const_phase = float(np.angle(np.mean(points ** order)))
     out = symbols.copy()
     for start in range(0, out.size, block_symbols):
@@ -669,17 +725,23 @@ def _block_phase_track(
 def demap_symbols(
     symbols: np.ndarray,
     modulation: str,
+    points: Optional[np.ndarray] = None,
+    bits_table: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Prend les décisions et produit les chaînes de bits.
 
-    Retourne aussi l'EVM et un SNR estimé à partir de l'EVM.
+    Retourne aussi l'EVM et un SNR estimé à partir de l'EVM.  ``points`` et
+    ``bits_table`` permettent d'utiliser la constellation exacte d'un
+    MODCOD (32APSK DVB-S2X 4+8+4+16).
     """
     modulation = modulation.upper()
     if modulation not in MAPPING_BITS:
         raise ValueError(f"Modulation non supportée : {modulation}")
 
-    points = constellation_points(modulation)
-    bits_table = MAPPING_BITS[modulation]
+    if points is None:
+        points = constellation_points(modulation)
+    if bits_table is None:
+        bits_table = MAPPING_BITS[modulation]
 
     # Distance euclidienne aux points de la constellation.
     distances = np.abs(symbols[:, None] - points[None, :])
@@ -723,9 +785,13 @@ def _header_lines(
     cfo_hz: float,
     phase_rad: float,
     evm_percent: float,
+    mapping_name: Optional[str] = None,
+    bits_per_symbol: Optional[int] = None,
 ) -> List[str]:
-    mapping_name = MAPPING_NAMES[modulation]
-    bits_per_symbol = len(MAPPING_BITS[modulation][0])
+    if mapping_name is None:
+        mapping_name = MAPPING_NAMES[modulation]
+    if bits_per_symbol is None:
+        bits_per_symbol = len(MAPPING_BITS[modulation][0])
     return [
         f"# demodulate.py v{VERSION}",
         f"# carrier_id={carrier.get('id')}",
@@ -799,6 +865,11 @@ def demodulate_carrier(
     center_freq = float(carrier.get("center_freq_hz", 0.0))
 
     analysis = carrier.get("analysis", {})
+    constellation = resolved_constellation(modulation, analysis)
+    points = constellation["points"]
+    bits_table = constellation["bits"]
+    mapping_name = constellation["mapping"]
+    bits_per_symbol = len(bits_table[0])
     coarse_cfo = float(analysis.get("symbol_rate_center_offset_hz", 0.0) or 0.0)
     cfo_corrected = bool(analysis.get("cyclospectrum_cfo_corrected", False))
 
@@ -833,6 +904,7 @@ def demodulate_carrier(
         symbol_rate_hz=symbol_rate,
         modulation=modulation,
         cfo_search_hz=cfo_search_hz,
+        points=points,
     )
 
     # OQPSK : une rotation de porteuse quelconque mélange les voies I et Q
@@ -886,7 +958,7 @@ def demodulate_carrier(
                 )
             except ValueError:
                 return np.inf
-            return quick_evm_percent(s_try, modulation, rs)
+            return quick_evm_percent(s_try, modulation, rs, points=points)
 
         def _best_timing(
             rs: float,
@@ -961,6 +1033,7 @@ def demodulate_carrier(
             symbol_rate_hz=symbol_rate,
             modulation=modulation,
             cfo_search_hz=cfo_search_hz,
+            points=points,
         )
     elif timing_unreliable:
         # Le pic cyclospectral est trop faible : la référence de temps de
@@ -1027,6 +1100,7 @@ def demodulate_carrier(
             symbol_rate_hz=symbol_rate,
             modulation=modulation,
             cfo_search_hz=cfo_search_hz,
+            points=points,
         )
     else:
         timing_refinement_symbols = 0.0
@@ -1044,7 +1118,7 @@ def demodulate_carrier(
         # recalcule la phase pour ce CFO nul.
         fine_cfo = 0.0
         carrier_phase, cfo_coherence = estimate_phase_for_cfo(
-            symbols, modulation, 0.0, symbol_rate
+            symbols, modulation, 0.0, symbol_rate, points=points
         )
         cfo_fallback = True
 
@@ -1062,11 +1136,16 @@ def demodulate_carrier(
     phase_tracking_evm_after = float("nan")
     phase_tracking_block_symbols = 0
     if symbols.size >= 4 * 4096:
-        evm_before = quick_evm_percent(symbols, modulation, symbol_rate)
-        tracked = _block_phase_track(
-            symbols, modulation, symbol_rate, block_symbols=4096
+        evm_before = quick_evm_percent(
+            symbols, modulation, symbol_rate, points=points
         )
-        evm_after = quick_evm_percent(tracked, modulation, symbol_rate)
+        tracked = _block_phase_track(
+            symbols, modulation, symbol_rate, block_symbols=4096,
+            points=points,
+        )
+        evm_after = quick_evm_percent(
+            tracked, modulation, symbol_rate, points=points
+        )
         phase_tracking_evm_before = float(evm_before)
         phase_tracking_evm_after = float(evm_after)
         if np.isfinite(evm_after) and evm_after < evm_before - 0.5:
@@ -1074,7 +1153,9 @@ def demodulate_carrier(
             phase_tracking_applied = True
             phase_tracking_block_symbols = 4096
 
-    demap = demap_symbols(symbols, modulation)
+    demap = demap_symbols(
+        symbols, modulation, points=points, bits_table=bits_table
+    )
 
     total_cfo = coarse_cfo + fine_cfo
     measured_carrier_freq = center_freq + total_cfo
@@ -1101,6 +1182,8 @@ def demodulate_carrier(
         cfo_hz=total_cfo,
         phase_rad=phase_reported,
         evm_percent=demap["evm_percent"],
+        mapping_name=mapping_name,
+        bits_per_symbol=bits_per_symbol,
     )
     save_bits(bits_path, demap["bits"], header)
     save_bitstream(bitstream_path, demap["bitstream"], header)
@@ -1121,10 +1204,11 @@ def demodulate_carrier(
         "bits_file": _relpath_for_json(bits_path, base_dir),
         "bitstream_file": _relpath_for_json(bitstream_path, base_dir),
         "n_symbols": int(symbols.size),
-        "bits_per_symbol": int(len(MAPPING_BITS[modulation][0])),
-        "mapping": MAPPING_NAMES[modulation],
+        "bits_per_symbol": int(bits_per_symbol),
+        "mapping": mapping_name,
         "bit_order": "MSB_first",
         "modulation": modulation,
+        "constellation_variant": constellation.get("variant"),
         "symbol_rate_hz": symbol_rate,
         "symbol_rate_analysis_hz": float(symbol_rate_analysis),
         "symbol_rate_refined": bool(symbol_rate_refined),
@@ -1169,9 +1253,10 @@ def demodulate_carrier(
         "q": symbols[::step].imag,
         "decisions_i": demap["decisions"][::step].real,
         "decisions_q": demap["decisions"][::step].imag,
-        "points_i": constellation_points(modulation).real,
-        "points_q": constellation_points(modulation).imag,
+        "points_i": points.real,
+        "points_q": points.imag,
         "modulation": modulation,
+        "constellation_variant": constellation.get("variant"),
         "evm_percent": demap["evm_percent"],
         "frequency_offset_hz": total_cfo,
         "carrier_phase_rad": phase_reported,

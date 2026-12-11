@@ -27,6 +27,15 @@ from dvb_tables import (
     frame_length, pi2_bpsk_modulate, pi2_bpsk_soft,
 )
 
+#: Corrélation minimale avec le mot PLS dummy (PLS=0) pour classer une
+#: trame comme dummy.  Les trames normales restent sous ~0,25 ; les
+#: trames dummy valent ~1,0.  Le seuil est donc très discriminant.
+DUMMY_PLS_METRIC_MIN = 0.80
+
+#: Pénalité de score pour qu'une trame normale soit choisie comme
+#: représentative d'un flux mixte (normale + dummy).
+DUMMY_SCORE_PENALTY = 0.05
+
 
 class DVB_Detector:
     def __init__(self, pfa=1e-6, rm_metric_ratio=0.55,
@@ -51,6 +60,11 @@ class DVB_Detector:
         # Codebooks PLS en ±1, sous forme de matrices (n_codes, 64).
         self.s2_keys, self.s2_matrix = self._prepare_codebook(S2_CODES)
         self.s2x_keys, self.s2x_matrix = self._prepare_codebook(S2X_CODES)
+        # Mot PLS dummy (PLS=0), identique en DVB-S2 et DVB-S2X.
+        self.s2_dummy_index = self.s2_keys.index(
+            (S2_DUMMY_MODCOD, 0, 0)
+        )
+        self.s2_dummy_word = self.s2_matrix[self.s2_dummy_index]
 
     @staticmethod
     def _prepare_codebook(codes):
@@ -172,6 +186,49 @@ class DVB_Detector:
             best_metric, margin, best_standard, best_key, rotation_idx
         )
 
+    def _decode_dummy_pls(self, pls_symbols):
+        """Décode le PLS dummy (PLS=0) sur les 8 rotations possibles.
+
+        Le mot PLS dummy est identique en DVB-S2 et DVB-S2X.  Sur les
+        trames dummy, la phase absolue du PLS peut être décalée de π/2
+        ou de π par rapport au pic SOF (la charge utile non modulée ne
+        fournit aucune référence de phase).  On balaie donc les huit
+        rotations et on retient la meilleure corrélation avec le mot
+        dummy ; la marge est calculée contre les autres mots de code à
+        cette même rotation.
+
+        Retourne un dict ``metric``, ``rotation`` et ``margin``.
+        """
+        best_metric = -np.inf
+        best_rotation = 0
+        for r in range(8):
+            soft = pi2_bpsk_soft(pls_symbols, r * np.pi / 4.0)
+            norm = float(np.linalg.norm(soft))
+            if norm < 1e-12:
+                continue
+            value = float(np.dot(self.s2_dummy_word, soft) / (8.0 * norm))
+            if value > best_metric:
+                best_metric = value
+                best_rotation = r
+
+        if not np.isfinite(best_metric):
+            return {
+                "metric": -np.inf,
+                "rotation": 0,
+                "margin": 0.0,
+            }
+
+        soft = pi2_bpsk_soft(pls_symbols, best_rotation * np.pi / 4.0)
+        norm = float(np.linalg.norm(soft))
+        scores = (self.s2_matrix @ soft) / (8.0 * max(norm, 1e-12))
+        others = np.delete(scores, self.s2_dummy_index)
+        second = float(np.max(others)) if others.size else -1.0
+        return {
+            "metric": float(best_metric),
+            "rotation": int(best_rotation),
+            "margin": float(best_metric - second),
+        }
+
     # ------------------------------------------------------------
     # Vérification du SOF suivant
     # ------------------------------------------------------------
@@ -276,22 +333,48 @@ class DVB_Detector:
             pls_symbols = iq[start + SOF_LEN:start + HEADER_LEN]
             (metric, margin, std_key, key,
              rotation) = self._decode_pls(pls_symbols, sof_corr)
+            dummy_info = self._decode_dummy_pls(pls_symbols)
+            dummy_pls = bool(
+                dummy_info["metric"] >= DUMMY_PLS_METRIC_MIN
+            )
 
             # Exigence adaptative : un pic SOF faible doit être compensé
-            # par un PLS plus net. Le PLS reste le juge final.
+            # par un PLS plus net. Le PLS reste le juge final.  Pour une
+            # trame dummy, la métrique de référence est celle du mot PLS
+            # dummy, qui peut être plus fiable que le décodage standard
+            # lorsque la rotation absolue est décalée.
             required = self.rm_metric_ratio
             if peak < threshold_sof:
                 required = min(0.90, self.rm_metric_ratio + 0.10)
-            if metric < required:
+            effective_metric = (
+                dummy_info["metric"] if dummy_pls else metric
+            )
+            if effective_metric < required:
                 debug["candidates"].append({
                     "start": start, "peak": peak,
                     "threshold_sof": threshold_sof,
                     "metric": metric, "margin": margin,
+                    "dummy_metric": dummy_info["metric"],
+                    "dummy_pls": dummy_pls,
                     "standard": std_key,
                     "key": key, "rotation": rotation,
                     "accepted": False,
                 })
                 continue
+
+            if dummy_pls:
+                # PLS=0 : trame dummy, identique en DVB-S2 et DVB-S2X.
+                # On conserve la norme déjà décodée (le saut de phase
+                # PLS distingue S2X) et on force la clé dummy ; on adopte
+                # la métrique de la meilleure rotation.
+                if std_key == "S2X":
+                    key = (0, 0)
+                else:
+                    std_key = "S2"
+                    key = (S2_DUMMY_MODCOD, 0, 0)
+                rotation = int(dummy_info["rotation"])
+                margin = float(dummy_info["margin"])
+                metric = float(dummy_info["metric"])
 
             standard, modcod_key, pilots, fec_type = self._describe(
                 std_key, key
@@ -319,7 +402,14 @@ class DVB_Detector:
                 expected_len = int(DUMMY_FRAME_LEN)
             next_ok = self._verify_next_sof(iq, start, expected_len, pn)
 
-            score = metric + (0.01 if next_ok else 0.0)
+            # Une trame normale doit rester représentative d'un flux
+            # mixte : on pénalise légèrement les dummies à métrique
+            # presque égale.
+            score = (
+                metric
+                + (0.01 if next_ok else 0.0)
+                - (DUMMY_SCORE_PENALTY if dummy else 0.0)
+            )
             candidate_name = (
                 "DUMMY" if dummy
                 else self._modcod_name(standard, modcod_key)
@@ -328,6 +418,8 @@ class DVB_Detector:
                 "start": start, "peak": peak,
                 "threshold_sof": threshold_sof,
                 "metric": metric, "margin": margin,
+                "dummy_metric": float(dummy_info["metric"]),
+                "dummy_pls": bool(dummy_pls),
                 "standard": std_key,
                 "standard_name": standard,
                 "key": key, "rotation": rotation,
@@ -458,6 +550,12 @@ class DVB_Detector:
         majority_standard = _most_common([
             c.get("standard_name") for c in majority_frames
         ])
+        # Le PLS dummy (PLS=0) est commun aux deux normes : on aligne
+        # l'étiquette de norme des trames dummy sur celle du flux.
+        if majority_standard:
+            for frame in debug["frames"]:
+                if frame.get("dummy"):
+                    frame["standard"] = majority_standard
         debug["majority_pls"] = {
             "modcod": majority_name,
             "count": int(

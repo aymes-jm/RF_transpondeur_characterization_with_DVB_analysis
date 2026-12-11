@@ -258,6 +258,56 @@ def constellation_points(modulation: str) -> np.ndarray:
     raise ValueError(f"Modulation inconnue : {modulation}")
 
 
+#: Constellations 32APSK DVB-S2X 4+8+4+16 (EN 302 307-2, Table 12d).
+#: Chaque ligne donne (deux bits de tête, bit de queue, anneau, phases
+#: pour (p,q) = (0,0), (0,1), (1,0), (1,1)), en unités de π.
+DVB_S2X_32APSK_48416_ROWS = (
+    ("00", 0, "R1", (1.0 / 4, 7.0 / 4, 3.0 / 4, 5.0 / 4)),
+    ("00", 1, "R4", (7.0 / 16, 25.0 / 16, 9.0 / 16, 23.0 / 16)),
+    ("01", 0, "R2", (1.0 / 12, 23.0 / 12, 11.0 / 12, 13.0 / 12)),
+    ("01", 1, "R4", (1.0 / 16, 31.0 / 16, 15.0 / 16, 17.0 / 16)),
+    ("10", 0, "R2", (5.0 / 12, 19.0 / 12, 7.0 / 12, 17.0 / 12)),
+    ("10", 1, "R4", (5.0 / 16, 27.0 / 16, 11.0 / 16, 21.0 / 16)),
+    ("11", 0, "R3", (1.0 / 4, 7.0 / 4, 3.0 / 4, 5.0 / 4)),
+    ("11", 1, "R4", (3.0 / 16, 29.0 / 16, 13.0 / 16, 19.0 / 16)),
+)
+
+
+def dvbs2x_32apsk_4_8_4_16_points(
+    gamma1: float = 2.6,
+    gamma2: float = 2.99,
+    gamma3: float = 5.6,
+) -> tuple:
+    """Constellation 32APSK DVB-S2X 4+8+4+16 et table de bits.
+
+    ``gamma1``, ``gamma2`` et ``gamma3`` sont les rapports R2/R1, R3/R1 et
+    R4/R1 du Tableau 12e : 2,6/2,99/5,6 pour 128/180, 2,6/2,86/5,6 pour
+    132/180 (32APSK 11/15) et 2,8/3,08/5,6 pour 140/180.
+
+    Retourne ``(points, bits)`` avec les points normalisés à une puissance
+    moyenne unitaire et les étiquettes de 5 bits dans l'ordre des points,
+    conformément au Tableau 12d.
+    """
+    radius = {
+        "R1": 1.0,
+        "R2": float(gamma1),
+        "R3": float(gamma2),
+        "R4": float(gamma3),
+    }
+    phases = ((0, 0), (0, 1), (1, 0), (1, 1))
+    point_list = []
+    bit_list = []
+    for head, tail, ring, quarter_turns in DVB_S2X_32APSK_48416_ROWS:
+        for (p, q), turns in zip(phases, quarter_turns):
+            bit_list.append(f"{head}{p}{q}{tail}")
+            point_list.append(
+                radius[ring] * np.exp(1j * np.pi * float(turns))
+            )
+    points = np.asarray(point_list, dtype=np.complex128)
+    points /= np.sqrt(np.mean(np.abs(points) ** 2))
+    return points, tuple(bit_list)
+
+
 def srrc_taps(sps: int, span: int, alpha: float) -> np.ndarray:
     """Filtre SRRC (Root Raised Cosine) normalisé à une énergie unitaire.
 

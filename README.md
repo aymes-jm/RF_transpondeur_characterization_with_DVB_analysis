@@ -163,7 +163,8 @@ quantification.
 - **CommPy**, **reedsolo** pour la chaîne DVB-S ; `commpy[fast]` installe
   aussi **Numba** (Viterbi accéléré, repli Python pur sans Numba)
 - **PyTorch** (optionnel, uniquement pour `--detector unet`) ; voir
-  `requirements-unet.txt`
+  `requirements-unet.txt` (générique) ou `requirements-unet-cu132.txt`
+  (GPU CUDA 13.2)
 
 Le projet a été testé avec Python 3.10/3.14, NumPy 2.x, SciPy 1.16 et
 Matplotlib 3.10. Aucun matériel radio n'est nécessaire pour les runs de
@@ -180,8 +181,10 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 
-# optionnel : détection par U-Net 1D
+# optionnel : détection par U-Net 1D (générique)
 pip install -r requirements-unet.txt
+# optionnel : U-Net sur GPU CUDA 13.2
+pip install -r requirements-unet-cu132.txt
 ```
 
 En environnement sans écran, les scripts basculent automatiquement sur le
@@ -650,9 +653,21 @@ utilisent l'interpréteur Python qui les lance : pour le U-Net, cet
 interpréteur doit voir PyTorch.
 
 Le mode U-Net reste **optionnel** : il nécessite PyTorch
-(`pip install -r requirements-unet.txt`) et le dépôt `RF_ML_detection`
-(ou la variable `RF_ML_DETECTION_DIR`). Sans PyTorch, `detect.py` continue
-de fonctionner en CFAR ; l'option U-Net affiche une erreur explicite. Le
+(`pip install -r requirements-unet.txt` pour une installation générique)
+et le dépôt `RF_ML_detection` (ou la variable `RF_ML_DETECTION_DIR`). Pour
+le GPU CUDA 13.2 (testé avec une RTX A5000) :
+
+```bash
+source .venv/bin/activate
+pip install -r requirements-unet-cu132.txt
+python -c "import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+```
+
+`--unet-device auto` sélectionne CUDA dès qu'il est disponible ;
+`--unet-device cuda` le force. La GUI et l'orchestrateur utilisent
+l'interpréteur Python qui les lance : lancez-les depuis le `.venv` où
+PyTorch CUDA est installé. Sans PyTorch, `detect.py` continue de
+fonctionner en CFAR ; l'option U-Net affiche une erreur explicite. Le
 CFAR reste le mode de référence pour les porteuses uniques très larges, les
 faibles SNR et les signaux réels hors distribution d'entraînement.
 `test_unet_detector.py` vérifie l'affinage PSD et, si PyTorch et le

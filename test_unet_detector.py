@@ -118,6 +118,50 @@ def check_simulated_sample(repo: Path, checkpoint: Path) -> bool:
     return ok
 
 
+def check_cuda(repo: Path, checkpoint: Path) -> bool:
+    """Vérifie que l'inférence U-Net utilise réellement le GPU."""
+
+    print("\n=== Inférence GPU CUDA ===")
+    try:
+        import torch
+    except Exception as exc:
+        return _skip(f"torch indisponible : {exc}")
+    if not torch.cuda.is_available():
+        return _skip("CUDA indisponible")
+
+    sample = repo / "data" / "simulated_2500" / "spectra" / "sample_000000.npz"
+    if not sample.is_file():
+        return _skip(f"vue absente : {sample}")
+    with np.load(sample) as data:
+        freq = np.asarray(data["freq_hz"], dtype=np.float64)
+        psd_db = np.asarray(data["psd_db"], dtype=np.float64)
+        bandwidth = float(
+            data["transponder_end_hz"] - data["transponder_start_hz"]
+        )
+
+    payload, _, intervals = unet_detector.detect_unet_psd(
+        freq,
+        psd_db,
+        {
+            "sample_rate_hz": 80.0e6,
+            "transponder": {"bandwidth_hz": bandwidth},
+            "f0_hz": 0.0,
+        },
+        bandwidth_hz=bandwidth,
+        checkpoint=str(checkpoint),
+        device="cuda",
+        min_snr_db=-1.0e9,
+    )
+    device_name = str(payload.get("unet", {}).get("device", ""))
+    ok = device_name.startswith("cuda") and len(intervals) > 0
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    device={device_name} "
+        f"gpu={torch.cuda.get_device_name(0)} "
+        f"intervalles={len(intervals)}"
+    )
+    return ok
+
+
 def check_real_capture(checkpoint: Path) -> bool:
     """Vérifie la compatibilité aval sur la capture 32APSK réelle."""
 
@@ -211,6 +255,7 @@ def main() -> int:
     checks.append(
         ("vue simulée", check_simulated_sample(repo, checkpoint))
     )
+    checks.append(("GPU CUDA", check_cuda(repo, checkpoint)))
     checks.append(("capture réelle", check_real_capture(checkpoint)))
 
     failures = [name for name, ok in checks if not ok]

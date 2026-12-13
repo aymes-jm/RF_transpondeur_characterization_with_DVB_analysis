@@ -27,11 +27,21 @@ Le script :
   6. affiche le spectre avec les porteuses identifiées ;
   7. enregistre les caractéristiques dans ``carriers.json``.
 
+En mode ``--detector unet``, les étapes 4 et 5 sont remplacées par
+l'inférence du U-Net 1D du dépôt ``RF_ML_detection``, suivie d'un
+affinage optionnel des fronts sur la PSD.
+
 Exemple
 -------
     python3 detect.py
     python3 detect.py --signal signal.bin --descriptor acquisition.json
     python3 detect.py --no-show --threshold-db 1.0
+    python3 detect.py --detector unet \\
+        --unet-checkpoint ../RF_ML_detection/runs/unet_2500/best.pt
+
+Le mode ``--detector unet`` est optionnel : il réutilise le U-Net 1D du
+dépôt ``RF_ML_detection`` (PyTorch requis) et produit le même
+``carriers.json`` que le détecteur CFAR.
 
 Le module peut aussi être importé :
 
@@ -1875,8 +1885,9 @@ def print_summary(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Détection CFAR des porteuses d'un signal de transpondeur "
-            "satellite (signal.bin + acquisition.json)."
+            "Détection des porteuses d'un signal de transpondeur satellite "
+            "(signal.bin + acquisition.json), par CFAR (défaut) ou par "
+            "U-Net 1D (--detector unet)."
         )
     )
     parser.add_argument("--signal", default=None,
@@ -1893,6 +1904,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=(
                             "Ancien fichier signal_params.json de simulation "
                             "(rétrocompatible ; priorité au descripteur)."
+                        ))
+    parser.add_argument("--detector",
+                        choices=("cfar", "unet"),
+                        default="cfar",
+                        help=(
+                            "Détecteur à utiliser : cfar (défaut) ou unet "
+                            "(U-Net 1D du dépôt RF_ML_detection, PyTorch "
+                            "requis)."
                         ))
     parser.add_argument("--output", default=DEFAULT_OUTPUT,
                         help=f"Fichier JSON de sortie (défaut : {DEFAULT_OUTPUT})")
@@ -2001,6 +2020,69 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=f"Niveau minimal des bords (défaut : {DEFAULT_EDGE_FLOOR_DB})")
     parser.add_argument("--no-refine", action="store_true",
                         help="Désactive le raffinement du plancher de bruit")
+
+    unet = parser.add_argument_group(
+        "Détection U-Net 1D (optionnelle, --detector unet)"
+    )
+    unet.add_argument("--unet-repo", default=None,
+                      help=(
+                          "Répertoire du dépôt RF_ML_detection "
+                          "(défaut : ../RF_ML_detection ou variable "
+                          "RF_ML_DETECTION_DIR)."
+                      ))
+    unet.add_argument("--unet-checkpoint", default=None,
+                      help=(
+                          "Checkpoint .pt du U-Net (défaut : "
+                          "<repo>/runs/unet_2500/best.pt, puis unet_3500, "
+                          "unet_2000, unet_4500, unet)."
+                      ))
+    unet.add_argument("--unet-threshold", type=float, default=None,
+                      help=(
+                          "Seuil de probabilité du masque "
+                          "(défaut : postprocess.threshold du checkpoint)."
+                      ))
+    unet.add_argument("--unet-min-interval-bins", type=int, default=None,
+                      help=(
+                          "Largeur minimale d'un intervalle en bins "
+                          "(défaut : postprocess.min_interval_bins)."
+                      ))
+    unet.add_argument("--unet-max-hole-bins", type=int, default=None,
+                      help=(
+                          "Trou maximal comblé dans un intervalle, en bins "
+                          "(défaut : postprocess.max_hole_bins)."
+                      ))
+    unet.add_argument("--unet-min-snr-db", type=float, default=0.0,
+                      help=(
+                          "SNR minimal d'une porteuse U-Net conservée "
+                          "(défaut : 0 dB ; rejette les intervalles de bruit)."
+                      ))
+    unet.add_argument("--unet-device", default="auto",
+                      metavar="auto|cpu|cuda[:N]",
+                      help="Périphérique d'inférence (défaut : auto).")
+    unet.add_argument("--unet-nperseg", type=int, default=8192,
+                      help=(
+                          "Longueur FFT de la PSD U-Net pour une acquisition "
+                          "IQ (défaut : 8192, comme à l'entraînement)."
+                      ))
+    unet.add_argument("--unet-max-segments", type=int, default=256,
+                      help=(
+                          "Nombre maximal de segments moyennés pour la PSD "
+                          "U-Net (défaut : 256)."
+                      ))
+    unet.add_argument("--unet-refine-edges",
+                      dest="unet_refine_edges",
+                      action="store_true",
+                      default=True,
+                      help=(
+                          "Affine les intervalles U-Net sur les fronts de la "
+                          "PSD pour la canalisation/l'analyse (défaut). Les "
+                          "intervalles bruts restent dans le JSON."
+                      ))
+    unet.add_argument("--no-unet-refine-edges",
+                      dest="unet_refine_edges",
+                      action="store_false",
+                      help="Conserve le masque U-Net brut, sans affinage PSD.")
+
     parser.add_argument("--no-show", action="store_true",
                         help="N'affiche pas la figure (mode sans écran)")
     return parser
@@ -2010,18 +2092,52 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.target_df_hz <= 0.0:
-        print("[erreur] --target-df-hz doit être strictement positif.", file=sys.stderr)
-        return 2
-    if args.psd_min_averages < 1:
-        print("[erreur] --psd-min-averages doit être ≥ 1.", file=sys.stderr)
-        return 2
-    if args.min_peak_distance_hz < 0.0:
-        print("[erreur] --min-peak-distance-hz doit être ≥ 0.", file=sys.stderr)
-        return 2
-    if args.min_bandwidth_hz <= 0.0:
-        print("[erreur] --min-bandwidth-hz doit être > 0.", file=sys.stderr)
-        return 2
+    if args.detector == "cfar":
+        if args.target_df_hz <= 0.0:
+            print("[erreur] --target-df-hz doit être strictement positif.", file=sys.stderr)
+            return 2
+        if args.psd_min_averages < 1:
+            print("[erreur] --psd-min-averages doit être ≥ 1.", file=sys.stderr)
+            return 2
+        if args.min_peak_distance_hz < 0.0:
+            print("[erreur] --min-peak-distance-hz doit être ≥ 0.", file=sys.stderr)
+            return 2
+        if args.min_bandwidth_hz <= 0.0:
+            print("[erreur] --min-bandwidth-hz doit être > 0.", file=sys.stderr)
+            return 2
+    else:
+        if args.unet_nperseg < 256:
+            print("[erreur] --unet-nperseg doit être ≥ 256.", file=sys.stderr)
+            return 2
+        if args.unet_max_segments < 1:
+            print("[erreur] --unet-max-segments doit être ≥ 1.", file=sys.stderr)
+            return 2
+        if args.unet_threshold is not None and not (
+            0.0 <= args.unet_threshold <= 1.0
+        ):
+            print(
+                "[erreur] --unet-threshold doit être dans [0, 1].",
+                file=sys.stderr,
+            )
+            return 2
+        if (
+            args.unet_min_interval_bins is not None
+            and args.unet_min_interval_bins < 1
+        ):
+            print(
+                "[erreur] --unet-min-interval-bins doit être ≥ 1.",
+                file=sys.stderr,
+            )
+            return 2
+        if (
+            args.unet_max_hole_bins is not None
+            and args.unet_max_hole_bins < 0
+        ):
+            print(
+                "[erreur] --unet-max-hole-bins doit être ≥ 0.",
+                file=sys.stderr,
+            )
+            return 2
 
     params_path = args.descriptor or args.params
     if params_path is None:
@@ -2043,6 +2159,44 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         x, params = load_signal(signal_path, params_path)
         params["n_samples_analyzed"] = int(x.size)
+
+        if args.detector == "unet":
+            from unet_detector import (
+                detect_unet_payload,
+                plot_unet_detection,
+                print_unet_summary,
+                write_payload,
+            )
+
+            payload, freq_unet, psd_unet, probability = detect_unet_payload(
+                x,
+                params,
+                repo=args.unet_repo,
+                checkpoint=args.unet_checkpoint,
+                threshold=args.unet_threshold,
+                min_interval_bins=args.unet_min_interval_bins,
+                max_hole_bins=args.unet_max_hole_bins,
+                device=args.unet_device,
+                nperseg=args.unet_nperseg,
+                max_segments=args.unet_max_segments,
+                signal_path=signal_path,
+                params_path=params_path,
+                refine_edges=args.unet_refine_edges,
+                min_snr_db=args.unet_min_snr_db,
+            )
+            write_payload(payload, args.output)
+            plot_unet_detection(
+                freq_unet,
+                psd_unet,
+                probability,
+                payload,
+                params,
+                output_png=args.plot,
+                show=not args.no_show,
+            )
+            print_unet_summary(payload, args.output, args.plot)
+            return 0
+
         f, psd, psd_meta = compute_psd(
             x,
             float(params["sample_rate_hz"]),

@@ -248,6 +248,15 @@ def build_commands(
     qpsk_mode: Optional[str] = None,
     iq_format: str = DEFAULT_IQ_FORMAT,
     peak_fraction: float = DEFAULT_PEAK_FRACTION,
+    detector: str = "cfar",
+    unet_checkpoint: Optional[str] = None,
+    unet_repo: Optional[str] = None,
+    unet_device: str = "auto",
+    unet_min_snr_db: float = 0.0,
+    unet_threshold: Optional[float] = None,
+    unet_min_interval_bins: Optional[int] = None,
+    unet_max_hole_bins: Optional[int] = None,
+    unet_refine_edges: bool = True,
     cfar_mode: str = DEFAULT_CFAR_MODE,
     coarse_threshold_db: float = DEFAULT_COARSE_THRESHOLD_DB,
     merge_dip_db: float = DEFAULT_MERGE_DIP_DB,
@@ -300,15 +309,38 @@ def build_commands(
         "--output", "carriers.json",
         "--plot", "detection.png",
         "--no-show",
-        "--cfar-mode", cfar_mode,
-        "--coarse-threshold-db", f"{coarse_threshold_db:g}",
-        "--merge-dip-db", f"{merge_dip_db:g}",
-        "--merge-max-gap-ratio", f"{merge_max_gap_ratio:g}",
-        "--target-df-hz", f"{target_df_hz:g}",
-        "--psd-min-averages", str(psd_min_averages),
-        "--min-peak-distance-hz", f"{min_peak_distance_hz:g}",
-        "--min-bandwidth-hz", f"{min_bandwidth_hz:g}",
+        "--detector", detector,
     ]
+    if detector == "unet":
+        if unet_checkpoint:
+            detect_args.extend(["--unet-checkpoint", unet_checkpoint])
+        if unet_repo:
+            detect_args.extend(["--unet-repo", unet_repo])
+        detect_args.extend(["--unet-device", unet_device])
+        detect_args.extend(["--unet-min-snr-db", f"{unet_min_snr_db:g}"])
+        if unet_threshold is not None:
+            detect_args.extend(["--unet-threshold", f"{unet_threshold:g}"])
+        if unet_min_interval_bins is not None:
+            detect_args.extend([
+                "--unet-min-interval-bins", str(unet_min_interval_bins)
+            ])
+        if unet_max_hole_bins is not None:
+            detect_args.extend([
+                "--unet-max-hole-bins", str(unet_max_hole_bins)
+            ])
+        if not unet_refine_edges:
+            detect_args.append("--no-unet-refine-edges")
+    else:
+        detect_args.extend([
+            "--cfar-mode", cfar_mode,
+            "--coarse-threshold-db", f"{coarse_threshold_db:g}",
+            "--merge-dip-db", f"{merge_dip_db:g}",
+            "--merge-max-gap-ratio", f"{merge_max_gap_ratio:g}",
+            "--target-df-hz", f"{target_df_hz:g}",
+            "--psd-min-averages", str(psd_min_averages),
+            "--min-peak-distance-hz", f"{min_peak_distance_hz:g}",
+            "--min-bandwidth-hz", f"{min_bandwidth_hz:g}",
+        ])
 
     channelize_args = [
         "--carriers", "carriers.json",
@@ -524,6 +556,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
                             "radiometer (porteuses très larges / faibles "
                             f"SNR) ou fixed (défaut : {DEFAULT_CFAR_MODE})."
                         ))
+    parser.add_argument("--detector",
+                        choices=("cfar", "unet"),
+                        default="cfar",
+                        help=(
+                            "Détecteur de l'étape 2 : cfar (défaut) ou unet "
+                            "(U-Net 1D de RF_ML_detection, PyTorch requis)."
+                        ))
+    parser.add_argument("--unet-checkpoint", default=None,
+                        help="Checkpoint U-Net (défaut : auto).")
+    parser.add_argument("--unet-repo", default=None,
+                        help="Répertoire de RF_ML_detection (défaut : auto).")
+    parser.add_argument("--unet-device", default="auto",
+                        metavar="auto|cpu|cuda[:N]",
+                        help="Périphérique d'inférence U-Net (défaut : auto).")
+    parser.add_argument("--unet-min-snr-db", type=float, default=0.0,
+                        help=(
+                            "SNR minimal d'une porteuse U-Net conservée "
+                            "(défaut : 0 dB)."
+                        ))
+    parser.add_argument("--unet-threshold", type=float, default=None,
+                        help="Seuil de probabilité U-Net (défaut : checkpoint).")
+    parser.add_argument("--unet-min-interval-bins", type=int, default=None,
+                        help="Largeur minimale d'un intervalle U-Net en bins.")
+    parser.add_argument("--unet-max-hole-bins", type=int, default=None,
+                        help="Trou maximal comblé dans un intervalle U-Net.")
+    parser.add_argument("--no-unet-refine-edges",
+                        dest="unet_refine_edges",
+                        action="store_false",
+                        default=True,
+                        help="Conserve le masque U-Net brut sans affinage PSD.")
     parser.add_argument("--coarse-threshold-db", type=float,
                         default=DEFAULT_COARSE_THRESHOLD_DB,
                         help=(
@@ -808,6 +870,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "bandwidth_hz": float(args.bandwidth),
             "iq_format": args.iq_format,
             "peak_fraction": float(args.peak_fraction),
+            "detector": args.detector,
+            "unet_checkpoint": args.unet_checkpoint,
+            "unet_repo": args.unet_repo,
+            "unet_device": args.unet_device,
+            "unet_min_snr_db": float(args.unet_min_snr_db),
+            "unet_threshold": args.unet_threshold,
+            "unet_min_interval_bins": args.unet_min_interval_bins,
+            "unet_max_hole_bins": args.unet_max_hole_bins,
+            "unet_refine_edges": bool(args.unet_refine_edges),
             "cfar_mode": args.cfar_mode,
             "coarse_threshold_db": float(args.coarse_threshold_db),
             "merge_dip_db": float(args.merge_dip_db),
@@ -844,7 +915,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     log_line(f"Bande             : {_fmt_mhz(args.bandwidth)}")
     log_line(f"Format I/Q        : {args.iq_format}")
     log_line(f"Pic / pleine éch. : {args.peak_fraction:g}")
-    log_line(f"Mode CFAR         : {args.cfar_mode}")
+    if args.detector == "cfar":
+        log_line(f"Mode CFAR         : {args.cfar_mode}")
+    else:
+        log_line(
+            f"Détecteur         : U-Net 1D "
+            f"({args.unet_checkpoint or 'checkpoint auto'})"
+        )
     log_line(
         f"Fusion CFAR       : creux ≤ {args.merge_dip_db:g} dB, "
         f"largeur ≤ {args.merge_max_gap_ratio:g} × support"
@@ -894,6 +971,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         qpsk_mode=args.qpsk_mode,
         iq_format=args.iq_format,
         peak_fraction=args.peak_fraction,
+        detector=args.detector,
+        unet_checkpoint=args.unet_checkpoint,
+        unet_repo=args.unet_repo,
+        unet_device=args.unet_device,
+        unet_min_snr_db=args.unet_min_snr_db,
+        unet_threshold=args.unet_threshold,
+        unet_min_interval_bins=args.unet_min_interval_bins,
+        unet_max_hole_bins=args.unet_max_hole_bins,
+        unet_refine_edges=args.unet_refine_edges,
         cfar_mode=args.cfar_mode,
         coarse_threshold_db=args.coarse_threshold_db,
         merge_dip_db=args.merge_dip_db,
@@ -1107,6 +1193,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--bandwidth", f"{args.bandwidth:g}",
         "--format", args.iq_format,
         "--peak-fraction", f"{args.peak_fraction:g}",
+        "--detector", args.detector,
         "--cfar-mode", args.cfar_mode,
         "--coarse-threshold-db", f"{args.coarse_threshold_db:g}",
         "--merge-dip-db", f"{args.merge_dip_db:g}",
@@ -1120,6 +1207,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--snr-min-db", f"{args.snr_min_db:g}",
         "--snr-max-db", f"{args.snr_max_db:g}",
     ]
+    if args.detector == "unet":
+        if args.unet_checkpoint:
+            replay.extend(["--unet-checkpoint", args.unet_checkpoint])
+        if args.unet_repo:
+            replay.extend(["--unet-repo", args.unet_repo])
+        replay.extend(["--unet-device", args.unet_device])
+        replay.extend(["--unet-min-snr-db", f"{args.unet_min_snr_db:g}"])
+        if args.unet_threshold is not None:
+            replay.extend(["--unet-threshold", f"{args.unet_threshold:g}"])
+        if args.unet_min_interval_bins is not None:
+            replay.extend([
+                "--unet-min-interval-bins",
+                str(args.unet_min_interval_bins),
+            ])
+        if args.unet_max_hole_bins is not None:
+            replay.extend([
+                "--unet-max-hole-bins", str(args.unet_max_hole_bins)
+            ])
+        if not args.unet_refine_edges:
+            replay.append("--no-unet-refine-edges")
     if args.carriers is not None:
         replay.extend(["--carriers", str(args.carriers)])
     if args.modulations:

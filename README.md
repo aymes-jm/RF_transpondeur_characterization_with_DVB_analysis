@@ -71,7 +71,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 | Étape | Script | Rôle | Sorties principales |
 |:---:|---|---|---|
 | 1 | `transponder.py` | Simule un transpondeur de 40 MHz avec 10 à 30 porteuses par défaut (1 à 30 possible), éventuellement DVB-S/S2/S2X | `signal.bin`, `acquisition.json`, `signal_params.json`, `spectrum.png` |
-| 2 | `detect.py` | Détecte les supports fréquentiels par PSD de Welch + **CFAR** (OS-CFAR) | `carriers.json`, `detection.png` |
+| 2 | `detect.py` | Détecte les supports fréquentiels par PSD de Welch + **CFAR** (OS-CFAR), ou par **U-Net 1D** en option | `carriers.json`, `detection.png` |
 | 3 | `channelize.py` | Filtre passe-bande chaque porteuse, la ramène en bande de base et la décime | `channels/carrier_XX.bin`, `channels.png` |
 | 4 | `analyze.py` | Mesure le rythme symbole, le roll-off et la modulation | `analysis.png`, `cyclospectrum.png` |
 | 5 | `demodulate.py` | Corrige fréquence/phase, échantillonne les symboles et produit les bits | `symbols/carrier_XX.{iq,bits.txt,bitstream.txt}`, `constellations.png` |
@@ -162,6 +162,8 @@ quantification.
   `characterization_gui.py`
 - **CommPy**, **reedsolo** pour la chaîne DVB-S ; `commpy[fast]` installe
   aussi **Numba** (Viterbi accéléré, repli Python pur sans Numba)
+- **PyTorch** (optionnel, uniquement pour `--detector unet`) ; voir
+  `requirements-unet.txt`
 
 Le projet a été testé avec Python 3.10/3.14, NumPy 2.x, SciPy 1.16 et
 Matplotlib 3.10. Aucun matériel radio n'est nécessaire pour les runs de
@@ -177,6 +179,9 @@ numériseur RF de type USRP.
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+
+# optionnel : détection par U-Net 1D
+pip install -r requirements-unet.txt
 ```
 
 En environnement sans écran, les scripts basculent automatiquement sur le
@@ -601,6 +606,57 @@ porteuse à 80 % de la bande, des SNR de 2 dB et un cas bruit seul.
 `test_detection_segmentation.py` couvre spécifiquement la réparation d'une
 porteuse faible découpée, la séparation de quatre porteuses voisines aux
 supports recouvrants et la stabilité d'une porteuse large.
+
+#### Détection U-Net 1D (optionnelle)
+
+Le détecteur CFAR peut être remplacé par le **U-Net 1D** développé dans le
+dépôt voisin `RF_ML_detection` :
+
+```bash
+python3 detect.py --detector unet \
+    --descriptor acquisition.json \
+    --unet-checkpoint ../RF_ML_detection/runs/unet_2500/best.pt
+```
+
+Le U-Net a été entraîné sur des PSD moyennées de transpondeurs simulés
+(80 MHz / 72 MHz, 8192 bins, 10 à 50 porteuses). Pour une acquisition, la
+PSD est recalculée avec la même convention (Welch, Hann, 50 % de
+recouvrement), recadrée sur `bandwidth_hz` et rééchantillonnée à environ
+9,77 kHz/bin avant l'inférence. Le masque binaire est ensuite post-traité
+(seuil, largeur minimale, trous) et converti en intervalles.
+
+Options principales : `--unet-repo`, `--unet-checkpoint`,
+`--unet-threshold`, `--unet-min-interval-bins`, `--unet-max-hole-bins`,
+`--unet-device`, `--unet-min-snr-db`, `--unet-nperseg`,
+`--unet-max-segments`, `--unet-refine-edges` /
+`--no-unet-refine-edges`. Les intervalles dont le SNR est négatif sont
+rejetés (`--unet-min-snr-db`, défaut 0 dB), comme le fait le CFAR ; les
+compteurs `unet.n_raw_carriers`, `unet.n_kept_carriers` et
+`unet.n_rejected_carriers` documentent le filtrage.
+
+Par défaut, les intervalles bruts du U-Net sont **affinés sur les fronts de
+la PSD** : le masque du réseau est lissé de quelques bins, et une largeur
+trop grande fausse l'estimation du rythme symbole par `analyze.py`. Le JSON
+conserve les deux versions (`unet.raw_intervals_hz`,
+`unet.refined_intervals_hz`, et `unet_raw_bandwidth_hz` par porteuse).
+`--no-unet-refine-edges` conserve le masque brut. Le plancher de bruit est
+publié dans l'unité absolue du signal (`noise_psd_db`), comme pour le CFAR,
+afin que `channelize.py` et `analyze.py` restent compatibles.
+
+L'option est aussi disponible dans l'orchestrateur
+(`orchestrator.py --detector unet --unet-checkpoint ...`) et dans la GUI,
+via le champ « Détecteur » de l'onglet Détection. La GUI et l'orchestrateur
+utilisent l'interpréteur Python qui les lance : pour le U-Net, cet
+interpréteur doit voir PyTorch.
+
+Le mode U-Net reste **optionnel** : il nécessite PyTorch
+(`pip install -r requirements-unet.txt`) et le dépôt `RF_ML_detection`
+(ou la variable `RF_ML_DETECTION_DIR`). Sans PyTorch, `detect.py` continue
+de fonctionner en CFAR ; l'option U-Net affiche une erreur explicite. Le
+CFAR reste le mode de référence pour les porteuses uniques très larges, les
+faibles SNR et les signaux réels hors distribution d'entraînement.
+`test_unet_detector.py` vérifie l'affinage PSD et, si PyTorch et le
+checkpoint sont présents, une vue simulée et la capture réelle 32APSK 11/15.
 
 #### Résolution de la PSD et séparation des raies
 
@@ -1055,7 +1111,9 @@ source avec les dépendances `commpy`/`reedsolo`.
 .
 ├── transponder.py                # Étape 1 — simulation du transpondeur + DVB
 ├── acquisition.py                # Descripteur d'acquisition (F0, Fs)
-├── detect.py                     # Étape 2 — détection CFAR des porteuses
+├── detect.py                     # Étape 2 — détection CFAR ou U-Net
+├── unet_detector.py              # Détection U-Net 1D (optionnelle)
+├── test_unet_detector.py         # Validation de l'option U-Net
 ├── channelize.py                 # Étape 3 — filtrage et décimation
 ├── analyze.py                    # Étape 4 — Rs, roll-off, modulation
 ├── demodulate.py                 # Étape 5 — symboles et bits

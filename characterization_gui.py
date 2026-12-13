@@ -624,8 +624,35 @@ class ParameterPanel(ttk.Frame):
         ).grid(row=row + 1, column=0, columnspan=2, sticky="w", pady=(2, 0))
 
     def _build_detection(self, parent: ttk.Frame) -> None:
-        frame = self._section(parent, "Détection CFAR")
+        frame = self._section(parent, "Détection (CFAR / U-Net)")
         row = 0
+        row = self._combo(
+            frame, row, "Détecteur", "det_detector",
+            "cfar", ("cfar", "unet"),
+        )
+        row = self._entry(
+            frame, row, "Checkpoint U-Net (vide = auto)",
+            "det_unet_checkpoint", "",
+        )
+        row = self._entry(
+            frame, row, "Dépôt U-Net (vide = auto)",
+            "det_unet_repo", "",
+        )
+        row = self._entry(
+            frame, row, "Device U-Net", "det_unet_device", "auto",
+        )
+        row = self._entry(
+            frame, row, "Seuil U-Net (vide = checkpoint)",
+            "det_unet_threshold", "",
+        )
+        row = self._entry(
+            frame, row, "SNR min. U-Net (dB)",
+            "det_unet_min_snr_db", 0.0,
+        )
+        row = self._combo(
+            frame, row, "Affiner bords U-Net", "det_unet_refine_edges",
+            "oui", ("oui", "non"),
+        )
         row = self._combo(
             frame, row, "Mode CFAR", "det_cfar_mode",
             DEFAULT_CFAR_MODE, ("auto", "radiometer", "fixed"),
@@ -976,6 +1003,20 @@ class ParameterPanel(ttk.Frame):
         params["min_bandwidth_hz"] = self._float(
             "det_min_bandwidth_khz", "Largeur min. porteuse", lo=1e-6
         ) * 1e3
+        params["detector"] = self._str("det_detector")
+        params["unet_checkpoint"] = self._str("det_unet_checkpoint")
+        params["unet_repo"] = self._str("det_unet_repo")
+        params["unet_device"] = self._str("det_unet_device") or "auto"
+        params["unet_threshold"] = self._float(
+            "det_unet_threshold", "Seuil U-Net",
+            optional=True, lo=0.0, hi=1.0,
+        )
+        params["unet_min_snr_db"] = self._float(
+            "det_unet_min_snr_db", "SNR min. U-Net"
+        )
+        params["unet_refine_edges"] = (
+            self._str("det_unet_refine_edges") == "oui"
+        )
         params["cfar_mode"] = self._str("det_cfar_mode")
         params["threshold_db"] = self._float(
             "det_threshold_db", "Seuil CFAR"
@@ -2657,6 +2698,7 @@ class CharacterizationApp(tk.Tk):
         descriptor_path: str,
         is_descriptor: bool,
     ) -> List[str]:
+        detector = params.get("detector", "cfar")
         command = [
             sys.executable, _script("detect.py"),
             "--signal", signal_path,
@@ -2664,6 +2706,28 @@ class CharacterizationApp(tk.Tk):
             "--output", "carriers.json",
             "--plot", "detection.png",
             "--no-show",
+            "--detector", detector,
+        ]
+        if detector == "unet":
+            command += [
+                "--unet-device", params.get("unet_device") or "auto",
+                "--unet-min-snr-db", _g(params.get("unet_min_snr_db", 0.0)),
+            ]
+            if params.get("unet_checkpoint"):
+                command += [
+                    "--unet-checkpoint", params["unet_checkpoint"]
+                ]
+            if params.get("unet_repo"):
+                command += ["--unet-repo", params["unet_repo"]]
+            if params.get("unet_threshold") is not None:
+                command += [
+                    "--unet-threshold", _g(params["unet_threshold"])
+                ]
+            if not params.get("unet_refine_edges", True):
+                command += ["--no-unet-refine-edges"]
+            return command
+
+        command += [
             "--cfar-mode", params["cfar_mode"],
             "--threshold-db", _g(params["threshold_db"]),
             "--cfar-percentile", _g(params["cfar_percentile"]),

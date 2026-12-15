@@ -9,11 +9,11 @@
 <p align="center">
   <em>Exemple de sortie <code>summary.png</code> : spectre du transpondeur,
   plancher de bruit estimé et vignettes de caractérisation par porteuse,
-  avec identification DVB-S, DVB-S2 et DVB-S2X.</em>
+  avec identification DVB-S, DVB-DSNG, DVB-S2 et DVB-S2X.</em>
 </p>
 
 Simulation et caractérisation automatique d'un **transpondeur satellite
-multi-porteuses**, avec identification **DVB-S / DVB-S2 / DVB-S2X** des
+multi-porteuses**, avec identification **DVB-S / DVB-DSNG / DVB-S2 / DVB-S2X** des
 porteuses.
 
 Le projet reprend la chaîne de traitement de
@@ -24,22 +24,27 @@ analyse, démodulation, synthèse) et y ajoute :
   DVB-S2X ;
 - le détecteur de flux MPEG-TS du projet `détecteur_DVB-S`, utilisé en
   **second recours sur les porteuses QPSK** lorsque la détection DVB-S2/S2X
-  échoue.
+  échoue ;
+- le détecteur **DVB-DSNG** (ETSI EN 301 210) pour les modes **8PSK** et
+  **16QAM**, et en repli pour le **QPSK** après échec du DVB-S.
 
 Après la démodulation/synchronisation des symboles de chaque porteuse, une
 étape dédiée lance le détecteur DVB. Lorsqu'une structure valide est trouvée,
 la caractérisation de la porteuse est enrichie avec :
 
-- la norme : **DVB-S**, **DVB-S2** ou **DVB-S2X** ;
-- le **MODCOD** DVB-S2/S2X (ex. `QPSK 11/20`, `16APSK 3/5`) ; pour DVB-S, le
-  couple modulation/rendement (ex. `QPSK 2/3`) ;
-- la **présence de pilotes** (DVB-S2/S2X) ; DVB-S n'utilise pas de pilotes ;
-- le rendement de codage DVB-S (`dvb_code_rate`) ;
+- la norme : **DVB-S**, **DVB-DSNG**, **DVB-S2** ou **DVB-S2X** ;
+- le **MODCOD** DVB-S2/S2X (ex. `QPSK 11/20`, `16APSK 3/5`) ; pour DVB-S et
+  DVB-DSNG, le couple modulation/rendement (ex. `QPSK 2/3`, `8PSK 8/9`,
+  `16QAM 7/8`) ;
+- la **présence de pilotes** (DVB-S2/S2X) ; DVB-S et DVB-DSNG n'utilisent pas
+  de pilotes ;
+- le rendement de codage (`dvb_code_rate`) ;
 - des indicateurs de confiance (métrique PLS, position du SOF, type de
-  FECFRAME, longueur de trame attendue, score DVB-S).
+  FECFRAME, longueur de trame attendue, score DVB-S ou DVB-DSNG).
 
-Pour les porteuses DVB-S, les trames MPEG-TS décodées sont enregistrées dans
-le répertoire de run, sous `dvb_s_ts/carrier_XX/carrier_XX.ts`.
+Pour les porteuses DVB-S et DVB-DSNG, les trames MPEG-TS décodées sont
+enregistrées dans le répertoire de run, sous
+`dvb_s_ts/carrier_XX/carrier_XX.ts`.
 
 Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 `false`, et les champs `dvb_standard`, `dvb_modcod`, `dvb_modulation`,
@@ -55,7 +60,7 @@ Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 - [Installation](#installation)
 - [Démarrage rapide](#démarrage-rapide)
 - [Interface graphique](#interface-graphique)
-- [Détection DVB-S / DVB-S2 / DVB-S2X](#détection-dvb-s--dvb-s2--dvb-s2x)
+- [Détection DVB-S / DVB-DSNG / DVB-S2 / DVB-S2X](#détection-dvb-s--dvb-dsng--dvb-s2--dvb-s2x)
 - [Utilisation détaillée](#utilisation-détaillée)
 - [Fichiers et formats](#fichiers-et-formats)
 - [Modulations et démodulation](#modulations-et-démodulation)
@@ -226,11 +231,11 @@ recours) :
 python3 orchestrator.py --carriers 10 --modulations QPSK --qpsk-mode dvbs
 ```
 
-Désactiver la simulation DVB-S et le second recours DVB-S :
+Désactiver la simulation DVB-S et les replis DVB-S / DVB-DSNG :
 
 ```bash
 python3 orchestrator.py --qpsk-mode plain --dvb-share 0
-python3 dvb_detect.py --no-dvbs
+python3 dvb_detect.py --no-dvbs --no-dsngh
 ```
 
 À la fin du run, ouvrir `summary.png` : chaque vignette indique, le cas
@@ -322,7 +327,7 @@ et le bouton **Arrêter** interrompt le sous-processus en cours.
 
 ---
 
-## Détection DVB-S / DVB-S2 / DVB-S2X
+## Détection DVB-S / DVB-DSNG / DVB-S2 / DVB-S2X
 
 ### Principe
 
@@ -382,6 +387,45 @@ dvb_s_ts/
 
 Le sous-répertoire `carrier_XX` identifie la porteuse ; le chemin relatif est
 reporté dans `dvb.ts_file`. Le répertoire est configurable avec `--ts-dir`.
+
+### Repli DVB-DSNG (EN 301 210)
+
+Le **DVB-DSNG** étend le DVB-S à la 8PSK et à la 16QAM avec un codage
+« pragmatic trellis » : le code convolutif K=7 (171,133) du DVB-S est appliqué
+à une partie des bits (branche E), l'autre partie étant transmise sans codage
+(branche NE).  Les tables 3 et 4 de l'EN 301 210 définissent la conversion
+parallèle/parallèle et le séquenceur de symboles ; les figures 7, 10 et 13
+donnent les constellations.
+
+L'ordre de détection est le suivant :
+
+1. **DVB-S2 / DVB-S2X** sur toutes les porteuses ;
+2. en cas d'échec :
+   - sur une porteuse **QPSK** : DVB-S d'abord ; le DVB-DSNG QPSK n'est tenté
+     qu'après échec du DVB-S (le QPSK DVB-DSNG est identique au DVB-S) ;
+   - sur une porteuse **8PSK** ou **16QAM** : DVB-DSNG directement.
+
+Modes DVB-DSNG reconnus par `dvb_detect.py` (via `detecteur_dsngh.py`) :
+
+- **8PSK** : 2/3, 5/6, 8/9 ;
+- **16QAM** : 3/4, 7/8 ;
+- **QPSK** : 1/2, 2/3, 3/4, 5/6, 6/7, 7/8 (délégué au détecteur DVB-S).
+
+Le détecteur teste les deux orientations I/Q (directe ou conjuguée), les
+rotations de constellation (8PSK : 8 rotations de 45° ; 16QAM : 4 rotations
+de 90°) et les décalages de groupe du séquenceur.  La validation finale est
+la même que pour le DVB-S : désentrelacement convolutif, Reed-Solomon
+RS(204,188), chaîne de sync bytes MPEG-TS et extraction du flux TS.
+
+Le résultat renseigne `dvb_standard="DVB-DSNG"`, `dvb_modulation` (`8PSK`,
+`16QAM` ou `QPSK`), `dvb_code_rate`, `dvb_modcod="<modulation> <rendement>"`
+et `dvb_iq_inverted`.  Le bloc `dvb` expose aussi la rotation
+(`rotation`), le décalage de groupe (`dsngh_group_offset`), le nombre de
+paquets RS corrigés (`rs_packets_ok`), le score de synchronisation et
+`ts_file`.  Le repli DVB-DSNG peut être désactivé par `--no-dsngh` ; dans la
+GUI, la case « Activer le repli DVB-DSNG » pilote la même option.
+`test_dvb_dsngh.py` valide les cinq modes 8PSK/16QAM sur des flux MPEG-TS
+synthétiques.
 
 ### Champs ajoutés à `carriers.json`
 
@@ -869,6 +913,7 @@ python3 dvb_detect.py
 python3 dvb_detect.py --carriers carriers.json --pfa 1e-6
 python3 dvb_detect.py --symbols-dir symbols --max-candidates 64
 python3 dvb_detect.py --no-dvbs
+python3 dvb_detect.py --no-dsngh
 ```
 
 | Option | Défaut | Description |
@@ -879,8 +924,9 @@ python3 dvb_detect.py --no-dvbs
 | `--rm-metric-ratio` | `0.55` | Corrélation PLS minimale |
 | `--max-candidates` | détecteur | Nombre de pics SOF examinés |
 | `--no-dvbs` | — | Désactive le second recours DVB-S |
-| `--dvbs-min-symbols` | `8000` | Seuil minimal pour tenter DVB-S |
-| `--ts-dir` | `dvb_s_ts` | Répertoire des trames MPEG-TS DVB-S (relatif au run) |
+| `--no-dsngh` | — | Désactive le repli DVB-DSNG (8PSK/16QAM et QPSK après DVB-S) |
+| `--dvbs-min-symbols` | `8000` | Seuil minimal pour tenter DVB-S ou DVB-DSNG |
+| `--ts-dir` | `dvb_s_ts` | Répertoire des trames MPEG-TS DVB-S/DVB-DSNG (relatif au run) |
 | `--frames-dir` | `dvb_frames` | Répertoire des inventaires JSON de trames DVB-S2/S2X (relatif au run) |
 | `--quiet` | — | Réduit les messages |
 
@@ -1137,7 +1183,9 @@ source avec les dépendances `commpy`/`reedsolo`.
 ├── channelize.py                 # Étape 3 — filtrage et décimation
 ├── analyze.py                    # Étape 4 — Rs, roll-off, modulation
 ├── demodulate.py                 # Étape 5 — symboles et bits
-├── dvb_detect.py                 # Étape 6 — détection DVB-S/S2/S2X
+├── dvb_detect.py                 # Étape 6 — détection DVB-S/DSNG/S2/S2X
+├── detecteur_dsngh.py            # Détecteur DVB-DSNG (8PSK/16QAM)
+├── test_dvb_dsngh.py             # Validation des modes DVB-DSNG
 ├── summarize.py                  # Étape 7 — figure de synthèse
 ├── orchestrator.py               # Pipeline complet
 ├── characterization_gui.py       # Interface Tkinter de pilotage
@@ -1168,9 +1216,12 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
 - Les trames VL-SNR DVB-S2X (PLS 129/131) ne sont pas couvertes.
 - La simulation DVB-S2/S2X du transpondeur se limite aux MODCOD dont la
   modulation est démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK).
-- Le second recours DVB-S ne s'applique qu'aux porteuses classées QPSK après
-  `analyze.py`. Une confusion QPSK/OQPSK en amont peut donc empêcher le
-  déclenchement du détecteur DVB-S.
+- Le second recours DVB-S et le repli DVB-DSNG QPSK ne s'appliquent qu'aux
+  porteuses classées QPSK après `analyze.py`. Une confusion QPSK/OQPSK en
+  amont peut donc empêcher leur déclenchement.
+- Le repli DVB-DSNG 8PSK/16QAM ne s'applique qu'aux porteuses classées 8PSK
+  ou 16QAM après `analyze.py` (une modulation mal classée n'est pas
+  rattrapée).
 - Les fichiers I/Q pris en charge sont entrelacés et little-endian, en
   **int16** (`int16_le`) ou **float32** (`float32_le`). Les formats
   propriétaires de numériseur (fichiers à en-tête, big-endian, séries

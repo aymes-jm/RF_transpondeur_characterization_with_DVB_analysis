@@ -4,28 +4,35 @@
 dvb_detect.py
 =============
 
-Détection DVB-S / DVB-S2 / DVB-S2X sur les porteuses déjà démodulées.
+Détection DVB-S / DVB-DSNG / DVB-S2 / DVB-S2X sur les porteuses déjà
+démodulées.
 
 Cette étape s'exécute **après** ``demodulate.py``.  Elle relit, pour chaque
 porteuse, les symboles synchronisés à un échantillon par symbole
 (``symbols/carrier_XX.iq``, complex64 little-endian).
 
-Deux détecteurs sont enchaînés :
+Trois détecteurs sont enchaînés :
 
   1. détecteur d'en-tête PL (SOF + PLS) DVB-S2/DVB-S2X, sur toutes les
      porteuses ;
   2. si le premier échoue et que la porteuse est classée **QPSK**, détecteur
      DVB-S (chaîne MPEG-TS / Viterbi / RS) issu du projet
-     ``détecteur_DVB-S``.
+     ``détecteur_DVB-S`` ;
+  3. si le DVB-S2/S2X a échoué, détecteur **DVB-DSNG** (EN 301 210) pour les
+     porteuses 8PSK et 16QAM, et pour les QPSK uniquement après échec du
+     détecteur DVB-S.
 
 Lorsqu'une structure DVB valide est trouvée, la caractérisation de la
 porteuse est enrichie avec :
 
-  * ``dvb_standard`` : ``"DVB-S"``, ``"DVB-S2"`` ou ``"DVB-S2X"`` ;
+  * ``dvb_standard`` : ``"DVB-S"``, ``"DVB-DSNG"``, ``"DVB-S2"`` ou
+                       ``"DVB-S2X"`` ;
   * ``dvb_modcod``   : MODCOD DVB-S2/S2X (ex. ``"QPSK 11/20"``) ou
-                       ``"QPSK <rendement>"`` pour DVB-S ;
-  * ``dvb_code_rate``: rendement DVB-S (1/2, 2/3, 3/4, 5/6, 6/7 ou 7/8) ;
-  * ``dvb_pilots``   : présence de pilotes (DVB-S2/S2X, ``None`` en DVB-S) ;
+                       ``"<modulation> <rendement>"`` pour DVB-S/DVB-DSNG ;
+  * ``dvb_code_rate``: rendement DVB-S/DVB-DSNG (1/2, 2/3, 3/4, 5/6, 6/7
+                       ou 7/8 ; 8PSK 2/3, 5/6, 8/9 ; 16QAM 3/4, 7/8) ;
+  * ``dvb_pilots``   : présence de pilotes (DVB-S2/S2X, ``None`` en
+                       DVB-S/DVB-DSNG) ;
   * ``dvb_majority_*`` : caractéristiques du PLS majoritaire (MODCOD, type
                        de trame, FECFRAME, pilotes) ;
   * ``dvb_multi_pls`` / ``dvb_dummy_present`` : flags MULTI (plusieurs PLS
@@ -36,9 +43,10 @@ porteuse est enrichie avec :
   * ``dvb``          : bloc détaillé (métrique PLS, marge, SOF, type de
                        FECFRAME, score DVB-S, paquets TS...).
 
-Pour une porteuse DVB-S, les trames MPEG-TS décodées sont écrites dans le
-répertoire de run sous ``dvb_s_ts/carrier_XX/carrier_XX.ts`` ; le chemin
-relatif est reporté dans ``dvb.ts_file``.
+Pour une porteuse DVB-S ou DVB-DSNG, les trames MPEG-TS décodées sont
+écrites dans le répertoire de run sous
+``dvb_s_ts/carrier_XX/carrier_XX.ts`` ; le chemin relatif est reporté dans
+``dvb.ts_file``.
 
 Pour une porteuse qui n'est pas DVB, les champs ``dvb_*`` valent ``None`` et
 ``is_dvb`` vaut ``False``.
@@ -75,6 +83,15 @@ except Exception as exc:  # dépendances commpy/reedsolo éventuellement absente
     dvbs_detector = None  # type: ignore
     DVBS_AVAILABLE = False
     DVBS_IMPORT_ERROR = str(exc)
+
+try:
+    import detecteur_dsngh as dsngh_detector
+    DSNGH_AVAILABLE = True
+    DSNGH_IMPORT_ERROR = None
+except Exception as exc:  # dépend de detecteur_dvbs (commpy/reedsolo)
+    dsngh_detector = None  # type: ignore
+    DSNGH_AVAILABLE = False
+    DSNGH_IMPORT_ERROR = str(exc)
 
 # ---------------------------------------------------------------------------
 # Constantes
@@ -262,12 +279,13 @@ def _reconcile_dvb_with_analysis(
 ) -> None:
     """P2/P3 : fusionne le PLS DVB et cale le roll-off sur les normes.
 
-    - Si un en-tête DVB-S2/S2X valide donne la modulation, elle devient la
-      valeur publiée ; ``modulation_blind`` conserve le classifieur aveugle
-      et ``modulation_conflict`` signale un désaccord.
-    - Le roll-off est ramené à 0,20/0,25/0,35 (0,35 pour DVB-S) ; le résidu
-      par rapport à la mesure est publié et la valeur n'est verrouillée que
-      si le résidu reste faible.
+    - Si un en-tête DVB-S2/S2X, une détection DVB-S ou DVB-DSNG valide
+      donne la modulation, elle devient la valeur publiée ;
+      ``modulation_blind`` conserve le classifieur aveugle et
+      ``modulation_conflict`` signale un désaccord.
+    - Le roll-off est ramené à 0,20/0,25/0,35 (0,35 forcé pour DVB-S) ; le
+      résidu par rapport à la mesure est publié et la valeur n'est
+      verrouillée que si le résidu reste faible.
     """
     analysis = dict(carrier_out.get("analysis") or {})
     blind = analysis.get("modulation_blind") or carrier_out.get(
@@ -284,13 +302,18 @@ def _reconcile_dvb_with_analysis(
                 result.get("modulation") or ""
             ).upper().replace("-", "")
             if dvb_modulation:
-                analysis["modulation_source"] = "dvb_pls"
+                source = (
+                    "dvb_dsngh"
+                    if result.get("standard") == "DVB-DSNG"
+                    else "dvb_pls"
+                )
+                analysis["modulation_source"] = source
                 analysis["modulation"] = dvb_modulation
                 analysis["modulation_conflict"] = bool(
                     blind and blind != "?" and blind != dvb_modulation
                 )
                 carrier_out["measured_modulation"] = dvb_modulation
-                carrier_out["modulation_source"] = "dvb_pls"
+                carrier_out["modulation_source"] = source
                 carrier_out["modulation_blind"] = blind
                 carrier_out["modulation_conflict"] = bool(
                     analysis["modulation_conflict"]
@@ -545,6 +568,78 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
     return result
 
 
+def detect_dsngh_one(
+    symbols: np.ndarray,
+    modulation: str,
+) -> Dict[str, Any]:
+    """Lance le détecteur DVB-DSNG (8PSK, 16QAM ou QPSK) sur des symboles.
+
+    Le DVB-DSNG est un repli : pour 8PSK et 16QAM, il est tenté après
+    l'échec du détecteur DVB-S2/S2X ; pour QPSK, il n'est tenté qu'après
+    l'échec du détecteur DVB-S (le QPSK DVB-DSNG étant identique au DVB-S).
+    """
+    result = _empty_result(None)
+    result["detector"] = "DVB-DSNG"
+
+    if not DSNGH_AVAILABLE:
+        result["reason"] = (
+            "détecteur DVB-DSNG indisponible : "
+            f"{DSNGH_IMPORT_ERROR or 'dépendances manquantes'}"
+        )
+        return result
+
+    dsngh = dsngh_detector.detect_symbols(
+        symbols, modulation=modulation, verbose=False, screening=True
+    )
+    detected = bool(dsngh.is_dsngh)
+    ts_bytes = dsngh.ts_bytes if detected else None
+    n_ts_packets = (
+        len(ts_bytes) // 188 if ts_bytes is not None else 0
+    )
+    mod = str(dsngh.modulation or modulation).upper().replace("-", "")
+    code_rate = dsngh.code_rate
+    result.update({
+        "detected": detected,
+        "standard": "DVB-DSNG" if detected else "AUTRE",
+        "modcod": (
+            f"{mod} {code_rate}" if detected and code_rate else None
+        ),
+        "modcod_key": None,
+        "modulation": mod if detected else None,
+        "pilots": None,
+        "fec_type": None,
+        "code_rate": code_rate if detected else None,
+        "metric": None,
+        "margin": None,
+        "start_symbol": None,
+        "peak": None,
+        "rotation": (
+            float(dsngh.rotation_deg)
+            if detected and dsngh.rotation_deg is not None else None
+        ),
+        "iq_inverted": (
+            bool(dsngh.iq_inverted) if detected else None
+        ),
+        "dsngh_group_offset": (
+            int(dsngh.group_offset)
+            if detected and dsngh.group_offset is not None else None
+        ),
+        "expected_frame_len": None,
+        "next_sof": None,
+        "n_candidates": None,
+        "reason": (
+            None if detected else "aucune structure DVB-DSNG valide"
+        ),
+        "score": int(dsngh.score),
+        "total_sync": int(dsngh.total_sync),
+        "rs_packets_ok": int(dsngh.rs_packets_ok),
+        "n_ts_packets": int(n_ts_packets),
+        # Octets bruts conservés pour l'écriture disque, retirés avant JSON.
+        "_ts_bytes": ts_bytes,
+    })
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Traitement de toutes les porteuses
 # ---------------------------------------------------------------------------
@@ -557,6 +652,7 @@ def detect_carriers_dvb(
     rm_metric_ratio: float = DEFAULT_RM_METRIC_RATIO,
     max_candidates: Optional[int] = None,
     dvbs: bool = True,
+    dsngh: bool = True,
     dvbs_min_symbols: int = DEFAULT_DVBS_MIN_SYMBOLS,
     ts_dir: Optional[str] = None,
     frames_dir: Optional[str] = None,
@@ -565,10 +661,16 @@ def detect_carriers_dvb(
     """Enrichit chaque porteuse avec le résultat de la détection DVB.
 
     La détection DVB-S2/S2X est tentée sur toutes les porteuses.  Si elle
-    échoue sur une porteuse QPSK, le détecteur DVB-S est lancé en second
-    recours (``dvbs=True``).  Les trames MPEG-TS d'une porteuse DVB-S sont
-    écrites dans ``ts_dir/carrier_XX/carrier_XX.ts`` (par défaut
-    ``dvb_s_ts`` sous le répertoire de run).
+    échoue :
+
+    - sur une porteuse QPSK, le détecteur DVB-S est lancé en second recours
+      (``dvbs=True``), puis le détecteur DVB-DSNG QPSK si le DVB-S échoue ;
+    - sur une porteuse 8PSK ou 16QAM, le détecteur DVB-DSNG est lancé
+      (``dsngh=True``).
+
+    Les trames MPEG-TS d'une porteuse DVB-S ou DVB-DSNG sont écrites dans
+    ``ts_dir/carrier_XX/carrier_XX.ts`` (par défaut ``dvb_s_ts`` sous le
+    répertoire de run).
     """
     if ts_dir is None:
         ts_dir = os.path.join(base_dir, DEFAULT_TS_DIR)
@@ -595,6 +697,8 @@ def detect_carriers_dvb(
     n_frames_files = 0
     n_dvbs = 0
     n_dvbs_attempts = 0
+    n_dsngh = 0
+    n_dsngh_attempts = 0
     n_no_symbols = 0
     n_ts_written = 0
 
@@ -652,6 +756,49 @@ def detect_carriers_dvb(
                         else:
                             result["dvbs_attempted"] = True
                             result["dvbs_reason"] = dvbs_result.get("reason")
+
+                # Repli DVB-DSNG : 8PSK/16QAM après échec DVB-S2/S2X, et
+                # QPSK après échec du DVB-S.
+                if (
+                    not result.get("detected")
+                    and dsngh
+                    and modulation in ("QPSK", "8PSK", "16QAM")
+                ):
+                    result["dsngh_attempted"] = True
+                    if not DSNGH_AVAILABLE:
+                        result["dsngh_reason"] = (
+                            "détecteur DVB-DSNG indisponible : "
+                            f"{DSNGH_IMPORT_ERROR or 'dépendances manquantes'}"
+                        )
+                    elif symbols.size < int(dvbs_min_symbols):
+                        result["dsngh_reason"] = (
+                            "flux trop court pour DVB-DSNG "
+                            f"({symbols.size} < {int(dvbs_min_symbols)} symboles)"
+                        )
+                    else:
+                        n_dsngh_attempts += 1
+                        dsngh_result = detect_dsngh_one(
+                            symbols, modulation
+                        )
+                        ts_bytes = dsngh_result.pop("_ts_bytes", None)
+                        if dsngh_result.get("detected"):
+                            result = dsngh_result
+                            result["detector"] = "DVB-DSNG"
+                            result["dsngh_attempted"] = True
+                            if ts_bytes and ts_dir:
+                                ts_path = _write_ts_frames(
+                                    ts_bytes, cid, ts_dir
+                                )
+                                result["ts_file"] = _relpath_for_json(
+                                    ts_path, base_dir
+                                )
+                                result["n_ts_bytes"] = len(ts_bytes)
+                                n_ts_written += 1
+                        else:
+                            result["dsngh_attempted"] = True
+                            result["dsngh_reason"] = dsngh_result.get(
+                                "reason"
+                            )
 
                 result["symbols_file"] = _relpath_for_json(
                     symbols_path, base_dir
@@ -739,6 +886,12 @@ def detect_carriers_dvb(
         carrier_out["dvb_iq_inverted"] = (
             result.get("iq_inverted") if detected else None
         )
+        carrier_out["dvb_dsngh_group_offset"] = (
+            result.get("dsngh_group_offset") if detected else None
+        )
+        carrier_out["dvb_rs_packets_ok"] = (
+            result.get("rs_packets_ok") if detected else None
+        )
         carrier_out["dvb_pilots"] = result["pilots"] if detected else None
         carrier_out["dvb_fec_type"] = (
             result.get("fec_type") if detected else None
@@ -763,6 +916,8 @@ def detect_carriers_dvb(
                 n_multi_modcod += 1
             if result["standard"] == "DVB-S":
                 n_dvbs += 1
+            elif result["standard"] == "DVB-DSNG":
+                n_dsngh += 1
             elif result["standard"] == "DVB-S2":
                 n_s2 += 1
             elif result["standard"] == "DVB-S2X":
@@ -771,9 +926,9 @@ def detect_carriers_dvb(
         enriched.append(carrier_out)
 
         if progress:
-            if detected and result["standard"] == "DVB-S":
+            if detected and result["standard"] in ("DVB-S", "DVB-DSNG"):
                 print(
-                    f"  [#{cid:02d}] DVB-S    "
+                    f"  [#{cid:02d}] {result['standard']:8s} "
                     f"{str(result['modcod']):14s}  "
                     f"score={result['score']}  "
                     f"TS={result['n_ts_packets']} paquets"
@@ -814,6 +969,9 @@ def detect_carriers_dvb(
                 dvbs_reason = result.get("dvbs_reason")
                 if dvbs_reason:
                     reason = f"{reason} ; DVB-S: {dvbs_reason}"
+                dsngh_reason = result.get("dsngh_reason")
+                if dsngh_reason:
+                    reason = f"{reason} ; DVB-DSNG: {dsngh_reason}"
                 print(f"  [#{cid:02d}] AUTRE    ({reason})")
 
     metadata = {
@@ -822,7 +980,9 @@ def detect_carriers_dvb(
         "method": (
             "DVB-S2/S2X : corrélation SOF + décodage souple du PLS "
             "(Reed-Muller), phase SOF quantifiée sur k*pi/4 ; "
-            "DVB-S : chaîne Viterbi/RS/MPEG-TS en second recours QPSK"
+            "DVB-S : chaîne Viterbi/RS/MPEG-TS en second recours QPSK ; "
+            "DVB-DSNG : treillis pragmatique 8PSK/16QAM (EN 301 210), "
+            "repli après DVB-S2/S2X et, pour QPSK, après DVB-S"
         ),
         "parameters": {
             "pfa": float(pfa),
@@ -834,9 +994,12 @@ def detect_carriers_dvb(
                 int(max_candidates) if max_candidates is not None else None
             ),
             "dvbs_enabled": bool(dvbs),
+            "dsngh_enabled": bool(dsngh),
             "dvbs_min_symbols": int(dvbs_min_symbols),
             "dvbs_available": bool(DVBS_AVAILABLE),
             "dvbs_import_error": DVBS_IMPORT_ERROR,
+            "dsngh_available": bool(DSNGH_AVAILABLE),
+            "dsngh_import_error": DSNGH_IMPORT_ERROR,
             "ts_dir": _relpath_for_json(ts_dir, base_dir) if ts_dir else None,
             "frames_dir": (
                 _relpath_for_json(frames_dir, base_dir)
@@ -850,6 +1013,7 @@ def detect_carriers_dvb(
         )),
         "n_detected": int(n_detected),
         "n_dvb_s": int(n_dvbs),
+        "n_dvb_dsngh": int(n_dsngh),
         "n_dvb_s2": int(n_s2),
         "n_dvb_s2x": int(n_s2x),
         "n_dummy": int(n_dummy),
@@ -857,6 +1021,7 @@ def detect_carriers_dvb(
         "n_frames_files": int(n_frames_files),
         "dummy_frame_len": int(DUMMY_FRAME_LEN),
         "n_dvbs_attempts": int(n_dvbs_attempts),
+        "n_dsngh_attempts": int(n_dsngh_attempts),
         "n_ts_written": int(n_ts_written),
         "n_no_symbols": int(n_no_symbols),
         "n_errors": len(errors),
@@ -875,15 +1040,17 @@ def print_summary(
     carriers_path: str,
 ) -> None:
     print()
-    print("Détection DVB-S / DVB-S2 / DVB-S2X terminée")
+    print("Détection DVB-S / DVB-DSNG / DVB-S2 / DVB-S2X terminée")
     print(f"  Porteuses traitées   : {metadata['n_carriers']:10d}")
     print(f"  En-têtes DVB trouvés : {metadata['n_detected']:10d}")
     print(f"    dont DVB-S         : {metadata['n_dvb_s']:10d}")
+    print(f"    dont DVB-DSNG      : {metadata.get('n_dvb_dsngh', 0):10d}")
     print(f"    dont DVB-S2        : {metadata['n_dvb_s2']:10d}")
     print(f"    dont DVB-S2X       : {metadata['n_dvb_s2x']:10d}")
     print(f"    dont porteuses dummy: {metadata.get('n_dummy', 0):9d}")
     print(f"    dont VCM/ACM       : {metadata.get('n_multi_modcod', 0):10d}")
     print(f"  Essais DVB-S         : {metadata['n_dvbs_attempts']:10d}")
+    print(f"  Essais DVB-DSNG      : {metadata.get('n_dsngh_attempts', 0):10d}")
     print(f"  Trames TS écrites    : {metadata.get('n_ts_written', 0):10d}")
     ts_dir = (metadata.get("parameters") or {}).get("ts_dir")
     if ts_dir:
@@ -908,7 +1075,7 @@ def print_summary(
             nsym = int(demod.get("n_symbols", 0) or 0)
             dvb = carrier.get("dvb", {}) or {}
             if dvb.get("detected"):
-                if dvb.get("standard") == "DVB-S":
+                if dvb.get("standard") in ("DVB-S", "DVB-DSNG"):
                     metric = f"score={dvb.get('score', 0)}"
                     pilots = "n/a"
                 else:
@@ -942,6 +1109,9 @@ def print_summary(
                 dvbs_reason = dvb.get("dvbs_reason")
                 if dvbs_reason:
                     reason += f" ; DVB-S: {dvbs_reason}"
+                dsngh_reason = dvb.get("dsngh_reason")
+                if dsngh_reason:
+                    reason += f" ; DVB-DSNG: {dsngh_reason}"
                 print(
                     f"{cid:3d}  {mod:>10s}  {nsym:8d}  "
                     f"{'AUTRE':9s} {reason}"
@@ -959,8 +1129,9 @@ def print_summary(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Détection DVB-S2/DVB-S2X puis DVB-S en second recours QPSK "
-            "sur les symboles démodulés des porteuses."
+            "Détection DVB-S2/DVB-S2X puis DVB-S (second recours QPSK) et "
+            "DVB-DSNG (8PSK/16QAM, ou QPSK après échec DVB-S) sur les "
+            "symboles démodulés des porteuses."
         )
     )
     parser.add_argument("--carriers", default=DEFAULT_CARRIERS,
@@ -978,13 +1149,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="Nombre de pics SOF examinés (défaut : détecteur)")
     parser.add_argument("--no-dvbs", action="store_true",
                         help="Désactive le second recours DVB-S sur les QPSK")
+    parser.add_argument("--no-dsngh", action="store_true",
+                        help=("Désactive le repli DVB-DSNG (8PSK/16QAM et "
+                              "QPSK après échec DVB-S)"))
     parser.add_argument("--dvbs-min-symbols", type=int,
                         default=DEFAULT_DVBS_MIN_SYMBOLS,
                         help=("Nombre minimal de symboles pour tenter DVB-S "
+                              "ou DVB-DSNG "
                               f"(défaut : {DEFAULT_DVBS_MIN_SYMBOLS})"))
     parser.add_argument("--ts-dir", default=DEFAULT_TS_DIR,
-                        help=("Répertoire des trames MPEG-TS DVB-S, relatif "
-                              "au répertoire de run "
+                        help=("Répertoire des trames MPEG-TS DVB-S/DVB-DSNG, "
+                              "relatif au répertoire de run "
                               f"(défaut : {DEFAULT_TS_DIR})"))
     parser.add_argument("--frames-dir", default=DEFAULT_FRAMES_DIR,
                         help=("Répertoire des inventaires JSON de trames "
@@ -1034,6 +1209,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             rm_metric_ratio=args.rm_metric_ratio,
             max_candidates=args.max_candidates,
             dvbs=not args.no_dvbs,
+            dsngh=not args.no_dsngh,
             dvbs_min_symbols=args.dvbs_min_symbols,
             ts_dir=ts_dir,
             frames_dir=frames_dir,

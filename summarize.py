@@ -697,7 +697,7 @@ def build_summary_figure(
         if is_dvb and dvb_standard:
             # Toutes les caractéristiques DVB tiennent sur une seule ligne :
             # norme, PLS majoritaire (MODCOD), type de FECFRAME et pilotes.
-            # Les pilotes n'ont pas de sens en DVB-S.
+            # Les pilotes n'ont pas de sens en DVB-S ni en DVB-DSNG.
             dvb_block = carrier.get("dvb", {}) or {}
             modcod_text = (
                 carrier.get("dvb_majority_modcod")
@@ -734,7 +734,7 @@ def build_summary_figure(
             flag_text = (
                 "  [" + " ".join(flags) + "]" if flags else ""
             )
-            if dvb_standard == "DVB-S":
+            if dvb_standard in ("DVB-S", "DVB-DSNG"):
                 dvb_text = f"{dvb_standard} {modcod_text}{flag_text}"
             else:
                 pilot_text = (

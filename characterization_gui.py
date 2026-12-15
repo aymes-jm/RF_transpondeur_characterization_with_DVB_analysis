@@ -135,7 +135,7 @@ STEP_LABELS = {
     "channelize": "Canalisation",
     "analyze": "Caractérisation (Rs, roll-off, modulation)",
     "demodulate": "Démodulation",
-    "dvb_detect": "Détection DVB-S / S2 / S2X",
+    "dvb_detect": "Détection DVB-S / DSNG / S2 / S2X",
     "summarize": "Synthèse finale",
 }
 
@@ -785,11 +785,15 @@ class ParameterPanel(ttk.Frame):
             frame, row, "Candidats SOF (vide = auto)", "dvb_max_candidates", ""
         )
         row = self._entry(
-            frame, row, "Symboles min. DVB-S", "dvb_min_symbols",
+            frame, row, "Symboles min. DVB-S/DSNG", "dvb_min_symbols",
             DEFAULT_DVBS_MIN_SYMBOLS,
         )
         self._check(
             frame, row, "Activer le recours DVB-S", "dvb_enable_dvbs", True
+        )
+        self._check(
+            frame, row + 1, "Activer le repli DVB-DSNG",
+            "dvb_enable_dsngh", True,
         )
 
     def _build_workspace(self, parent: ttk.Frame, runs_root: str) -> None:
@@ -1094,9 +1098,10 @@ class ParameterPanel(ttk.Frame):
             "dvb_max_candidates", "Candidats SOF", optional=True, lo=1
         )
         params["dvb_min_symbols"] = self._int(
-            "dvb_min_symbols", "Symboles min. DVB-S", lo=0
+            "dvb_min_symbols", "Symboles min. DVB-S/DSNG", lo=0
         )
         params["dvb_enable_dvbs"] = self._bool("dvb_enable_dvbs")
+        params["dvb_enable_dsngh"] = self._bool("dvb_enable_dsngh")
 
         params["runs_root"] = (
             self._str("work_runs_root") or DEFAULT_RUNS_ROOT
@@ -2843,6 +2848,8 @@ class CharacterizationApp(tk.Tk):
             ]
         if not params.get("dvb_enable_dvbs", True):
             command += ["--no-dvbs"]
+        if not params.get("dvb_enable_dsngh", True):
+            command += ["--no-dsngh"]
         return command
 
     def _summarize_command(

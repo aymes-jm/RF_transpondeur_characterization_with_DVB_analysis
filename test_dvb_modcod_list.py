@@ -232,7 +232,12 @@ def check_frame_inventory() -> bool:
         expected_starts.append(offset)
         offset += length
 
-    ok = len(inventory) == len(raw_frames)
+    ok = (
+        len(inventory) == len(raw_frames)
+        and int(debug.get("n_frames", -1)) == len(raw_frames)
+        and int(debug.get("n_dummy_frames", -1)) == 1
+        and abs(float(debug.get("dummy_frame_ratio", -1.0)) - 0.25) < 1e-12
+    )
     if ok:
         for item, (modcod, ftype, pilots, length), start in zip(
             inventory, raw_frames, expected_starts
@@ -309,6 +314,12 @@ def check_majority_flags() -> bool:
         and all_dummy_major.get("modcod") == "DUMMY"
         and all_dummy_debug.get("dummy_present") is True
         and all_dummy_debug.get("multi_pls") is False
+        and int(multi_debug.get("n_dummy_frames", -1)) == 1
+        and int(multi_debug.get("n_frames", -1)) == 4
+        and abs(float(multi_debug.get("dummy_frame_ratio", -1.0)) - 0.25) < 1e-12
+        and abs(float(dummy_debug.get("dummy_frame_ratio", -1.0)) - 0.5) < 1e-12
+        and abs(float(pure_debug.get("dummy_frame_ratio", -1.0))) < 1e-12
+        and abs(float(all_dummy_debug.get("dummy_frame_ratio", -1.0)) - 1.0) < 1e-12
     )
     print(
         f"  {'OK' if ok else 'ÉCHEC'}    multi={multi_major.get('modcod')}"
@@ -374,6 +385,10 @@ def check_frames_json() -> bool:
         and carrier.get("dvb_dummy_present") is True
         and carrier.get("dvb_multi_pls") is False
         and int(metadata.get("n_frames_files", 0)) == 1
+        and int(carrier.get("dvb_n_dummy_frames", -1)) == 1
+        and int(carrier.get("dvb_n_frames", -1)) == 3
+        and abs(float(carrier.get("dvb_dummy_frame_ratio", -1.0)) - (1.0 / 3.0)) < 1e-12
+        and carrier.get("dvb_null_packet_ratio") is None
     )
     if ok:
         for item, start, length, pilots in zip(

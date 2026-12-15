@@ -491,6 +491,14 @@ class DVB_Detector:
                 ),
             })
         debug["frames"] = frames
+        n_dummy_frames = sum(
+            1 for frame in frames if frame.get("dummy")
+        )
+        debug["n_frames"] = int(len(frames))
+        debug["n_dummy_frames"] = int(n_dummy_frames)
+        debug["dummy_frame_ratio"] = (
+            float(n_dummy_frames) / float(len(frames)) if frames else None
+        )
 
         # PLS majoritaire : on ignore les trames dummy, qui ne portent pas
         # de MODCOD de charge utile.  Si le flux n'est composé que de

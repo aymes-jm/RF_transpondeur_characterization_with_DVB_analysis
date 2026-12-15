@@ -288,6 +288,10 @@ def check_dvbs_detection_iq_inverted() -> bool:
             and chain.get("modcod") == "QPSK 1/2"
             and chain.get("iq_inverted") is True
             and int(chain.get("n_ts_packets", 0)) > 0
+            and chain.get("n_null_packets") is not None
+            and chain.get("null_packet_ratio") is not None
+            and 0.0 <= float(chain.get("null_packet_ratio", -1.0)) <= 1.0
+            and chain.get("dummy_frame_ratio") is None
         )
         if not chain_ok:
             ok = False
@@ -296,7 +300,9 @@ def check_dvbs_detection_iq_inverted() -> bool:
             f"standard={chain.get('standard')}, "
             f"modcod={chain.get('modcod')}, "
             f"iq_inverted={chain.get('iq_inverted')}, "
-            f"TS={chain.get('n_ts_packets')} paquets"
+            f"TS={chain.get('n_ts_packets')} paquets, "
+            f"null={chain.get('n_null_packets')} "
+            f"({chain.get('null_packet_ratio')})"
         )
 
         # Le rendement QPSK 6/7 (extension DVB-DSNG / DVB-S/DSNG) doit être
@@ -326,6 +332,41 @@ def check_dvbs_detection_iq_inverted() -> bool:
     return ok
 
 
+def check_ts_null_packet_ratio() -> bool:
+    """Vérifie le ratio de null packets TS (PID = 0x1FFF)."""
+    print("\n=== MPEG-TS : ratio de null packets (PID 0x1FFF) ===")
+    import dvb_detect
+
+    def packet(pid: int, sync: int = 0x47) -> bytes:
+        return bytes([
+            sync, (pid >> 8) & 0x1F, pid & 0xFF, 0x10,
+        ]) + bytes(184)
+
+    # 2 paquets nuls sur 5 paquets décodés ; un paquet sans sync 0x47 avec
+    # PID 0x1FFF ne doit pas être compté comme un null packet valide.
+    ts = b"".join([
+        packet(0x0100),
+        packet(0x1FFF),
+        packet(0x0200),
+        packet(0x1FFF, sync=0x00),
+        packet(0x1FFF),
+        packet(0x0300),
+    ])
+    n_packets, n_null, ratio = dvb_detect._ts_null_packet_stats(ts)
+    ok = (
+        n_packets == 6
+        and n_null == 2
+        and ratio is not None
+        and abs(ratio - (2.0 / 6.0)) < 1e-12
+        and dvb_detect._ts_null_packet_stats(None) == (0, 0, None)
+    )
+    print(
+        f"  {'OK' if ok else 'ÉCHEC':5s} null packets : "
+        f"{n_null}/{n_packets} = {ratio}"
+    )
+    return ok
+
+
 def main() -> int:
     checks = [
         check_dvbs_dc(),
@@ -334,6 +375,7 @@ def main() -> int:
         check_srrc_window(),
         check_dvbs_detection_with_offset(),
         check_dvbs_detection_iq_inverted(),
+        check_ts_null_packet_ratio(),
     ]
     print()
     if all(checks):

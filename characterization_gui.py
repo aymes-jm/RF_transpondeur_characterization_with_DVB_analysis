@@ -380,6 +380,30 @@ def _carrier_pls_flags(carrier: Dict[str, Any]) -> List[str]:
     return flags
 
 
+def _carrier_dvb_ratio(carrier: Dict[str, Any]) -> str:
+    """Ratio DVB : null TS (DVB-S/DSNG) ou trames dummy (DVB-S2/S2X)."""
+    standard = str(carrier.get("dvb_standard") or "")
+    dvb_block = carrier.get("dvb") or {}
+    if standard in ("DVB-S", "DVB-DSNG"):
+        ratio = carrier.get("dvb_null_packet_ratio")
+        if ratio is None:
+            ratio = dvb_block.get("null_packet_ratio")
+        label = "null"
+    elif standard in ("DVB-S2", "DVB-S2X"):
+        ratio = carrier.get("dvb_dummy_frame_ratio")
+        if ratio is None:
+            ratio = dvb_block.get("dummy_frame_ratio")
+        label = "dummy"
+    else:
+        return "—"
+    if ratio is None:
+        return "—"
+    try:
+        return f"{label} {100.0 * float(ratio):.1f} %"
+    except (TypeError, ValueError):
+        return "—"
+
+
 def _carrier_pls_summary(carrier: Dict[str, Any]) -> str:
     """Résumé du PLS majoritaire : MODCOD, trame, pilotes et flags."""
     standard = str(carrier.get("dvb_standard") or "")
@@ -1322,6 +1346,7 @@ class CarrierTable(ttk.Frame):
         ("modcod", "MODCODs (PLS)", 200),
         ("pls", "PLS majoritaire", 260),
         ("pilots", "Pilotes", 65),
+        ("ratio", "Ratio DVB", 95),
         ("state", "État", 90),
     )
 
@@ -1401,6 +1426,7 @@ class CarrierTable(ttk.Frame):
                     _carrier_modcod(carrier),
                     _carrier_pls_summary(carrier),
                     _carrier_pilots(carrier),
+                    _carrier_dvb_ratio(carrier),
                     _carrier_state(carrier),
                 )
                 tag = f"carrier_{k % 20}"

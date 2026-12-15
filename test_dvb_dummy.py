@@ -133,12 +133,19 @@ def check_detect_one_fields() -> bool:
         and result.get("modulation") is None
         and result.get("fec_type") == "DUMMY"
         and int(result.get("expected_frame_len", 0)) == DUMMY_FRAME_LEN
+        and int(result.get("n_frames", 0)) == 3
+        and int(result.get("n_dummy_frames", 0)) == 3
+        and abs(float(result.get("dummy_frame_ratio", -1.0)) - 1.0) < 1e-12
+        and result.get("null_packet_ratio") is None
     )
     print(
         f"  {'OK' if ok else 'ÉCHEC'}    detected={result.get('detected')} "
         f"dummy={result.get('dummy')} modcod={result.get('modcod')} "
         f"modulation={result.get('modulation')} "
-        f"len={result.get('expected_frame_len')}"
+        f"len={result.get('expected_frame_len')} "
+        f"dummy_frames={result.get('n_dummy_frames')}/"
+        f"{result.get('n_frames')} "
+        f"ratio={result.get('dummy_frame_ratio')}"
     )
     return ok
 
@@ -173,6 +180,9 @@ def check_integration() -> bool:
         and int(carrier.get("dvb_frame_len", 0)) == DUMMY_FRAME_LEN
         and carrier.get("measured_modulation") == "QPSK"
         and int(metadata.get("n_dummy", 0)) == 1
+        and int(carrier.get("dvb_n_dummy_frames", -1)) == 3
+        and abs(float(carrier.get("dvb_dummy_frame_ratio", -1.0)) - 1.0) < 1e-12
+        and carrier.get("dvb_null_packet_ratio") is None
     )
     print(
         f"  {'OK' if ok else 'ÉCHEC'}    is_dvb={carrier.get('is_dvb')} "
@@ -180,7 +190,10 @@ def check_integration() -> bool:
         f"modcod={carrier.get('dvb_modcod')} "
         f"len={carrier.get('dvb_frame_len')} "
         f"mod_mesurée={carrier.get('measured_modulation')} "
-        f"n_dummy={metadata.get('n_dummy')}"
+        f"n_dummy={metadata.get('n_dummy')} "
+        f"dummy_frames={carrier.get('dvb_n_dummy_frames')}/"
+        f"{carrier.get('dvb_n_frames')} "
+        f"ratio={carrier.get('dvb_dummy_frame_ratio')}"
     )
     return ok
 

@@ -44,7 +44,12 @@ la caractérisation de la porteuse est enrichie avec :
 
 Pour les porteuses DVB-S et DVB-DSNG, les trames MPEG-TS décodées sont
 enregistrées dans le répertoire de run, sous
-`dvb_s_ts/carrier_XX/carrier_XX.ts`.
+`dvb_s_ts/carrier_XX/carrier_XX.ts`. Le nombre de paquets décodés
+(`dvb_n_ts_packets`), le nombre de null packets de PID `0x1FFF`
+(`dvb_n_null_packets`) et leur ratio (`dvb_null_packet_ratio`, compris
+entre 0 et 1) sont publiés dans `carriers.json`. Le bloc `dvb` expose les
+mêmes informations sous `n_ts_packets`, `n_null_packets` et
+`null_packet_ratio`.
 
 Une porteuse qui n'est pas DVB est conservée telle quelle : `is_dvb` vaut
 `false`, et les champs `dvb_standard`, `dvb_modcod`, `dvb_modulation`,
@@ -446,9 +451,17 @@ synthétiques.
   "dvb_pilots": true,
   "dvb_fec_type": "NORMAL",
   "dvb_frame_len": 64890,
+  "dvb_n_frames": 83,
+  "dvb_n_dummy_frames": 8,
+  "dvb_dummy_frame_ratio": 0.0963855421686747,
   "dvb": {
     "detected": true,
     "standard": "DVB-S2X",
+    "n_frames": 83,
+    "n_dummy_frames": 8,
+    "dummy_frame_ratio": 0.0963855421686747,
+    "n_null_packets": null,
+    "null_packet_ratio": null,
     "modcod": "QPSK 11/20",
     "modcod_key": 136,
     "modulation": "QPSK",
@@ -482,9 +495,16 @@ Exemple de résultat DVB-S :
   "dvb_modulation": "QPSK",
   "dvb_code_rate": "2/3",
   "dvb_pilots": null,
+  "dvb_n_ts_packets": 86,
+  "dvb_n_null_packets": 4,
+  "dvb_null_packet_ratio": 0.046511627906976744,
   "dvb": {
     "detected": true,
     "standard": "DVB-S",
+    "n_dummy_frames": null,
+    "dummy_frame_ratio": null,
+    "n_null_packets": 4,
+    "null_packet_ratio": 0.046511627906976744,
     "modcod": "QPSK 2/3",
     "modulation": "QPSK",
     "code_rate": "2/3",
@@ -505,6 +525,10 @@ Les champs `dvb_standard`, `dvb_modcod` et `dvb_pilots` sont les trois
 informations demandées ; `dvb_modulation` donne l'ordre de modulation déduit
 du MODCOD, et `dvb_code_rate` le rendement DVB-S. Le bloc `dvb` contient les
 diagnostics utiles pour comprendre une détection ou une non-détection.
+Pour DVB-S/DVB-DSNG, `null_packet_ratio` (ou `dvb_null_packet_ratio`) est le
+ratio des paquets TS de PID `0x1FFF` sur l'ensemble des paquets décodés ;
+pour DVB-S2/S2X, `dummy_frame_ratio` (ou `dvb_dummy_frame_ratio`) est le
+ratio des trames dummy sur le nombre total de trames reçues.
 
 ### Entrée attendue
 
@@ -970,7 +994,10 @@ inventorie **tous les PLS acceptés** dans le flux. Par porteuse :
   `dvb_majority_fec_type`, `dvb_majority_pilots` : caractéristiques du
   PLS majoritaire (les dummy ne participent pas au vote ; un flux 100 %
   dummy donne `DUMMY`) ;
-- `dvb_modcod` reste le MODCOD de la trame la mieux notée.
+- `dvb_modcod` reste le MODCOD de la trame la mieux notée ;
+- `dvb_n_dummy_frames` : nombre de trames dummy reçues ;
+- `dvb_dummy_frame_ratio` : ratio `dvb_n_dummy_frames / dvb_n_frames`
+  (entre 0 et 1).
 
 Le terminal affiche une ligne `MODCODs PLS (VCM/ACM) : …` et une ligne
 `PLS majoritaire : … [DUMMY] [MULTI]`. Dans la GUI, la colonne

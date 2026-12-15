@@ -736,6 +736,10 @@ def build_summary_figure(
             )
             if dvb_standard in ("DVB-S", "DVB-DSNG"):
                 dvb_text = f"{dvb_standard} {modcod_text}{flag_text}"
+                ratio_value = carrier.get("dvb_null_packet_ratio")
+                if ratio_value is None:
+                    ratio_value = dvb_block.get("null_packet_ratio")
+                ratio_label = "null"
             else:
                 pilot_text = (
                     "pilotes" if majority_pilots else "sans pilotes"
@@ -745,6 +749,17 @@ def build_summary_figure(
                     f"{dvb_standard} {modcod_text}{fec_text} · "
                     f"{pilot_text}{flag_text}"
                 )
+                ratio_value = carrier.get("dvb_dummy_frame_ratio")
+                if ratio_value is None:
+                    ratio_value = dvb_block.get("dummy_frame_ratio")
+                ratio_label = "dummy"
+            if ratio_value is not None:
+                try:
+                    dvb_text += (
+                        f" · {ratio_label} {100.0 * float(ratio_value):.1f} %"
+                    )
+                except (TypeError, ValueError):
+                    pass
             ax.text(
                 text_x, 0.265,
                 dvb_text,

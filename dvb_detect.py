@@ -212,6 +212,32 @@ def _write_carrier_frames_json(
     return frames_path
 
 
+def _ts_null_packet_stats(
+    ts_bytes: Optional[bytes],
+) -> Tuple[int, int, Optional[float]]:
+    """Compte les paquets TS et les null packets (PID = 0x1FFF).
+
+    Retourne ``(n_paquets_total, n_null_packets, ratio)`` où ``ratio`` est
+    ``None`` si aucun paquet n'est disponible.  Un paquet n'est considéré
+    comme un null packet que si son octet de synchronisation vaut 0x47 et
+    que les 13 bits de PID valent 0x1FFF.
+    """
+    if not ts_bytes:
+        return 0, 0, None
+    n_packets = len(ts_bytes) // 188
+    if n_packets <= 0:
+        return 0, 0, None
+    n_null = 0
+    for index in range(n_packets):
+        offset = index * 188
+        if ts_bytes[offset] != 0x47:
+            continue
+        pid = ((ts_bytes[offset + 1] & 0x1F) << 8) | ts_bytes[offset + 2]
+        if pid == 0x1FFF:
+            n_null += 1
+    return n_packets, n_null, float(n_null) / float(n_packets)
+
+
 def _write_ts_frames(
     ts_bytes: bytes,
     carrier_id: int,
@@ -400,6 +426,10 @@ def _empty_result(reason: str) -> Dict[str, Any]:
         "bit_shift": None,
         "total_sync": None,
         "n_ts_packets": None,
+        "n_null_packets": None,
+        "null_packet_ratio": None,
+        "n_dummy_frames": None,
+        "dummy_frame_ratio": None,
         "ts_file": None,
         "n_ts_bytes": None,
         "reason": reason,
@@ -423,6 +453,15 @@ def detect_one(
     best = debug.get("best")
     detected = standard in ("DVB-S2", "DVB-S2X") and best is not None
     is_dummy = bool(detected and best and best.get("dummy"))
+    frames = list(debug.get("frames", [])) if detected else []
+    n_frames = int(len(frames))
+    n_dummy_frames = int(sum(
+        1 for frame in frames if frame.get("dummy")
+    )) if detected else 0
+    dummy_frame_ratio = (
+        float(n_dummy_frames) / float(n_frames)
+        if detected and n_frames > 0 else None
+    )
     result: Dict[str, Any] = {
         "detected": bool(detected),
         "standard": standard,
@@ -440,12 +479,10 @@ def detect_one(
         "multi_modcod": bool(
             detected and len(debug.get("modcod_list", [])) > 1
         ),
-        "frames": (
-            list(debug.get("frames", [])) if detected else []
-        ),
-        "n_frames": (
-            int(len(debug.get("frames", []))) if detected else 0
-        ),
+        "frames": frames,
+        "n_frames": n_frames if detected else 0,
+        "n_dummy_frames": n_dummy_frames if detected else None,
+        "dummy_frame_ratio": dummy_frame_ratio,
         "majority_modcod": (
             (debug.get("majority_pls") or {}).get("modcod")
             if detected else None
@@ -490,6 +527,8 @@ def detect_one(
         ),
         "next_sof": bool(best.get("next_sof")) if best else None,
         "n_candidates": int(debug.get("n_candidates", 0)),
+        "n_null_packets": None,
+        "null_packet_ratio": None,
         "ts_file": None,
         "n_ts_bytes": None,
         "reason": debug.get("reason"),
@@ -529,9 +568,12 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
 
     dvbs = dvbs_detector.detect_symbols(symbols, verbose=False, screening=True)
     detected = bool(dvbs.is_dvbs)
-    n_ts_packets = (
-        len(dvbs.ts_bytes) // 188 if dvbs.ts_bytes is not None else 0
-    )
+    if detected and dvbs.ts_bytes is not None:
+        n_ts_packets, n_null_packets, null_packet_ratio = (
+            _ts_null_packet_stats(dvbs.ts_bytes)
+        )
+    else:
+        n_ts_packets, n_null_packets, null_packet_ratio = 0, 0, None
     code_rate = dvbs.code_rate
     standard = (
         dvbs_detector.qpsk_standard_for_rate(code_rate)
@@ -572,6 +614,14 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
         ),
         "total_sync": int(dvbs.total_sync),
         "n_ts_packets": int(n_ts_packets),
+        "n_null_packets": (
+            int(n_null_packets) if detected else None
+        ),
+        "null_packet_ratio": (
+            null_packet_ratio if detected else None
+        ),
+        "n_dummy_frames": None,
+        "dummy_frame_ratio": None,
         # Octets bruts conservés pour l'écriture disque, retirés avant JSON.
         "_ts_bytes": dvbs.ts_bytes if detected else None,
     })
@@ -603,9 +653,12 @@ def detect_dsngh_one(
     )
     detected = bool(dsngh.is_dsngh)
     ts_bytes = dsngh.ts_bytes if detected else None
-    n_ts_packets = (
-        len(ts_bytes) // 188 if ts_bytes is not None else 0
-    )
+    if detected and ts_bytes is not None:
+        n_ts_packets, n_null_packets, null_packet_ratio = (
+            _ts_null_packet_stats(ts_bytes)
+        )
+    else:
+        n_ts_packets, n_null_packets, null_packet_ratio = 0, 0, None
     mod = str(dsngh.modulation or modulation).upper().replace("-", "")
     code_rate = dsngh.code_rate
     result.update({
@@ -644,6 +697,14 @@ def detect_dsngh_one(
         "total_sync": int(dsngh.total_sync),
         "rs_packets_ok": int(dsngh.rs_packets_ok),
         "n_ts_packets": int(n_ts_packets),
+        "n_null_packets": (
+            int(n_null_packets) if detected else None
+        ),
+        "null_packet_ratio": (
+            null_packet_ratio if detected else None
+        ),
+        "n_dummy_frames": None,
+        "dummy_frame_ratio": None,
         # Octets bruts conservés pour l'écriture disque, retirés avant JSON.
         "_ts_bytes": ts_bytes,
     })
@@ -949,6 +1010,30 @@ def detect_carriers_dvb(
         )
         carrier_out["dvb_n_frames"] = (
             int(result.get("n_frames", 0)) if detected else 0
+        )
+        standard_detected = (
+            str(result.get("standard") or "") if detected else ""
+        )
+        is_legacy = standard_detected in ("DVB-S", "DVB-DSNG")
+        is_s2 = standard_detected in ("DVB-S2", "DVB-S2X")
+        carrier_out["dvb_n_ts_packets"] = (
+            int(result.get("n_ts_packets") or 0) if is_legacy else None
+        )
+        carrier_out["dvb_n_null_packets"] = (
+            int(result["n_null_packets"])
+            if is_legacy and result.get("n_null_packets") is not None
+            else None
+        )
+        carrier_out["dvb_null_packet_ratio"] = (
+            result.get("null_packet_ratio") if is_legacy else None
+        )
+        carrier_out["dvb_n_dummy_frames"] = (
+            int(result["n_dummy_frames"])
+            if is_s2 and result.get("n_dummy_frames") is not None
+            else None
+        )
+        carrier_out["dvb_dummy_frame_ratio"] = (
+            result.get("dummy_frame_ratio") if is_s2 else None
         )
         carrier_out["dvb_frames_file"] = (
             result.get("frames_file") if detected else None

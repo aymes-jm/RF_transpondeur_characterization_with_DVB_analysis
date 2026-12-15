@@ -17,7 +17,8 @@ Trois détecteurs sont enchaînés :
      porteuses ;
   2. si le premier échoue et que la porteuse est classée **QPSK**, détecteur
      DVB-S (chaîne MPEG-TS / Viterbi / RS) issu du projet
-     ``détecteur_DVB-S`` ;
+     ``détecteur_DVB-S`` ; le rendement QPSK 6/7, spécifique à l'extension
+     DVB-DSNG / DVB-S/DSNG, est publié avec ``dvb_standard="DVB-DSNG"`` ;
   3. si le DVB-S2/S2X a échoué, détecteur **DVB-DSNG** (EN 301 210) pour les
      porteuses 8PSK et 16QAM, et pour les QPSK uniquement après échec du
      détecteur DVB-S.
@@ -512,7 +513,9 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
     Ce détecteur est utilisé uniquement lorsque la détection DVB-S2/S2X a
     échoué et que la porteuse est un QPSK.  Il identifie le rendement de
     codage et extrait le flux MPEG-TS, mais ne renseigne ni MODCOD ni pilotes
-    (notions propres à DVB-S2/S2X).
+    (notions propres à DVB-S2/S2X).  Les rendements de l'EN 300 421
+    (1/2, 2/3, 3/4, 5/6, 7/8) sont publiés en ``DVB-S`` ; le rendement 6/7
+    de l'extension DVB-DSNG / DVB-S/DSNG est publié en ``DVB-DSNG``.
     """
     result = _empty_result(None)
     result["detector"] = "DVB-S"
@@ -530,10 +533,17 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
         len(dvbs.ts_bytes) // 188 if dvbs.ts_bytes is not None else 0
     )
     code_rate = dvbs.code_rate
+    standard = (
+        dvbs_detector.qpsk_standard_for_rate(code_rate)
+        if detected else "AUTRE"
+    )
+    detector_name = "DVB-DSNG" if standard == "DVB-DSNG" else "DVB-S"
     result.update({
         "detected": detected,
-        "standard": "DVB-S" if detected else "AUTRE",
-        # Pour DVB-S, le couple modulation/rendement joue le rôle du MODCOD.
+        "standard": standard,
+        "detector": detector_name,
+        # Pour DVB-S/DVB-DSNG, le couple modulation/rendement joue le rôle
+        # du MODCOD.
         "modcod": f"QPSK {code_rate}" if detected and code_rate else None,
         "modcod_key": None,
         "modulation": "QPSK" if detected else None,
@@ -742,7 +752,11 @@ def detect_carriers_dvb(
                         ts_bytes = dvbs_result.pop("_ts_bytes", None)
                         if dvbs_result.get("detected"):
                             result = dvbs_result
-                            result["detector"] = "DVB-S"
+                            result["detector"] = (
+                                "DVB-DSNG"
+                                if result.get("standard") == "DVB-DSNG"
+                                else "DVB-S"
+                            )
                             result["dvbs_attempted"] = True
                             if ts_bytes and ts_dir:
                                 ts_path = _write_ts_frames(

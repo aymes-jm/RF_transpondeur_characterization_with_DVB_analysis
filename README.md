@@ -368,13 +368,16 @@ mesurée est **QPSK**, `dvb_detect.py` lance le détecteur DVB-S du projet
 4. recherche d'une chaîne de sync bytes MPEG-TS `0x47`/`0xB8` espacés de
    188 octets, puis désembrouillage.
 
-DVB-S n'ayant ni MODCOD ni pilotes, le résultat renseigne
-`dvb_standard="DVB-S"`, `dvb_code_rate` (1/2, 2/3, 3/4, 5/6, 6/7 ou 7/8) et
-`dvb_modcod="QPSK <rendement>"` à titre de libellé. L'orientation retenue
-est publiée dans `dvb_iq_inverted` (et `dvb.iq_inverted`) : `true` pour des
-symboles conjugués, `false` pour l'orientation directe. Le second recours
-peut être désactivé par `--no-dvbs` et n'est tenté que si le flux contient
-au moins `--dvbs-min-symbols` symboles (8 000 par défaut).
+DVB-S n'ayant ni MODCOD ni pilotes, le résultat renseigne `dvb_code_rate`
+et `dvb_modcod="QPSK <rendement>"` à titre de libellé. Les cinq rendements
+de la norme DVB-S de base (1/2, 2/3, 3/4, 5/6, 7/8) sont publiés avec
+`dvb_standard="DVB-S"`. Le rendement **6/7**, spécifique à l'extension
+DVB-DSNG / DVB-S/DSNG, est identifié avec `dvb_standard="DVB-DSNG"`.
+L'orientation retenue est publiée dans `dvb_iq_inverted` (et
+`dvb.iq_inverted`) : `true` pour des symboles conjugués, `false` pour
+l'orientation directe. Le second recours peut être désactivé par
+`--no-dvbs` et n'est tenté que si le flux contient au moins
+`--dvbs-min-symbols` symboles (8 000 par défaut).
 
 Lorsqu'une porteuse DVB-S est détectée, les trames MPEG-TS décodées sont
 écrites dans le répertoire de run :
@@ -409,7 +412,11 @@ Modes DVB-DSNG reconnus par `dvb_detect.py` (via `detecteur_dsngh.py`) :
 
 - **8PSK** : 2/3, 5/6, 8/9 ;
 - **16QAM** : 3/4, 7/8 ;
-- **QPSK** : 1/2, 2/3, 3/4, 5/6, 6/7, 7/8 (délégué au détecteur DVB-S).
+- **QPSK** : les rendements DVB-S 1/2, 2/3, 3/4, 5/6 et 7/8 restent
+  identifiés comme `DVB-S` (détecteur DVB-S prioritaire) ; le rendement
+  spécifique **6/7** est identifié comme `DVB-DSNG`
+  (`dvb_modcod="QPSK 6/7"`), y compris lorsqu'il est décodé par la chaîne
+  QPSK partagée.
 
 Le détecteur teste les deux orientations I/Q (directe ou conjuguée), les
 rotations de constellation (8PSK : 8 rotations de 45° ; 16QAM : 4 rotations
@@ -555,7 +562,8 @@ Pour les porteuses **QPSK**, la répartition est fixée à 1/2 DVB-S,
 1/4 DVB-S2/S2X, 1/4 QPSK non structuré. Les porteuses DVB-S utilisent un
 rendement de codage tiré parmi 1/2, 2/3, 3/4, 5/6, 6/7 et 7/8 et un décalage
 de bits aléatoire. Le 6/7 est l'extension DVB-S/DSNG (motif de poinçonnage
-X=100101, Y=111010). Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20,
+X=100101, Y=111010) et est identifié comme DVB-DSNG. Les porteuses
+DVB-S2/S2X utilisent un roll-off de 0,20,
 0,25 ou 0,35 (maximum de la norme) et un MODCOD dont la modulation est
 démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK). Les porteuses
 génériques couvrent un roll-off de **0,05 à 0,40 par pas de 0,05** ; la

@@ -298,6 +298,31 @@ def check_dvbs_detection_iq_inverted() -> bool:
             f"iq_inverted={chain.get('iq_inverted')}, "
             f"TS={chain.get('n_ts_packets')} paquets"
         )
+
+        # Le rendement QPSK 6/7 (extension DVB-DSNG / DVB-S/DSNG) doit être
+        # identifié comme DVB-DSNG, pas comme DVB-S.
+        base_67 = T.build_dvbs_symbol_sequence(
+            np.random.default_rng(23),
+            150_000,
+            {"code_rate": "6/7", "bit_shift": 3, "phase_deg": 0.0},
+        )
+        chain_67 = dvb_detect.detect_dvbs_one(np.conj(base_67))
+        chain_67_ok = (
+            chain_67.get("detected") is True
+            and chain_67.get("standard") == "DVB-DSNG"
+            and chain_67.get("modcod") == "QPSK 6/7"
+            and chain_67.get("iq_inverted") is True
+            and int(chain_67.get("n_ts_packets", 0)) > 0
+        )
+        if not chain_67_ok:
+            ok = False
+        print(
+            f"  {'OK' if chain_67_ok else 'ÉCHEC':5s} chaîne DVB-DSNG 6/7 : "
+            f"standard={chain_67.get('standard')}, "
+            f"modcod={chain_67.get('modcod')}, "
+            f"iq_inverted={chain_67.get('iq_inverted')}, "
+            f"TS={chain_67.get('n_ts_packets')} paquets"
+        )
     return ok
 
 

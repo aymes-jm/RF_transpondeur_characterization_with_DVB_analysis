@@ -94,6 +94,26 @@ PUNCTURE_PATTERNS = {
 }
 CODE_RATES = tuple(PUNCTURE_PATTERNS)
 
+# Rendements QPSK de la norme DVB-S de base (EN 300 421) et rendements QPSK
+# spécifiques à l'extension DVB-DSNG / DVB-S/DSNG (ici 6/7).
+DVB_S_QPSK_RATES = ("1/2", "2/3", "3/4", "5/6", "7/8")
+DVB_DSNG_QPSK_RATES = tuple(
+    rate for rate in CODE_RATES if rate not in DVB_S_QPSK_RATES
+)
+
+
+def qpsk_standard_for_rate(code_rate: Optional[str]) -> str:
+    """Norme DVB d'un rendement QPSK détecté.
+
+    Les cinq rendements historiques de l'EN 300 421 restent ``DVB-S`` ; les
+    rendements ajoutés par l'extension DVB-DSNG / DVB-S/DSNG (6/7) sont
+    identifiés comme ``DVB-DSNG``.
+    """
+    if code_rate in DVB_DSNG_QPSK_RATES:
+        return "DVB-DSNG"
+    return "DVB-S"
+
+
 # Préfiltrage : 6 paquets RS. Le préfixe est dimensionné pour le rendement
 # 1/2 (le plus redondant), donc il suffit aussi aux rendements supérieurs.
 PREFIX_PACKETS = 6

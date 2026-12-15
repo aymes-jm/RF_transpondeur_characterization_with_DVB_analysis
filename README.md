@@ -936,12 +936,19 @@ python3 dvb_detect.py --no-dsngh
 | `--dvbs-min-symbols` | `8000` | Seuil minimal pour tenter DVB-S ou DVB-DSNG |
 | `--ts-dir` | `dvb_s_ts` | Répertoire des trames MPEG-TS DVB-S/DVB-DSNG (relatif au run) |
 | `--frames-dir` | `dvb_frames` | Répertoire des inventaires JSON de trames DVB-S2/S2X (relatif au run) |
+| `--jobs` | `0` | Processus de détection en parallèle (`0` = tous les cœurs, `1` = séquentiel) |
 | `--quiet` | — | Réduit les messages |
+
+Les porteuses sont traitées en parallèle par `ProcessPoolExecutor` (voir
+`--jobs` et le bloc `dvb_detection.parallelization`). Le repli DVB-DSNG QPSK
+n'est pas rejoué lorsqu'un essai DVB-S vient déjà d'échouer sur la même
+porteuse, puisque les deux détecteurs sont identiques pour ce mode ; il reste
+actif lorsque `--no-dvbs` désactive explicitement DVB-S.
 
 Le script met à jour `carriers.json` de façon atomique et ajoute un bloc
 `dvb_detection` au niveau supérieur (nombre de détections, répartition
-DVB-S/S2/S2X, trames TS écrites, erreurs, disponibilité des dépendances
-DVB-S). Quand un en-tête est valide, la modulation du PLS devient la valeur
+DVB-S/DVB-DSNG/S2/S2X, trames TS écrites, erreurs, disponibilité des
+dépendances DVB-S). Quand un en-tête est valide, la modulation du PLS devient la valeur
 publiée (`modulation_source = "dvb_pls"`, `modulation_blind` conservé) et
 le roll-off est calé sur 0,20/0,25/0,35 avec `rolloff_dvb_residual` ; le
 verrou de mesure reste refusé si le canal était déjà tronqué.

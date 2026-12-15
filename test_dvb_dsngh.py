@@ -17,6 +17,8 @@ l'orientation I/Q et restituer les paquets TS.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from typing import Dict, Tuple
 
 import numpy as np
@@ -205,6 +207,74 @@ def check_mode(mode_key: str) -> bool:
     return ok
 
 
+def check_qpsk_fallback_skip() -> bool:
+    """Le repli DVB-DSNG QPSK ne doit pas rejouer un DVB-S déjà échoué."""
+    import dvb_detect as DV
+
+    rng = np.random.default_rng(7)
+    symbols = (
+        rng.standard_normal(20000) + 1j * rng.standard_normal(20000)
+    ).astype(np.complex64)
+    with tempfile.TemporaryDirectory(prefix="dsngh_fallback_") as tmp:
+        symbols_dir = os.path.join(tmp, "symbols")
+        os.makedirs(symbols_dir)
+        symbols.tofile(os.path.join(symbols_dir, "carrier_00.iq"))
+        data = {
+            "carriers": [{
+                "id": 0,
+                "measured_modulation": "QPSK",
+                "demodulation": {
+                    "symbols_file": "symbols/carrier_00.iq",
+                },
+            }]
+        }
+        calls = {"dvbs": 0, "dsngh": 0}
+        original = (
+            DV.detect_one, DV.detect_dvbs_one, DV.detect_dsngh_one
+        )
+
+        def fake_detect_one(detector, syms, max_candidates=None):
+            return DV._empty_result("aucun PLS valide")
+
+        def fake_dvbs(syms):
+            calls["dvbs"] += 1
+            return DV._empty_result("aucune structure DVB-S valide")
+
+        def fake_dsngh(syms, modulation):
+            calls["dsngh"] += 1
+            return DV._empty_result("aucune structure DVB-DSNG valide")
+
+        try:
+            DV.detect_one = fake_detect_one
+            DV.detect_dvbs_one = fake_dvbs
+            DV.detect_dsngh_one = fake_dsngh
+            DV.detect_carriers_dvb(
+                data, tmp, jobs=1, progress=False,
+                ts_dir=os.path.join(tmp, "ts"),
+                frames_dir=os.path.join(tmp, "frames"),
+            )
+            skipped_ok = calls["dvbs"] == 1 and calls["dsngh"] == 0
+
+            calls["dvbs"] = 0
+            calls["dsngh"] = 0
+            DV.detect_carriers_dvb(
+                data, tmp, jobs=1, progress=False, dvbs=False,
+                ts_dir=os.path.join(tmp, "ts"),
+                frames_dir=os.path.join(tmp, "frames"),
+            )
+            no_dvbs_ok = calls["dvbs"] == 0 and calls["dsngh"] == 1
+        finally:
+            DV.detect_one, DV.detect_dvbs_one, DV.detect_dsngh_one = original
+
+    ok = skipped_ok and no_dvbs_ok
+    print(
+        f"  {'OK' if ok else 'ÉCHEC':5s} repli QPSK : "
+        f"DVB-S échoué => DVB-DSNG non rejoué ({skipped_ok}), "
+        f"--no-dvbs => DVB-DSNG tenté ({no_dvbs_ok})"
+    )
+    return ok
+
+
 def main() -> int:
     print("=" * 74)
     print("test_dvb_dsngh.py — identification DVB-DSNG (EN 301 210)")
@@ -214,6 +284,9 @@ def main() -> int:
     for mode_key in MODES:
         if not check_mode(mode_key):
             failures.append(mode_key)
+    print("\n=== Ordre de repli DVB-S / DVB-DSNG QPSK ===")
+    if not check_qpsk_fallback_skip():
+        failures.append("repli QPSK")
     print()
     if failures:
         print(f"RÉSULTAT : {len(failures)} échec(s) — {', '.join(failures)}")

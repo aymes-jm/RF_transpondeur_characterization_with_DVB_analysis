@@ -654,6 +654,140 @@ def detect_dsngh_one(
 # Traitement de toutes les porteuses
 # ---------------------------------------------------------------------------
 
+def _detect_carrier_worker(payload: Tuple[Any, ...]) -> Dict[str, Any]:
+    """Détection DVB d'une porteuse (point d'entrée picklable).
+
+    Retourne un dictionnaire d'issue contenant le résultat DVB, le chemin des
+    symboles, les octets TS éventuels et les indicateurs d'essais effectifs.
+    """
+    (
+        idx, carrier, base_dir, symbols_dir, pfa, rm_metric_ratio,
+        max_candidates, dvbs, dsngh, dvbs_min_symbols,
+    ) = payload
+    cid = int(carrier.get("id", idx))
+    symbols_path = _symbols_path_for_carrier(
+        carrier, base_dir, symbols_dir=symbols_dir
+    )
+    outcome: Dict[str, Any] = {
+        "result": None,
+        "symbols_path": symbols_path,
+        "error": None,
+        "n_symbols": 0,
+        "dvbs_run": False,
+        "dsngh_run": False,
+        "ts_bytes": None,
+        "no_symbols": False,
+    }
+    if symbols_path is None:
+        outcome["result"] = _empty_result(
+            "fichier de symboles introuvable"
+        )
+        outcome["no_symbols"] = True
+        return outcome
+
+    modulation = str(
+        carrier.get("measured_modulation", "")
+    ).upper().replace("-", "")
+    try:
+        detector = DVB_Detector(pfa=pfa, rm_metric_ratio=rm_metric_ratio)
+        if max_candidates is not None:
+            detector.max_candidates = int(max_candidates)
+
+        symbols = read_symbols(symbols_path)
+        outcome["n_symbols"] = int(symbols.size)
+        result = detect_one(
+            detector, symbols, max_candidates=max_candidates
+        )
+        result["detector"] = "DVB-S2/S2X"
+        ts_bytes: Optional[bytes] = None
+        dvbs_run = False
+        dsngh_run = False
+
+        # Second recours DVB-S pour les QPSK uniquement.
+        if not result.get("detected") and dvbs and modulation == "QPSK":
+            result["dvbs_attempted"] = True
+            if not DVBS_AVAILABLE:
+                result["dvbs_reason"] = (
+                    "détecteur DVB-S indisponible : "
+                    f"{DVBS_IMPORT_ERROR or 'dépendances manquantes'}"
+                )
+            elif symbols.size < int(dvbs_min_symbols):
+                result["dvbs_reason"] = (
+                    "flux trop court pour DVB-S "
+                    f"({symbols.size} < {int(dvbs_min_symbols)} symboles)"
+                )
+            else:
+                dvbs_run = True
+                dvbs_result = detect_dvbs_one(symbols)
+                dvbs_ts = dvbs_result.pop("_ts_bytes", None)
+                if dvbs_result.get("detected"):
+                    result = dvbs_result
+                    result["detector"] = (
+                        "DVB-DSNG"
+                        if result.get("standard") == "DVB-DSNG"
+                        else "DVB-S"
+                    )
+                    result["dvbs_attempted"] = True
+                    ts_bytes = dvbs_ts
+                else:
+                    result["dvbs_attempted"] = True
+                    result["dvbs_reason"] = dvbs_result.get("reason")
+
+        # Repli DVB-DSNG : 8PSK/16QAM après échec DVB-S2/S2X, et QPSK
+        # après échec du DVB-S.  Le QPSK DVB-DSNG étant identique au DVB-S
+        # (même détecteur déterministe), on ne le rejoue pas lorsqu'un
+        # essai DVB-S vient déjà d'échouer sur les mêmes symboles.
+        if (
+            not result.get("detected")
+            and dsngh
+            and modulation in ("QPSK", "8PSK", "16QAM")
+        ):
+            if modulation == "QPSK" and dvbs_run:
+                result["dsngh_reason"] = (
+                    "DVB-DSNG QPSK identique au DVB-S déjà tenté "
+                    "sans succès"
+                )
+            else:
+                result["dsngh_attempted"] = True
+                if not DSNGH_AVAILABLE:
+                    result["dsngh_reason"] = (
+                        "détecteur DVB-DSNG indisponible : "
+                        f"{DSNGH_IMPORT_ERROR or 'dépendances manquantes'}"
+                    )
+                elif symbols.size < int(dvbs_min_symbols):
+                    result["dsngh_reason"] = (
+                        "flux trop court pour DVB-DSNG "
+                        f"({symbols.size} < {int(dvbs_min_symbols)} symboles)"
+                    )
+                else:
+                    dsngh_run = True
+                    dsngh_result = detect_dsngh_one(symbols, modulation)
+                    dsngh_ts = dsngh_result.pop("_ts_bytes", None)
+                    if dsngh_result.get("detected"):
+                        result = dsngh_result
+                        result["detector"] = "DVB-DSNG"
+                        result["dsngh_attempted"] = True
+                        ts_bytes = dsngh_ts
+                    else:
+                        result["dsngh_attempted"] = True
+                        result["dsngh_reason"] = dsngh_result.get(
+                            "reason"
+                        )
+
+        outcome.update({
+            "result": result,
+            "dvbs_run": dvbs_run,
+            "dsngh_run": dsngh_run,
+            "ts_bytes": ts_bytes if result.get("detected") else None,
+        })
+    except Exception as exc:  # porteuse non bloquante
+        outcome["result"] = _empty_result(
+            f"erreur de détection : {exc}"
+        )
+        outcome["error"] = str(exc)
+    return outcome
+
+
 def detect_carriers_dvb(
     data: Dict[str, Any],
     base_dir: str,
@@ -667,6 +801,7 @@ def detect_carriers_dvb(
     ts_dir: Optional[str] = None,
     frames_dir: Optional[str] = None,
     progress: bool = True,
+    jobs: int = 0,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Enrichit chaque porteuse avec le résultat de la détection DVB.
 
@@ -678,9 +813,10 @@ def detect_carriers_dvb(
     - sur une porteuse 8PSK ou 16QAM, le détecteur DVB-DSNG est lancé
       (``dsngh=True``).
 
-    Les trames MPEG-TS d'une porteuse DVB-S ou DVB-DSNG sont écrites dans
-    ``ts_dir/carrier_XX/carrier_XX.ts`` (par défaut ``dvb_s_ts`` sous le
-    répertoire de run).
+    Les détections sont réparties sur ``jobs`` processus (0 = tous les cœurs,
+    1 = séquentiel).  Les trames MPEG-TS d'une porteuse DVB-S ou DVB-DSNG
+    sont écrites dans ``ts_dir/carrier_XX/carrier_XX.ts`` (par défaut
+    ``dvb_s_ts`` sous le répertoire de run).
     """
     if ts_dir is None:
         ts_dir = os.path.join(base_dir, DEFAULT_TS_DIR)
@@ -691,10 +827,6 @@ def detect_carriers_dvb(
         frames_dir = os.path.join(base_dir, DEFAULT_FRAMES_DIR)
     elif frames_dir and not os.path.isabs(frames_dir):
         frames_dir = os.path.join(base_dir, frames_dir)
-
-    detector = DVB_Detector(pfa=pfa, rm_metric_ratio=rm_metric_ratio)
-    if max_candidates is not None:
-        detector.max_candidates = int(max_candidates)
 
     carriers = data.get("carriers", [])
     enriched: List[Dict[str, Any]] = []
@@ -712,144 +844,86 @@ def detect_carriers_dvb(
     n_no_symbols = 0
     n_ts_written = 0
 
-    for idx, carrier in enumerate(carriers):
+    payloads = [
+        (
+            idx, carrier, base_dir, symbols_dir, pfa, rm_metric_ratio,
+            max_candidates, dvbs, dsngh, dvbs_min_symbols,
+        )
+        for idx, carrier in enumerate(carriers)
+    ]
+    n_cpu = os.cpu_count() or 1
+    jobs_n = int(jobs) if jobs and int(jobs) > 0 else n_cpu
+    jobs_n = max(1, min(jobs_n, len(carriers) or 1))
+    use_parallel = jobs_n > 1 and len(carriers) > 1
+    if use_parallel:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=jobs_n) as executor:
+            outcomes = list(
+                executor.map(_detect_carrier_worker, payloads)
+            )
+    else:
+        outcomes = [_detect_carrier_worker(payload) for payload in payloads]
+
+    for idx, (carrier, outcome) in enumerate(zip(carriers, outcomes)):
         cid = int(carrier.get("id", idx))
         carrier_out = dict(carrier)
-        symbols_path = _symbols_path_for_carrier(
-            carrier, base_dir, symbols_dir=symbols_dir
-        )
-        modulation = str(
-            carrier.get("measured_modulation", "")
-        ).upper().replace("-", "")
-
-        if symbols_path is None:
-            result = _empty_result("fichier de symboles introuvable")
+        result = outcome["result"]
+        symbols_path = outcome.get("symbols_path")
+        if outcome.get("no_symbols"):
             n_no_symbols += 1
-        else:
+        if outcome.get("error"):
+            errors.append({"id": cid, "error": outcome["error"]})
+        if outcome.get("dvbs_run"):
+            n_dvbs_attempts += 1
+        if outcome.get("dsngh_run"):
+            n_dsngh_attempts += 1
+
+        ts_bytes = outcome.get("ts_bytes")
+        if (
+            result.get("detected")
+            and result.get("standard") in ("DVB-S", "DVB-DSNG")
+            and ts_bytes and ts_dir
+        ):
+            ts_path = _write_ts_frames(ts_bytes, cid, ts_dir)
+            result["ts_file"] = _relpath_for_json(ts_path, base_dir)
+            result["n_ts_bytes"] = len(ts_bytes)
+            n_ts_written += 1
+
+        if symbols_path is not None:
+            result["symbols_file"] = _relpath_for_json(
+                symbols_path, base_dir
+            )
+            result["n_symbols_analyzed"] = int(
+                outcome.get("n_symbols") or 0
+            )
+
+        # Inventaire des trames DVB-S2/S2X : un fichier JSON par porteuse,
+        # écrit même si aucune trame n'a été acceptée.
+        if (
+            result.get("detected")
+            and result.get("standard") in ("DVB-S2", "DVB-S2X")
+        ):
             try:
-                symbols = read_symbols(symbols_path)
-                result = detect_one(
-                    detector, symbols, max_candidates=max_candidates
+                frames_path = _write_carrier_frames_json(
+                    result.get("frames") or [],
+                    cid,
+                    str(result.get("standard")),
+                    result.get("symbols_file"),
+                    frames_dir,
+                    base_dir,
                 )
-                result["detector"] = "DVB-S2/S2X"
-
-                # Second recours DVB-S pour les QPSK uniquement.
-                if not result.get("detected") and dvbs and modulation == "QPSK":
-                    result["dvbs_attempted"] = True
-                    if not DVBS_AVAILABLE:
-                        result["dvbs_reason"] = (
-                            "détecteur DVB-S indisponible : "
-                            f"{DVBS_IMPORT_ERROR or 'dépendances manquantes'}"
-                        )
-                    elif symbols.size < int(dvbs_min_symbols):
-                        result["dvbs_reason"] = (
-                            "flux trop court pour DVB-S "
-                            f"({symbols.size} < {int(dvbs_min_symbols)} symboles)"
-                        )
-                    else:
-                        n_dvbs_attempts += 1
-                        dvbs_result = detect_dvbs_one(symbols)
-                        ts_bytes = dvbs_result.pop("_ts_bytes", None)
-                        if dvbs_result.get("detected"):
-                            result = dvbs_result
-                            result["detector"] = (
-                                "DVB-DSNG"
-                                if result.get("standard") == "DVB-DSNG"
-                                else "DVB-S"
-                            )
-                            result["dvbs_attempted"] = True
-                            if ts_bytes and ts_dir:
-                                ts_path = _write_ts_frames(
-                                    ts_bytes, cid, ts_dir
-                                )
-                                result["ts_file"] = _relpath_for_json(
-                                    ts_path, base_dir
-                                )
-                                result["n_ts_bytes"] = len(ts_bytes)
-                                n_ts_written += 1
-                        else:
-                            result["dvbs_attempted"] = True
-                            result["dvbs_reason"] = dvbs_result.get("reason")
-
-                # Repli DVB-DSNG : 8PSK/16QAM après échec DVB-S2/S2X, et
-                # QPSK après échec du DVB-S.
-                if (
-                    not result.get("detected")
-                    and dsngh
-                    and modulation in ("QPSK", "8PSK", "16QAM")
-                ):
-                    result["dsngh_attempted"] = True
-                    if not DSNGH_AVAILABLE:
-                        result["dsngh_reason"] = (
-                            "détecteur DVB-DSNG indisponible : "
-                            f"{DSNGH_IMPORT_ERROR or 'dépendances manquantes'}"
-                        )
-                    elif symbols.size < int(dvbs_min_symbols):
-                        result["dsngh_reason"] = (
-                            "flux trop court pour DVB-DSNG "
-                            f"({symbols.size} < {int(dvbs_min_symbols)} symboles)"
-                        )
-                    else:
-                        n_dsngh_attempts += 1
-                        dsngh_result = detect_dsngh_one(
-                            symbols, modulation
-                        )
-                        ts_bytes = dsngh_result.pop("_ts_bytes", None)
-                        if dsngh_result.get("detected"):
-                            result = dsngh_result
-                            result["detector"] = "DVB-DSNG"
-                            result["dsngh_attempted"] = True
-                            if ts_bytes and ts_dir:
-                                ts_path = _write_ts_frames(
-                                    ts_bytes, cid, ts_dir
-                                )
-                                result["ts_file"] = _relpath_for_json(
-                                    ts_path, base_dir
-                                )
-                                result["n_ts_bytes"] = len(ts_bytes)
-                                n_ts_written += 1
-                        else:
-                            result["dsngh_attempted"] = True
-                            result["dsngh_reason"] = dsngh_result.get(
-                                "reason"
-                            )
-
-                result["symbols_file"] = _relpath_for_json(
-                    symbols_path, base_dir
+                result["frames_file"] = _relpath_for_json(
+                    frames_path, base_dir
                 )
-                result["n_symbols_analyzed"] = int(symbols.size)
-
-                # Inventaire des trames DVB-S2/S2X : un fichier JSON par
-                # porteuse, écrit même si aucune trame n'a été acceptée.
-                if (
-                    result.get("detected")
-                    and result.get("standard") in ("DVB-S2", "DVB-S2X")
-                ):
-                    try:
-                        frames_path = _write_carrier_frames_json(
-                            result.get("frames") or [],
-                            cid,
-                            str(result.get("standard")),
-                            result.get("symbols_file"),
-                            frames_dir,
-                            base_dir,
-                        )
-                        result["frames_file"] = _relpath_for_json(
-                            frames_path, base_dir
-                        )
-                        n_frames_files += 1
-                    except OSError as exc:
-                        # Une erreur d'écriture ne doit pas masquer la
-                        # détection DVB elle-même.
-                        result["frames_file"] = None
-                        result["frames_error"] = str(exc)
-                        errors.append({
-                            "id": cid,
-                            "error": f"inventaire des trames : {exc}",
-                        })
-            except Exception as exc:  # porteuse non bloquante
-                result = _empty_result(f"erreur de détection : {exc}")
-                errors.append({"id": cid, "error": str(exc)})
+                n_frames_files += 1
+            except OSError as exc:
+                result["frames_file"] = None
+                result["frames_error"] = str(exc)
+                errors.append({
+                    "id": cid,
+                    "error": f"inventaire des trames : {exc}",
+                })
 
         detected = bool(result.get("detected"))
         carrier_out["is_dvb"] = detected
@@ -1039,6 +1113,13 @@ def detect_carriers_dvb(
         "n_ts_written": int(n_ts_written),
         "n_no_symbols": int(n_no_symbols),
         "n_errors": len(errors),
+        "parallelization": {
+            "jobs": int(jobs_n),
+            "parallel": bool(use_parallel),
+            "backend": (
+                "ProcessPoolExecutor" if use_parallel else "sequential"
+            ),
+        },
         "errors": errors,
     }
     return enriched, metadata
@@ -1179,6 +1260,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help=("Répertoire des inventaires JSON de trames "
                               "DVB-S2/S2X, relatif au répertoire de run "
                               f"(défaut : {DEFAULT_FRAMES_DIR})"))
+    parser.add_argument("--jobs", type=int, default=0,
+                        help=("Nombre de processus de détection en parallèle "
+                              "(0 = tous les cœurs, 1 = séquentiel)"))
     parser.add_argument("--quiet", action="store_true",
                         help="Réduit les messages de progression")
     return parser
@@ -1228,6 +1312,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ts_dir=ts_dir,
             frames_dir=frames_dir,
             progress=not args.quiet,
+            jobs=args.jobs,
         )
 
         _update_carriers_json(carriers_path, data, carriers, metadata)

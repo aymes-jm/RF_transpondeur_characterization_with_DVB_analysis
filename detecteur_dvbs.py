@@ -119,8 +119,18 @@ def qpsk_standard_for_rate(code_rate: Optional[str]) -> str:
 PREFIX_PACKETS = 6
 PREFIX_SYMBOLS = PREFIX_PACKETS * RS_PACKET_SIZE * 8 + 16
 SCREEN_TOP_K = 3          # hypothèses envoyées à la chaîne complète
-SCREEN_MIN_SYNC = 3       # en dessous, on considère qu'il n'y a pas de signal
+# Un préfiltrage n'est jugé « confiant » (et ne déclenche le balayage complet
+# de sécurité) que si plusieurs sync bytes forment une chaîne consécutive.
+# Avec 6 paquets et 384 hypothèses, un seuil de 3 sync isolés produit trop de
+# faux positifs sur les signaux non DVB et déclenche un coûteux balayage
+# complet de toute la porteuse.
+SCREEN_MIN_SYNC = 4
+SCREEN_MIN_RUN = 4
 EARLY_EXIT_CHAIN = 12     # au-delà, inutile tester les autres candidats
+# Le balayage complet de sécurité est plafonné à ce nombre de symboles par
+# hypothèse ; une détection sur ce préfixe est ensuite revalidée sur la
+# totalité du flux pour restituer un TS complet.
+FULL_SCAN_MAX_SYMBOLS = 65536
 
 PHASES = (0, 90, 180, 270)
 # False : constellation directe ; True : symboles conjugués (I/Q permutés,
@@ -512,6 +522,48 @@ def find_best_offset(decoded_bytes: bytes):
     return best_start, best_consecutive, best_total
 
 
+@njit(cache=True)
+def _sync_pattern_score_numba(buf, n_packets):
+    """Version Numba de ``_sync_pattern_score`` (même règle d'égalité)."""
+    n = buf.size // RS_PACKET_SIZE
+    if n_packets < n:
+        n = n_packets
+    if n <= 0:
+        return 0, 0, 0
+
+    best_n_sync = 0
+    best_run = 0
+    best_offset = 0
+    for offset in range(RS_PACKET_SIZE):
+        n_sync = 0
+        for i in range(n):
+            value = buf[offset + i * RS_PACKET_SIZE]
+            if value == SYNC_BYTE or value == INVERTED_SYNC:
+                n_sync += 1
+
+        local_best_run = 0
+        for group in range(8):
+            run = 0
+            for i in range(n):
+                value = buf[offset + i * RS_PACKET_SIZE]
+                if (i - group) % 8 == 0:
+                    expected = INVERTED_SYNC
+                else:
+                    expected = SYNC_BYTE
+                if value == expected:
+                    run += 1
+                    if run > local_best_run:
+                        local_best_run = run
+                else:
+                    run = 0
+        if (n_sync > best_n_sync
+                or (n_sync == best_n_sync and local_best_run > best_run)):
+            best_n_sync = n_sync
+            best_run = local_best_run
+            best_offset = offset
+    return best_n_sync, best_run, best_offset
+
+
 def _sync_pattern_score(buf: bytes, n_packets: int):
     """
     Cherche le meilleur alignement des sync bytes dans un flux d'octets.
@@ -522,9 +574,14 @@ def _sync_pattern_score(buf: bytes, n_packets: int):
 
     Retourne ``(n_sync, plus_longue_chaîne, offset)``.
     """
-    n = min(len(buf) // RS_PACKET_SIZE, n_packets)
+    n = min(len(buf) // RS_PACKET_SIZE, int(n_packets))
     if n <= 0:
         return 0, 0, 0
+
+    if NUMBA_AVAILABLE:
+        arr = np.frombuffer(buf, dtype=np.uint8)
+        n_sync, run, offset = _sync_pattern_score_numba(arr, int(n_packets))
+        return int(n_sync), int(run), int(offset)
 
     best = (0, 0, 0)
     for offset in range(RS_PACKET_SIZE):
@@ -555,6 +612,73 @@ def _sync_pattern_score(buf: bytes, n_packets: int):
     return best
 
 
+@njit(cache=True)
+def _best_output_alignment_numba(v_bits, n_packets):
+    """Version Numba de ``_best_output_alignment`` (sans packbits complet)."""
+    n_bits = v_bits.size
+    best_n_sync = 0
+    best_run = 0
+    best_shift = 0
+    best_offset = 0
+
+    for out_shift in range(8):
+        if n_bits <= out_shift:
+            continue
+        n_bytes = (n_bits - out_shift) // 8
+        n = n_bytes // RS_PACKET_SIZE
+        if n_packets < n:
+            n = n_packets
+        if n <= 0:
+            continue
+        values = np.empty(n, dtype=np.uint8)
+        shift_best_n_sync = 0
+        shift_best_run = 0
+        shift_best_offset = 0
+        for offset in range(RS_PACKET_SIZE):
+            for i in range(n):
+                pos = out_shift + (offset + i * RS_PACKET_SIZE) * 8
+                value = 0
+                for j in range(8):
+                    if v_bits[pos + j] != 0:
+                        value |= 1 << (7 - j)
+                values[i] = value
+
+            n_sync = 0
+            for i in range(n):
+                value = values[i]
+                if value == SYNC_BYTE or value == INVERTED_SYNC:
+                    n_sync += 1
+
+            local_best_run = 0
+            for group in range(8):
+                run = 0
+                for i in range(n):
+                    if (i - group) % 8 == 0:
+                        expected = INVERTED_SYNC
+                    else:
+                        expected = SYNC_BYTE
+                    if values[i] == expected:
+                        run += 1
+                        if run > local_best_run:
+                            local_best_run = run
+                    else:
+                        run = 0
+            if (n_sync > shift_best_n_sync
+                    or (n_sync == shift_best_n_sync
+                        and local_best_run > shift_best_run)):
+                shift_best_n_sync = n_sync
+                shift_best_run = local_best_run
+                shift_best_offset = offset
+        if (shift_best_n_sync > best_n_sync
+                or (shift_best_n_sync == best_n_sync
+                    and shift_best_run > best_run)):
+            best_n_sync = shift_best_n_sync
+            best_run = shift_best_run
+            best_shift = out_shift
+            best_offset = shift_best_offset
+    return best_n_sync, best_run, best_shift, best_offset
+
+
 def _best_output_alignment(v_bits, n_packets: int = 20):
     """
     Cherche l'alignement des bits Viterbi et l'offset des sync bytes.
@@ -566,6 +690,13 @@ def _best_output_alignment(v_bits, n_packets: int = 20):
     Retourne ``(n_sync, plus_longue_chaîne, décalage_bits, offset_octets)``.
     """
     v_bits = np.asarray(v_bits)
+    if NUMBA_AVAILABLE:
+        arr = np.ascontiguousarray(v_bits, dtype=np.uint8).ravel()
+        n_sync, run, out_shift, offset = _best_output_alignment_numba(
+            arr, int(n_packets)
+        )
+        return int(n_sync), int(run), int(out_shift), int(offset)
+
     best = (0, 0, 0, 0)
     for out_shift in range(8):
         bits = v_bits[out_shift:]
@@ -667,18 +798,24 @@ def decode_chain(symbols, phase_deg, bit_shift, code_rate,
     return rs_out, start, chain, total
 
 
-def _scan_candidates(symbols, candidates, verbose=False):
+def _scan_candidates(symbols, candidates, verbose=False, max_symbols=None):
     """Décode une liste d'hypothèses et garde la meilleure."""
     best = {"score": 0, "phase": None, "bit_shift": None,
             "code_rate": None, "start": None, "total_sync": 0,
             "iq_inverted": False, "decoded": None}
+
+    scan_symbols = symbols
+    capped = False
+    if max_symbols is not None and len(symbols) > int(max_symbols):
+        scan_symbols = symbols[:int(max_symbols)]
+        capped = True
 
     total = len(candidates)
     for count, (
         phase_deg, bit_shift, code_rate, iq_inverted
     ) in enumerate(candidates, 1):
         rs_out, start, chain, total_sync = decode_chain(
-            symbols, phase_deg, bit_shift, code_rate,
+            scan_symbols, phase_deg, bit_shift, code_rate,
             iq_inverted=iq_inverted,
         )
         if rs_out is None:
@@ -701,6 +838,20 @@ def _scan_candidates(symbols, candidates, verbose=False):
                       f"start={start}, chain={chain}")
         if chain >= EARLY_EXIT_CHAIN:
             break
+
+    # Le balayage de sécurité peut être plafonné : si une hypothèse a été
+    # trouvée sur le préfixe, on la rejoue sur tout le flux pour extraire la
+    # totalité des paquets TS.
+    if capped and best["decoded"] is not None:
+        rs_out, start, chain, total_sync = decode_chain(
+            symbols, best["phase"], best["bit_shift"],
+            best["code_rate"], iq_inverted=best["iq_inverted"],
+        )
+        if rs_out is not None:
+            best.update({
+                "score": chain, "start": start, "total_sync": total_sync,
+                "decoded": rs_out,
+            })
     return best
 
 
@@ -710,7 +861,11 @@ def _detect_best(symbols, verbose=True, screening=True):
         print(f"  {len(symbols)} symboles IQ")
 
     scores = prefix_sync_scores(symbols) if screening else []
-    confident = bool(scores) and scores[0][0] >= SCREEN_MIN_SYNC
+    confident = (
+        bool(scores)
+        and scores[0][0] >= SCREEN_MIN_SYNC
+        and scores[0][1] >= SCREEN_MIN_RUN
+    )
 
     if screening and scores:
         if verbose:
@@ -725,15 +880,22 @@ def _detect_best(symbols, verbose=True, screening=True):
                       in scores[:SCREEN_TOP_K]]
         best = _scan_candidates(symbols, candidates, verbose)
 
-        # Préfiltrage confiant mais échec : balayage complet de sécurité.
+        # Préfiltrage confiant mais échec : balayage complet de sécurité,
+        # plafonné en nombre de symboles pour éviter les coûts démesurés.
         if confident and best["score"] < MIN_CONSECUTIVE:
             if verbose:
                 print("  Préfiltrage non concluant, balayage complet...")
-            best = _scan_candidates(symbols, ALL_HYPOTHESES, verbose)
+            best = _scan_candidates(
+                symbols, ALL_HYPOTHESES, verbose,
+                max_symbols=FULL_SCAN_MAX_SYMBOLS,
+            )
     else:
         if verbose and screening:
             print("  Signal trop court pour le préfiltrage : balayage complet")
-        best = _scan_candidates(symbols, ALL_HYPOTHESES, verbose)
+        best = _scan_candidates(
+            symbols, ALL_HYPOTHESES, verbose,
+            max_symbols=FULL_SCAN_MAX_SYMBOLS,
+        )
 
     return best
 

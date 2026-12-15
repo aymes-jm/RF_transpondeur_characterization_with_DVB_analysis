@@ -38,6 +38,10 @@ import detecteur_dvbs as dvbs
 # ---------------------------------------------------------------------------
 
 SCREEN_SYMBOLS = 32768
+# Préfiltrage en deux temps : un premier passage très court classe toutes les
+# hypothèses, puis seules les meilleures sont re-notées sur SCREEN_SYMBOLS.
+SCREEN_SHORT_SYMBOLS = 4096
+SCREEN_SHORT_TOP_K = 64
 SCREEN_SYNC_PACKETS = 20
 MIN_RS_PACKETS = 2
 MAX_FULL_CANDIDATES = 16
@@ -415,14 +419,22 @@ def _decode_candidate(
     if mode.coded_bits_per_symbol == 2:
         if c2 is None:
             return b""
-        coded = np.empty(2 * take, dtype=np.float32)
-        coded[0::2] = c1
-        coded[1::2] = c2
+        if soft:
+            coded = np.empty(2 * take, dtype=np.float32)
+            coded[0::2] = c1
+            coded[1::2] = c2
+        else:
+            coded = np.empty(2 * take, dtype=np.uint8)
+            coded[0::2] = (c1 < 0.0).astype(np.uint8)
+            coded[1::2] = (c2 < 0.0).astype(np.uint8)
     else:
-        coded = c1
+        coded = c1 if soft else (c1 < 0.0).astype(np.uint8)
 
     depunctured, mask = dvbs._depuncture(coded, mode.inner_rate)
-    v_bits = dvbs.viterbi_soft(depunctured, mask)
+    if soft:
+        v_bits = dvbs.viterbi_soft(depunctured, mask)
+    else:
+        v_bits = dvbs.viterbi_erasure(depunctured, mask)
     e_total = n_groups * mode.e_bits_per_group
     if v_bits.size < e_total:
         return b""
@@ -589,26 +601,62 @@ def detect_symbols(
     if symbols.size < 4096:
         return DSNGHResult(False)
 
-    prefix_len = min(int(symbols.size), SCREEN_SYMBOLS) if screening else int(symbols.size)
-    prefix = symbols[:prefix_len]
-    candidates: List[Tuple[int, int, _Mode, bool, float, int]] = []
-
-    for mode in modes:
-        for inverted, rotation, offset in _candidate_hypotheses(mode):
+    def _collect_candidates(
+        prefix: np.ndarray,
+        hypotheses: List[Tuple[_Mode, bool, float, int]],
+        report_verbose: bool,
+    ) -> List[Tuple[int, int, _Mode, bool, float, int]]:
+        found: List[Tuple[int, int, _Mode, bool, float, int]] = []
+        for mode, inverted, rotation, offset in hypotheses:
             run, n_sync = _screen(
                 prefix, mode, inverted, rotation, offset
             )
             if run > 0 or n_sync >= 2:
-                candidates.append(
+                found.append(
                     (run, n_sync, mode, inverted, rotation, offset)
                 )
-                if verbose and (run >= 10 or n_sync >= 15):
+                if report_verbose and (run >= 10 or n_sync >= 15):
                     print(
                         f"  [DSNGH] {mode.modulation} {mode.code_rate} "
                         f"inv={inverted} rot={rotation:g}° "
                         f"offset={offset} : préfiltrage "
                         f"run={run}, sync={n_sync}"
                     )
+        return found
+
+    all_hypotheses = [
+        (mode, inverted, rotation, offset)
+        for mode in modes
+        for inverted, rotation, offset in _candidate_hypotheses(mode)
+    ]
+
+    if screening:
+        short_len = min(int(symbols.size), SCREEN_SHORT_SYMBOLS)
+        short_prefix = symbols[:short_len]
+        short_candidates = _collect_candidates(
+            short_prefix, all_hypotheses, verbose
+        )
+        short_candidates.sort(
+            key=lambda item: (item[0], item[1]), reverse=True
+        )
+        if not short_candidates:
+            return DSNGHResult(False)
+        if short_len < int(symbols.size):
+            full_len = min(int(symbols.size), SCREEN_SYMBOLS)
+            full_prefix = symbols[:full_len]
+            top_hypotheses = [
+                (mode, inverted, rotation, offset)
+                for _run, _n_sync, mode, inverted, rotation, offset
+                in short_candidates[:SCREEN_SHORT_TOP_K]
+            ]
+            candidates = _collect_candidates(
+                full_prefix, top_hypotheses, verbose
+            )
+        else:
+            candidates = short_candidates
+    else:
+        prefix = symbols
+        candidates = _collect_candidates(prefix, all_hypotheses, verbose)
 
     candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
     if not candidates:

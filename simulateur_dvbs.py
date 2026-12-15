@@ -30,13 +30,15 @@ INTERLEAVER_M = 17
 DEINT_DELAY = INTERLEAVER_DEPTH * (INTERLEAVER_DEPTH - 1) * INTERLEAVER_M
 PRBS_INIT = 0b100101010000000
 
-# Rendements du code convolutif poinçonné DVB-S (EN 300 421).
+# Rendements du code convolutif poinçonné DVB-S (EN 300 421), complétés par
+# le 6/7 DVB-S/DSNG (X=100101, Y=111010 ; ITU-R BO.1516 tableau 7b).
 # Chaque motif donne les bits X et Y conservés par période.
 PUNCTURE_PATTERNS = {
     "1/2": ([1], [1]),
     "2/3": ([1, 0], [1, 1]),
     "3/4": ([1, 0, 1], [1, 1, 0]),
     "5/6": ([1, 0, 1, 0, 1], [1, 1, 0, 1, 0]),
+    "6/7": ([1, 0, 0, 1, 0, 1], [1, 1, 1, 0, 1, 0]),
     "7/8": ([1, 0, 0, 0, 1, 0, 1], [1, 1, 1, 1, 0, 1, 0]),
 }
 CODE_RATES = tuple(PUNCTURE_PATTERNS)
@@ -212,7 +214,7 @@ def build_dvbs_symbols(ts_bytes, bit_shift, code_rate="1/2",
     Le décalage `bit_shift` (0..7) est appliqué APRÈS le codage convolutif et
     le poinçonnage : il modélise un flux codé reçu sans alignement connu, ce
     que le récepteur doit retrouver par recherche. `code_rate` sélectionne le
-    rendement DVB-S (1/2, 2/3, 3/4, 5/6 ou 7/8).
+    rendement DVB-S (1/2, 2/3, 3/4, 5/6, 6/7 ou 7/8).
 
     `prime_bytes` jette les premiers octets du flux entrelacé avant le codage
     convolutif.  L'entrelaceur DVB-S démarre avec des FIFO vides : sans cela,

@@ -24,7 +24,7 @@ porteuse est enrichie avec :
   * ``dvb_standard`` : ``"DVB-S"``, ``"DVB-S2"`` ou ``"DVB-S2X"`` ;
   * ``dvb_modcod``   : MODCOD DVB-S2/S2X (ex. ``"QPSK 11/20"``) ou
                        ``"QPSK <rendement>"`` pour DVB-S ;
-  * ``dvb_code_rate``: rendement DVB-S (1/2 à 7/8) ;
+  * ``dvb_code_rate``: rendement DVB-S (1/2, 2/3, 3/4, 5/6, 6/7 ou 7/8) ;
   * ``dvb_pilots``   : présence de pilotes (DVB-S2/S2X, ``None`` en DVB-S) ;
   * ``dvb_majority_*`` : caractéristiques du PLS majoritaire (MODCOD, type
                        de trame, FECFRAME, pilotes) ;

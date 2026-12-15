@@ -159,7 +159,7 @@ QPSK_PROBABILITIES = {
     "dvbs2": 0.25,
     "plain": 0.25,
 }
-DVBS_CODE_RATES = ("1/2", "2/3", "3/4", "5/6", "7/8")
+DVBS_CODE_RATES = ("1/2", "2/3", "3/4", "5/6", "6/7", "7/8")
 
 _DVBS_SIM_AVAILABLE: Optional[bool] = None
 

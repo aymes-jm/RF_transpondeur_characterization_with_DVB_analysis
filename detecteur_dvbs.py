@@ -24,9 +24,11 @@ Stratégie rapide :
     3. repli automatique sur le balayage complet si le préfiltrage est
        ambigu (signal trop court ou SNR très dégradé).
 
-Rendements DVB-S : 1/2, 2/3, 3/4, 5/6 et 7/8. Le flux reçu est dépoinçonné
-avant le Viterbi ; les positions supprimées à l'émission sont marquées comme
-effacements (le Viterbi les ignore).
+Rendements DVB-S : 1/2, 2/3, 3/4, 5/6, 6/7 et 7/8. Le 6/7 est l'extension
+DVB-S/DSNG définie par le motif de poinçonnage X=100101, Y=111010
+(ITU-R BO.1516, tableau 7b). Le flux reçu est dépoinçonné avant le Viterbi ;
+les positions supprimées à l'émission sont marquées comme effacements (le
+Viterbi les ignore).
 
 Viterbi : implémentation Numba à décision souple (soft decision) qui calcule
 les métriques de branche à la volée (pas de tableau (n_symbols, 64, 2, 2)).
@@ -80,12 +82,14 @@ DEINT_DELAY = INTERLEAVER_DEPTH * (INTERLEAVER_DEPTH - 1) * INTERLEAVER_M
 PRBS_INIT = 0b100101010000000
 MIN_CONSECUTIVE = 5
 
-# Rendements du code convolutif poinçonné DVB-S (EN 300 421).
+# Rendements du code convolutif poinçonné DVB-S (EN 300 421), complétés par
+# le 6/7 DVB-S/DSNG (X=100101, Y=111010 ; ITU-R BO.1516 tableau 7b).
 PUNCTURE_PATTERNS = {
     "1/2": ([1], [1]),
     "2/3": ([1, 0], [1, 1]),
     "3/4": ([1, 0, 1], [1, 1, 0]),
     "5/6": ([1, 0, 1, 0, 1], [1, 1, 0, 1, 0]),
+    "6/7": ([1, 0, 0, 1, 0, 1], [1, 1, 1, 0, 1, 0]),
     "7/8": ([1, 0, 0, 0, 1, 0, 1], [1, 1, 1, 1, 0, 1, 0]),
 }
 CODE_RATES = tuple(PUNCTURE_PATTERNS)
@@ -118,7 +122,8 @@ class DetectionResult(NamedTuple):
 
     Champs principaux :
         is_dvbs   : True si un flux MPEG-TS DVB-S a été détecté ;
-        code_rate : rendement de codage détecté ("1/2" ... "7/8") ou None ;
+        code_rate : rendement de codage détecté ("1/2", "2/3", "3/4", "5/6",
+                    "6/7" ou "7/8") ou None ;
         ts_bytes  : trames MPEG-TS décodées (octets, paquets de 188) ou None.
 
     Champs de diagnostic (facultatifs) :

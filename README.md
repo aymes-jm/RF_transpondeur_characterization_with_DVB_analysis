@@ -364,7 +364,7 @@ mesurée est **QPSK**, `dvb_detect.py` lance le détecteur DVB-S du projet
    188 octets, puis désembrouillage.
 
 DVB-S n'ayant ni MODCOD ni pilotes, le résultat renseigne
-`dvb_standard="DVB-S"`, `dvb_code_rate` (1/2 à 7/8) et
+`dvb_standard="DVB-S"`, `dvb_code_rate` (1/2, 2/3, 3/4, 5/6, 6/7 ou 7/8) et
 `dvb_modcod="QPSK <rendement>"` à titre de libellé. L'orientation retenue
 est publiée dans `dvb_iq_inverted` (et `dvb.iq_inverted`) : `true` pour des
 symboles conjugués, `false` pour l'orientation directe. Le second recours
@@ -509,8 +509,9 @@ même pour les modulations d'ordre élevé.
 
 Pour les porteuses **QPSK**, la répartition est fixée à 1/2 DVB-S,
 1/4 DVB-S2/S2X, 1/4 QPSK non structuré. Les porteuses DVB-S utilisent un
-rendement de codage tiré parmi 1/2, 2/3, 3/4, 5/6 et 7/8 et un décalage de
-bits aléatoire. Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20,
+rendement de codage tiré parmi 1/2, 2/3, 3/4, 5/6, 6/7 et 7/8 et un décalage
+de bits aléatoire. Le 6/7 est l'extension DVB-S/DSNG (motif de poinçonnage
+X=100101, Y=111010). Les porteuses DVB-S2/S2X utilisent un roll-off de 0,20,
 0,25 ou 0,35 (maximum de la norme) et un MODCOD dont la modulation est
 démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK). Les porteuses
 génériques couvrent un roll-off de **0,05 à 0,40 par pas de 0,05** ; la
@@ -535,7 +536,7 @@ pour vider les FIFO) est également exclue de la fenêtre livrée : le
 simulateur génère assez de symboles utiles **en plus** de cette queue, puis
 ne prélève que les `n_symbols` premiers. Sans cela, une durée courte
 (0,1 s) pouvait inclure une partie des zéros de flush et produire une raie
-au centre de la porteuse DVB-S, en particulier au rendement 7/8.
+au centre de la porteuse DVB-S, en particulier aux rendements 6/7 et 7/8.
 
 La représentativité DVB-S2/S2X du simulateur est volontairement limitée au
 **SOF, au PLS, à la modulation de payload et à la longueur de trame**. En

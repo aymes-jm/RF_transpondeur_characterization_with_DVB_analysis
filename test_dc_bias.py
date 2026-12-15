@@ -84,7 +84,7 @@ def _check_dvbs_rates(
 ) -> bool:
     print(f"\n=== {title} ===")
     ok = True
-    for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
+    for rate in ("1/2", "2/3", "3/4", "5/6", "6/7", "7/8"):
         means = []
         lines = []
         for seed in (0, 1):
@@ -207,7 +207,7 @@ def check_dvbs_detection_with_offset() -> bool:
     """Le détecteur doit retrouver un DVB-S commençant sur un symbole quelconque."""
     print("\n=== DVB-S : détection avec décalage de symboles ===")
     ok = True
-    for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
+    for rate in ("1/2", "2/3", "3/4", "5/6", "6/7", "7/8"):
         spec = {
             "code_rate": rate,
             "bit_shift": 1,
@@ -245,7 +245,7 @@ def check_dvbs_detection_iq_inverted() -> bool:
     print("\n=== DVB-S : orientation I/Q inversée (symboles conjugués) ===")
     ok = True
     inverted_12 = None
-    for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
+    for rate in ("1/2", "2/3", "3/4", "5/6", "6/7", "7/8"):
         spec = {
             "code_rate": rate,
             "bit_shift": 3,

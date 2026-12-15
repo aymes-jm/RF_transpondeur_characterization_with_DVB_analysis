@@ -18,7 +18,8 @@ Objectifs
    la modulation de payload et à la longueur de trame.
 3. Vérifier que le prélèvement SRRC intervient après stimulation du FIR.
 4. Vérifier que le détecteur DVB-S reste capable de retrouver l'alignement
-   bits/octets lorsque le flux démodulé commence sur un symbole arbitraire.
+   bits/octets lorsque le flux démodulé commence sur un symbole arbitraire,
+   y compris lorsque l'orientation I/Q est inversée (symboles conjugués).
 
 Exécution :
     python3 test_dc_bias.py
@@ -234,6 +235,72 @@ def check_dvbs_detection_with_offset() -> bool:
     return ok
 
 
+def check_dvbs_detection_iq_inverted() -> bool:
+    """Le détecteur doit reconnaître un DVB-S dont l'orientation I/Q est inversée.
+
+    C'est le cas d'un signal réel dont le spectre est inversé ou dont le
+    modem utilise la convention I/Q opposée : les symboles reçus sont les
+    conjugués de ceux du simulateur.
+    """
+    print("\n=== DVB-S : orientation I/Q inversée (symboles conjugués) ===")
+    ok = True
+    inverted_12 = None
+    for rate in ("1/2", "2/3", "3/4", "5/6", "7/8"):
+        spec = {
+            "code_rate": rate,
+            "bit_shift": 3,
+            "phase_deg": 0.0,
+        }
+        base = T.build_dvbs_symbol_sequence(
+            np.random.default_rng(21), 150_000, spec
+        )
+        inverted = np.conj(base)
+        result = D.detect_symbols(
+            inverted, verbose=False, screening=True
+        )
+        state = (
+            "OK"
+            if (
+                result.is_dvbs
+                and result.code_rate == rate
+                and result.iq_inverted is True
+            )
+            else "ÉCHEC"
+        )
+        if state != "OK":
+            ok = False
+        print(
+            f"  {state:5s} rendement {rate:4s} : "
+            f"détecté={result.code_rate}, "
+            f"iq_inverted={result.iq_inverted}, score={result.score}"
+        )
+        if rate == "1/2":
+            inverted_12 = inverted
+
+    # Vérifie la propagation des champs dans l'adaptateur de la chaîne.
+    if inverted_12 is not None:
+        import dvb_detect
+
+        chain = dvb_detect.detect_dvbs_one(inverted_12)
+        chain_ok = (
+            chain.get("detected") is True
+            and chain.get("standard") == "DVB-S"
+            and chain.get("modcod") == "QPSK 1/2"
+            and chain.get("iq_inverted") is True
+            and int(chain.get("n_ts_packets", 0)) > 0
+        )
+        if not chain_ok:
+            ok = False
+        print(
+            f"  {'OK' if chain_ok else 'ÉCHEC':5s} chaîne dvb_detect : "
+            f"standard={chain.get('standard')}, "
+            f"modcod={chain.get('modcod')}, "
+            f"iq_inverted={chain.get('iq_inverted')}, "
+            f"TS={chain.get('n_ts_packets')} paquets"
+        )
+    return ok
+
+
 def main() -> int:
     checks = [
         check_dvbs_dc(),
@@ -241,6 +308,7 @@ def main() -> int:
         check_dvb2_dc(),
         check_srrc_window(),
         check_dvbs_detection_with_offset(),
+        check_dvbs_detection_iq_inverted(),
     ]
     print()
     if all(checks):

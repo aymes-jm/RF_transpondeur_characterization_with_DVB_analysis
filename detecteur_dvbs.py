@@ -7,9 +7,14 @@ Hypothèses d'entrée :
       décision (filtrage SRRC et synchronisation de rythme déjà réalisés) ;
     - pas de rotation de porteuse résiduelle au-delà d'un multiple de 90°.
 
+L'orientation I/Q peut être directe ou inversée (permutation I/Q, inversion
+de spectre ou convention opposée du modem) : les deux orientations sont
+testées, en plus des 4 rotations de phase.
+
 Stratégie rapide :
-    1. préfiltrage : les 4 phases x 8 décalages x 5 rendements de codage sont
-       notés sur un court préfixe (Viterbi seul). Les sync bytes sont en effet
+    1. préfiltrage : les 2 orientations I/Q x 4 phases x 8 décalages x
+       5 rendements de codage sont notés sur un court préfixe (Viterbi
+       seul). Les sync bytes sont en effet
        visibles tous les 204 octets dès la sortie du Viterbi : la branche 0 de
        l'entrelaceur a un délai nul et la parité RS est ajoutée après le
        message, donc le premier octet de chaque paquet RS est le sync
@@ -94,8 +99,17 @@ SCREEN_MIN_SYNC = 3       # en dessous, on considère qu'il n'y a pas de signal
 EARLY_EXIT_CHAIN = 12     # au-delà, inutile tester les autres candidats
 
 PHASES = (0, 90, 180, 270)
-ALL_HYPOTHESES = [(phase, shift, rate) for phase in PHASES
-                  for shift in range(8) for rate in CODE_RATES]
+# False : constellation directe ; True : symboles conjugués (I/Q permutés,
+# ce qui couvre aussi une inversion de spectre ou une convention de mapping
+# opposée entre le modem et le démodulateur).
+ORIENTATIONS = (False, True)
+ALL_HYPOTHESES = [
+    (phase, shift, rate, iq_inverted)
+    for iq_inverted in ORIENTATIONS
+    for phase in PHASES
+    for shift in range(8)
+    for rate in CODE_RATES
+]
 
 
 class DetectionResult(NamedTuple):
@@ -108,7 +122,7 @@ class DetectionResult(NamedTuple):
         ts_bytes  : trames MPEG-TS décodées (octets, paquets de 188) ou None.
 
     Champs de diagnostic (facultatifs) :
-        phase, bit_shift, score, start, total_sync.
+        phase, bit_shift, score, start, total_sync, iq_inverted.
     """
     is_dvbs: bool
     code_rate: Optional[str]
@@ -118,6 +132,7 @@ class DetectionResult(NamedTuple):
     score: int = 0
     start: Optional[int] = None
     total_sync: int = 0
+    iq_inverted: Optional[bool] = None
 
 trellis = Trellis(constraint_length=7, generators=(0o171, 0o133))
 rs_codec = RSCodec(16, nsize=204, fcr=0, prim=0x11d, generator=2, c_exp=8)
@@ -283,8 +298,14 @@ def read_iq(filename):
     return raw[0::2] + 1j * raw[1::2]
 
 
-def qpsk_demodulate(symbols, phase_deg):
-    """Démodulation QPSK avec rotation inverse de phase_deg."""
+def qpsk_demodulate(symbols, phase_deg, iq_inverted=False):
+    """Démodulation QPSK avec rotation inverse de phase_deg.
+
+    ``iq_inverted`` conjugue les symboles avant rotation : cela permute I/Q
+    et couvre une inversion de spectre ou une convention de mapping opposée.
+    """
+    if iq_inverted:
+        symbols = np.conj(symbols)
     theta = np.deg2rad(-phase_deg)
     symbols_rot = symbols * np.exp(1j * theta)
     r = symbols_rot.real
@@ -297,15 +318,18 @@ def qpsk_demodulate(symbols, phase_deg):
     return bits
 
 
-def qpsk_soft_demodulate(symbols, phase_deg):
+def qpsk_soft_demodulate(symbols, phase_deg, iq_inverted=False):
     """
     Démodulation QPSK souple.
 
     Retourne une valeur souple par bit, dans le même ordre que
     `qpsk_demodulate` : Q pour le premier bit de la paire (bit 0), I pour le
     second (bit 1). Le signe porte la décision dure (positif -> 0, négatif ->
-    1) et l'amplitude la confiance.
+    1) et l'amplitude la confiance.  ``iq_inverted`` conjugue les symboles
+    avant rotation (permutation I/Q / inversion de spectre).
     """
+    if iq_inverted:
+        symbols = np.conj(symbols)
     theta = np.deg2rad(-phase_deg)
     symbols_rot = symbols * np.exp(1j * theta)
     soft = np.empty(2 * len(symbols_rot), dtype=np.float32)
@@ -532,11 +556,11 @@ def _best_output_alignment(v_bits, n_packets: int = 20):
 
 def prefix_sync_scores(symbols):
     """
-    Préfiltrage : note les 160 hypothèses sur un court préfixe.
+    Préfiltrage : note les 320 hypothèses sur un court préfixe.
 
-    Hypothèses = 4 phases x 8 décalages de bits x 5 rendements de codage.
-    Retourne une liste triée décroissante de
-    `(n_sync, chaîne, phase, décalage, rendement)`.
+    Hypothèses = 2 orientations I/Q x 4 phases x 8 décalages de bits x
+    5 rendements de codage.  Retourne une liste triée décroissante de
+    `(n_sync, chaîne, phase, décalage, rendement, iq_inverted)`.
 
     On ne désentrelace pas et on ne décode pas RS : le premier octet de
     chaque paquet RS est directement lisible dans la sortie du Viterbi.
@@ -548,38 +572,45 @@ def prefix_sync_scores(symbols):
     prefix = symbols[:n_symbols]
 
     scores = []
-    for phase_deg in PHASES:
-        soft_full = qpsk_soft_demodulate(prefix, phase_deg)
-        for bit_shift in range(8):
-            shifted = soft_full[bit_shift:]
-            for code_rate in CODE_RATES:
-                soft, mask = _depuncture(shifted, code_rate)
-                n_bytes = len(soft) // 8
-                if n_bytes < 2 * RS_PACKET_SIZE:
-                    continue
-                v_bits = viterbi_soft(
-                    soft[:n_bytes * 8], mask[:n_bytes * 8]
-                )
-                n_sync, run, _out_shift, _offset = _best_output_alignment(
-                    v_bits, PREFIX_PACKETS
-                )
-                scores.append(
-                    (n_sync, run, phase_deg, bit_shift, code_rate)
-                )
+    for iq_inverted in ORIENTATIONS:
+        for phase_deg in PHASES:
+            soft_full = qpsk_soft_demodulate(
+                prefix, phase_deg, iq_inverted=iq_inverted
+            )
+            for bit_shift in range(8):
+                shifted = soft_full[bit_shift:]
+                for code_rate in CODE_RATES:
+                    soft, mask = _depuncture(shifted, code_rate)
+                    n_bytes = len(soft) // 8
+                    if n_bytes < 2 * RS_PACKET_SIZE:
+                        continue
+                    v_bits = viterbi_soft(
+                        soft[:n_bytes * 8], mask[:n_bytes * 8]
+                    )
+                    n_sync, run, _out_shift, _offset = _best_output_alignment(
+                        v_bits, PREFIX_PACKETS
+                    )
+                    scores.append(
+                        (n_sync, run, phase_deg, bit_shift, code_rate,
+                         iq_inverted)
+                    )
 
     scores.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return scores
 
 
-def decode_chain(symbols, phase_deg, bit_shift, code_rate):
+def decode_chain(symbols, phase_deg, bit_shift, code_rate,
+                 iq_inverted=False):
     """
     Chaîne de décodage complète pour une hypothèse
-    (phase, décalage de bits, rendement de codage).
+    (phase, décalage de bits, rendement de codage, orientation I/Q).
 
     La démodulation produit des valeurs souples ; le Viterbi en tire une
     décision dure, puis la chaîne désentrelace et décode RS.
     """
-    soft_full = qpsk_soft_demodulate(symbols, phase_deg)
+    soft_full = qpsk_soft_demodulate(
+        symbols, phase_deg, iq_inverted=iq_inverted
+    )
     shifted = soft_full[bit_shift:]
     soft, mask = _depuncture(shifted, code_rate)
     num_bytes = len(soft) // 8
@@ -615,12 +646,15 @@ def _scan_candidates(symbols, candidates, verbose=False):
     """Décode une liste d'hypothèses et garde la meilleure."""
     best = {"score": 0, "phase": None, "bit_shift": None,
             "code_rate": None, "start": None, "total_sync": 0,
-            "decoded": None}
+            "iq_inverted": False, "decoded": None}
 
     total = len(candidates)
-    for count, (phase_deg, bit_shift, code_rate) in enumerate(candidates, 1):
+    for count, (
+        phase_deg, bit_shift, code_rate, iq_inverted
+    ) in enumerate(candidates, 1):
         rs_out, start, chain, total_sync = decode_chain(
-            symbols, phase_deg, bit_shift, code_rate
+            symbols, phase_deg, bit_shift, code_rate,
+            iq_inverted=iq_inverted,
         )
         if rs_out is None:
             continue
@@ -631,12 +665,15 @@ def _scan_candidates(symbols, candidates, verbose=False):
                 "score": chain, "phase": phase_deg,
                 "bit_shift": bit_shift, "code_rate": code_rate,
                 "start": start, "total_sync": total_sync,
+                "iq_inverted": bool(iq_inverted),
                 "decoded": rs_out
             })
             if verbose:
                 print(f"  [{count}/{total}] nouveau meilleur : "
                       f"phase={phase_deg}°, bit_shift={bit_shift}, "
-                      f"rendement={code_rate}, start={start}, chain={chain}")
+                      f"rendement={code_rate}, "
+                      f"iq_inverted={iq_inverted}, "
+                      f"start={start}, chain={chain}")
         if chain >= EARLY_EXIT_CHAIN:
             break
     return best
@@ -652,13 +689,14 @@ def _detect_best(symbols, verbose=True, screening=True):
 
     if screening and scores:
         if verbose:
-            top = [(phase, shift, rate, n_sync)
-                   for n_sync, _run, phase, shift, rate in scores[:3]]
+            top = [(phase, shift, rate, iq_inverted, n_sync)
+                   for n_sync, _run, phase, shift, rate, iq_inverted
+                   in scores[:3]]
             print(f"  Préfiltrage : {len(scores)} hypothèses, top="
                   f"{top} (confiance={'oui' if confident else 'non'})")
 
-        candidates = [(phase, shift, rate)
-                      for _n, _r, phase, shift, rate
+        candidates = [(phase, shift, rate, iq_inverted)
+                      for _n, _r, phase, shift, rate, iq_inverted
                       in scores[:SCREEN_TOP_K]]
         best = _scan_candidates(symbols, candidates, verbose)
 
@@ -684,8 +722,8 @@ def detect_symbols(symbols, verbose=True, screening=True) -> DetectionResult:
         - `code_rate` : rendement de codage détecté (None si non DVB-S) ;
         - `ts_bytes`  : trames MPEG-TS décodées en octets (None si non DVB-S).
 
-    Les champs `phase`, `bit_shift`, `score`, `start` et `total_sync` restent
-    disponibles à titre de diagnostic.
+    Les champs `phase`, `bit_shift`, `score`, `start`, `total_sync` et
+    `iq_inverted` restent disponibles à titre de diagnostic.
     """
     best = _detect_best(symbols, verbose=verbose, screening=screening)
     ts = None
@@ -702,6 +740,7 @@ def detect_symbols(symbols, verbose=True, screening=True) -> DetectionResult:
         score=best["score"],
         start=best["start"],
         total_sync=best["total_sync"],
+        iq_inverted=best.get("iq_inverted"),
     )
 
 
@@ -757,6 +796,8 @@ if __name__ == "__main__":
         print(f">>> Flux MPEG-TS DÉTECTÉ <<<")
         print(f"  Phase : {result.phase}°")
         print(f"  Décalage de bits : {result.bit_shift}")
+        print(f"  Orientation I/Q : "
+              f"{'inversée (conjuguée)' if result.iq_inverted else 'directe'}")
         print(f"  Position du premier paquet : {result.start} "
               f"(offset modulo 188 : {result.start % TS_PACKET_SIZE})")
         print(f"  Chaîne de synchronisation : {result.score} paquets consécutifs")

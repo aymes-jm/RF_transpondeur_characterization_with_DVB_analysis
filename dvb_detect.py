@@ -534,6 +534,9 @@ def detect_dvbs_one(symbols: np.ndarray) -> Dict[str, Any]:
         "bit_shift": (
             int(dvbs.bit_shift) if dvbs.bit_shift is not None else None
         ),
+        "iq_inverted": (
+            bool(dvbs.iq_inverted) if detected else None
+        ),
         "total_sync": int(dvbs.total_sync),
         "n_ts_packets": int(n_ts_packets),
         # Octets bruts conservés pour l'écriture disque, retirés avant JSON.
@@ -732,6 +735,9 @@ def detect_carriers_dvb(
         )
         carrier_out["dvb_code_rate"] = (
             result.get("code_rate") if detected else None
+        )
+        carrier_out["dvb_iq_inverted"] = (
+            result.get("iq_inverted") if detected else None
         )
         carrier_out["dvb_pilots"] = result["pilots"] if detected else None
         carrier_out["dvb_fec_type"] = (

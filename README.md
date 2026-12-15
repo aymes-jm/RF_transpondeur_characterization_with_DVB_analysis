@@ -354,8 +354,10 @@ Si aucune en-tête DVB-S2/S2X n'est trouvé sur une porteuse dont la modulation
 mesurée est **QPSK**, `dvb_detect.py` lance le détecteur DVB-S du projet
 `détecteur_DVB-S` :
 
-1. démodulation QPSK souple avec recherche de phase (0/90/180/270°) et de
-   décalage de bits (0 à 7) ;
+1. démodulation QPSK souple avec recherche de phase (0/90/180/270°), de
+   décalage de bits (0 à 7) et des **deux orientations I/Q** (symboles
+   directs ou conjugués, ce qui couvre une inversion de spectre ou une
+   convention I/Q opposée du modem) ;
 2. dépoinçonnage et Viterbi souple avec effacements ;
 3. désentrelacement convolutif, décodage Reed-Solomon RS(204,188) ;
 4. recherche d'une chaîne de sync bytes MPEG-TS `0x47`/`0xB8` espacés de
@@ -363,9 +365,11 @@ mesurée est **QPSK**, `dvb_detect.py` lance le détecteur DVB-S du projet
 
 DVB-S n'ayant ni MODCOD ni pilotes, le résultat renseigne
 `dvb_standard="DVB-S"`, `dvb_code_rate` (1/2 à 7/8) et
-`dvb_modcod="QPSK <rendement>"` à titre de libellé. Le second recours peut
-être désactivé par `--no-dvbs` et n'est tenté que si le flux contient au
-moins `--dvbs-min-symbols` symboles (8 000 par défaut).
+`dvb_modcod="QPSK <rendement>"` à titre de libellé. L'orientation retenue
+est publiée dans `dvb_iq_inverted` (et `dvb.iq_inverted`) : `true` pour des
+symboles conjugués, `false` pour l'orientation directe. Le second recours
+peut être désactivé par `--no-dvbs` et n'est tenté que si le flux contient
+au moins `--dvbs-min-symbols` symboles (8 000 par défaut).
 
 Lorsqu'une porteuse DVB-S est détectée, les trames MPEG-TS décodées sont
 écrites dans le répertoire de run :

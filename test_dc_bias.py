@@ -367,6 +367,32 @@ def check_ts_null_packet_ratio() -> bool:
     return ok
 
 
+def check_energy_dispersal_standard() -> bool:
+    """Vecteur de référence energy dispersal DVB-S (EN 300 421)."""
+    print("\n=== DVB-S : energy dispersal conforme EN 300 421 ===")
+    import detecteur_dvbs as DD
+    import simulateur_dvbs as SD
+
+    null_packet = bytes([0x47, 0x1F, 0xFF, 0x10]) + bytes(184)
+    stream = null_packet * 8
+    scrambled = SD.dvbs_scramble(stream)
+    expected_headers = [
+        "b81c0918", "4780b253", "4702d15e", "4733eff8",
+        "4705ef4c", "47c14bd7", "474fbcf1", "4737f5e0",
+    ]
+    headers = [
+        scrambled[k * 188:k * 188 + 4].hex() for k in range(8)
+    ]
+    descrambled = DD.dvbs_descramble(scrambled)
+    ok = headers == expected_headers and descrambled == stream
+    print(
+        f"  {'OK' if ok else 'ÉCHEC':5s} premier paquet scramblé="
+        f"{headers[0]} (attendu {expected_headers[0]}), "
+        f"inverse={'OK' if descrambled == stream else 'ÉCHEC'}"
+    )
+    return ok
+
+
 def main() -> int:
     checks = [
         check_dvbs_dc(),
@@ -376,6 +402,7 @@ def main() -> int:
         check_dvbs_detection_with_offset(),
         check_dvbs_detection_iq_inverted(),
         check_ts_null_packet_ratio(),
+        check_energy_dispersal_standard(),
     ]
     print()
     if all(checks):

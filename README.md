@@ -423,6 +423,14 @@ Modes DVB-DSNG reconnus par `dvb_detect.py` (via `detecteur_dsngh.py`) :
   (`dvb_modcod="QPSK 6/7"`), y compris lorsqu'il est décodé par la chaîne
   QPSK partagée.
 
+Pour le DVB-S, l'energy dispersal (PRBS 1 + X^14 + X^15, initialisation
+100101010000000) suit l'EN 300 421 : le sync byte du premier paquet de chaque
+groupe de 8 est inversé et non cadencé, ceux des paquets suivants ne sont pas
+brouillés mais l'horloge PRBS continue de défiler. Le détecteur distingue
+aussi une rotation de 180° — qui complémente le flux TS tout en restant
+compatible avec RS et avec les sync bytes 0x47/0xB8 — en vérifiant que les
+sync bytes de la chaîne sont majoritairement 0x47.
+
 Le détecteur teste les deux orientations I/Q (directe ou conjuguée), les
 rotations de constellation (8PSK : 8 rotations de 45° ; 16QAM : 4 rotations
 de 90°) et les décalages de groupe du séquenceur.  La validation finale est

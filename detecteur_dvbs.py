@@ -462,28 +462,60 @@ def rs_decode(data: bytes) -> bytes:
     return bytes(decoded)
 
 
+def _prbs_advance_byte(state: int) -> int:
+    """Avance le PRBS DVB-S de 8 bits sans produire de masque.
+
+    Utilisé pour traverser l'octet de synchronisation des paquets 2 à 8
+    d'un groupe : le sync byte n'est pas brouillé, mais l'horloge PRBS
+    continue de défiler (EN 300 421).
+    """
+    for _ in range(8):
+        fb = (state ^ (state >> 1)) & 1
+        state = ((state >> 1) | (fb << 14)) & 0x7FFF
+    return state
+
+
+def _prbs_byte(state: int) -> tuple[int, int]:
+    """Génère un octet de masque PRBS DVB-S et l'état suivant.
+
+    Polynôme 1 + X^14 + X^15 (rétroaction bits 0 et 1 dans le registre
+    décalé vers la droite), initialisation 100101010000000.
+    """
+    mask = 0
+    for bit in range(7, -1, -1):
+        fb = (state ^ (state >> 1)) & 1
+        state = ((state >> 1) | (fb << 14)) & 0x7FFF
+        mask |= fb << bit
+    return mask, state
+
+
 def dvbs_descramble(data: bytes) -> bytes:
     """
-    Désembrouillage DVB-S + restitution 0xB8 -> 0x47.
-    Suppose que `data` est aligné sur le début d'un paquet TS.
+    Désembrouillage DVB-S (Energy Dispersal) + restitution 0xB8 -> 0x47.
+
+    Suppose que `data` est aligné sur le début d'un groupe de 8 paquets TS
+    (premier paquet avec sync inversé 0xB8).  Le PRBS est réinitialisé au
+    début de chaque groupe ; l'octet de synchronisation du premier paquet
+    n'est ni brouillé ni cadencé, celui des paquets suivants n'est pas
+    brouillé mais l'horloge PRBS continue de défiler.
     """
     TS = TS_PACKET_SIZE
     out = bytearray(data)
     state = PRBS_INIT
-    for pkt_start in range(0, len(out) - TS + 1, TS):
-        if (pkt_start // TS) % 8 == 0:
+    n_packets = len(out) // TS
+    for pkt_index in range(n_packets):
+        pkt_start = pkt_index * TS
+        if pkt_index % 8 == 0:
             state = PRBS_INIT
             if out[pkt_start] == INVERTED_SYNC:
                 out[pkt_start] = SYNC_BYTE
+        else:
+            state = _prbs_advance_byte(state)
         for j in range(1, TS):
             idx = pkt_start + j
             if idx >= len(out):
                 break
-            mask = 0
-            for bit in range(7, -1, -1):
-                fb = ((state >> 13) ^ (state >> 14)) & 1
-                state = ((state << 1) | fb) & 0x7FFF
-                mask |= (fb << bit)
+            mask, state = _prbs_byte(state)
             out[idx] ^= mask
     return bytes(out)
 
@@ -798,11 +830,38 @@ def decode_chain(symbols, phase_deg, bit_shift, code_rate,
     return rs_out, start, chain, total
 
 
+def _chain_sync_balance(decoded, start, chain) -> int:
+    """Différence (0x47 - 0xB8) sur les sync bytes de la chaîne TS.
+
+    Dans un flux DVB-S energy-dispersed valide, un seul paquet sur huit a
+    son sync inversé (0xB8) : la balance est donc franchement positive.
+    Une rotation de 180° complémente tous les bits et transforme 7 sync
+    bytes sur 8 en 0xB8 ; la balance devient négative, ce qui permet de
+    distinguer les deux phases (toutes deux compatibles avec RS et avec la
+    détection de sync bytes 0x47/0xB8).
+    """
+    if decoded is None or start is None or chain <= 0:
+        return 0
+    start = int(start)
+    limit = min(
+        int(chain), max(0, (len(decoded) - start) // TS_PACKET_SIZE)
+    )
+    if limit <= 0:
+        return 0
+    n_sync = 0
+    for k in range(limit):
+        if decoded[start + k * TS_PACKET_SIZE] == SYNC_BYTE:
+            n_sync += 1
+    return 2 * n_sync - limit
+
+
 def _scan_candidates(symbols, candidates, verbose=False, max_symbols=None):
     """Décode une liste d'hypothèses et garde la meilleure."""
     best = {"score": 0, "phase": None, "bit_shift": None,
             "code_rate": None, "start": None, "total_sync": 0,
-            "iq_inverted": False, "decoded": None}
+            "iq_inverted": False, "decoded": None,
+            "sync_balance": 0}
+    best_key = None
 
     scan_symbols = symbols
     capped = False
@@ -820,23 +879,34 @@ def _scan_candidates(symbols, candidates, verbose=False, max_symbols=None):
         )
         if rs_out is None:
             continue
-        if (chain > best["score"]
-                or (chain == best["score"]
-                    and total_sync > best["total_sync"])):
+        sync_balance = _chain_sync_balance(rs_out, start, chain)
+        valid_phase = sync_balance >= 0
+        key = (
+            1 if valid_phase else 0,
+            int(chain),
+            int(sync_balance),
+            int(total_sync),
+        )
+        if (chain > 0 or total_sync > 0) and (
+            best_key is None or key > best_key
+        ):
+            best_key = key
             best.update({
                 "score": chain, "phase": phase_deg,
                 "bit_shift": bit_shift, "code_rate": code_rate,
                 "start": start, "total_sync": total_sync,
                 "iq_inverted": bool(iq_inverted),
-                "decoded": rs_out
+                "decoded": rs_out,
+                "sync_balance": sync_balance,
             })
             if verbose:
                 print(f"  [{count}/{total}] nouveau meilleur : "
                       f"phase={phase_deg}°, bit_shift={bit_shift}, "
                       f"rendement={code_rate}, "
                       f"iq_inverted={iq_inverted}, "
-                      f"start={start}, chain={chain}")
-        if chain >= EARLY_EXIT_CHAIN:
+                      f"start={start}, chain={chain}, "
+                      f"balance={sync_balance}")
+        if valid_phase and chain >= EARLY_EXIT_CHAIN:
             break
 
     # Le balayage de sécurité peut être plafonné : si une hypothèse a été

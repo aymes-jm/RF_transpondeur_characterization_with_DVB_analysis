@@ -78,29 +78,38 @@ def generate_ts_packets_rng(rng, num_frames=10):
 
 def dvbs_scramble(data: bytes) -> bytes:
     """
-    Embrouillage DVB-S (Energy Dispersal).
-    - PRBS 1 + X^14 + X^15, init 100101010000000
-    - Réinitialisation au premier paquet de chaque groupe de 8
-    - L'octet de synchronisation du premier paquet de chaque groupe de 8
-      est inversé 0x47 -> 0xB8, et n'est jamais brouillé
+    Embrouillage DVB-S (Energy Dispersal, EN 300 421).
+
+    - PRBS 1 + X^14 + X^15, initialisation 100101010000000 ;
+    - réinitialisation au premier paquet de chaque groupe de 8 ;
+    - l'octet de synchronisation du premier paquet de chaque groupe de 8
+      est inversé 0x47 -> 0xB8 et n'est ni brouillé ni cadencé ;
+    - les octets de synchronisation des paquets 2 à 8 ne sont pas brouillés
+      mais l'horloge PRBS continue de défiler.
     """
     TS = TS_PACKET_SIZE
     out = bytearray(data)
     state = PRBS_INIT
-    for pkt_start in range(0, len(out) - TS + 1, TS):
-        if (pkt_start // TS) % 8 == 0:
+    n_packets = len(out) // TS
+    for pkt_index in range(n_packets):
+        pkt_start = pkt_index * TS
+        if pkt_index % 8 == 0:
             state = PRBS_INIT
             if out[pkt_start] == SYNC_BYTE:
                 out[pkt_start] = INVERTED_SYNC
+        else:
+            for _ in range(8):
+                fb = (state ^ (state >> 1)) & 1
+                state = ((state >> 1) | (fb << 14)) & 0x7FFF
         for j in range(1, TS):
             idx = pkt_start + j
             if idx >= len(out):
                 break
             mask = 0
             for bit in range(7, -1, -1):
-                fb = ((state >> 13) ^ (state >> 14)) & 1
-                state = ((state << 1) | fb) & 0x7FFF
-                mask |= (fb << bit)
+                fb = (state ^ (state >> 1)) & 1
+                state = ((state >> 1) | (fb << 14)) & 0x7FFF
+                mask |= fb << bit
             out[idx] ^= mask
     return bytes(out)
 

@@ -139,12 +139,13 @@ class DVB_Detector:
         """
         Décode le PLS à partir de sa phase absolue.
 
-        La phase du pic SOF est quantifiée sur une grille **k*π/4** (8
+        La phase du pic SOF est quantifiée sur une grille **k*π/8** (16
         hypothèses).  L'en-tête PL est une modulation π/2-BPSK, dont
         l'ambiguïté propre est k*π/2, mais le démodulateur en amont peut
         laisser une ambiguïté plus fine pour les modulations d'ordre >= 8PSK
-        (k*π/4 pour la 8PSK).  Le raffinement k*π/4 couvre ce résidu sans
-        changer la recherche de mot de code PLS.
+        (k*π/4 pour la 8PSK, k*π/8 pour la 64APSK 16+16+16+16).  Le
+        raffinement k*π/8 couvre ce résidu sans changer la recherche de mot
+        de code PLS.
 
         On en déduit les deux hypothèses de norme :
           - DVB-S2  : PLS en phase avec le SOF            (rotation = φ)
@@ -153,10 +154,12 @@ class DVB_Detector:
         Retourne (metric, margin, standard, key, rotation_idx) où `margin`
         est l'écart entre le meilleur et le deuxième meilleur mot de code.
         """
-        # Phase absolue, quantifiée sur les 8 hypothèses k*π/4.
+        # Phase absolue, quantifiée sur les 16 hypothèses k*π/8 pour
+        # couvrir les résidus de phase des constellations DVB-S2X
+        # d'ordre élevé (64APSK 16+16+16+16 : ambiguïté π/8).
         phase = float(np.angle(sof_corr))
-        rotation_idx = int(np.round(phase / (np.pi / 4.0))) % 8
-        base_rotation = rotation_idx * np.pi / 4.0
+        rotation_idx = int(np.round(phase / (np.pi / 8.0))) % 16
+        base_rotation = rotation_idx * np.pi / 8.0
 
         scored = []  # (metric, standard, key)
         for standard, keys, matrix, extra in (
@@ -201,8 +204,8 @@ class DVB_Detector:
         """
         best_metric = -np.inf
         best_rotation = 0
-        for r in range(8):
-            soft = pi2_bpsk_soft(pls_symbols, r * np.pi / 4.0)
+        for r in range(16):
+            soft = pi2_bpsk_soft(pls_symbols, r * np.pi / 8.0)
             norm = float(np.linalg.norm(soft))
             if norm < 1e-12:
                 continue
@@ -218,7 +221,7 @@ class DVB_Detector:
                 "margin": 0.0,
             }
 
-        soft = pi2_bpsk_soft(pls_symbols, best_rotation * np.pi / 4.0)
+        soft = pi2_bpsk_soft(pls_symbols, best_rotation * np.pi / 8.0)
         norm = float(np.linalg.norm(soft))
         scores = (self.s2_matrix @ soft) / (8.0 * max(norm, 1e-12))
         others = np.delete(scores, self.s2_dummy_index)

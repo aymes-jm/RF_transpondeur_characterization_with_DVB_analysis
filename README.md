@@ -609,11 +609,11 @@ de bits aléatoire. Le 6/7 est l'extension DVB-S/DSNG (motif de poinçonnage
 X=100101, Y=111010) et est identifié comme DVB-DSNG. Les porteuses
 DVB-S2/S2X utilisent un roll-off de 0,20,
 0,25 ou 0,35 (maximum de la norme) et un MODCOD dont la modulation est
-démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK). Les porteuses
-génériques couvrent un roll-off de **0,05 à 0,40 par pas de 0,05** ; la
-mesure du roll-off par `analyze.py` accepte la même plage. Les MODCOD
-DVB-S2X en 8APSK, 64APSK, 128APSK et 256APSK ne sont pas simulés, mais
-restent détectables sur un signal réel.
+démodulable par la chaîne (QPSK, 8PSK, 8APSK, 16APSK, 32APSK, 64APSK). Les
+porteuses génériques couvrent un roll-off de **0,05 à 0,40 par pas de
+0,05** ; la mesure du roll-off par `analyze.py` accepte la même plage. Les
+MODCOD DVB-S2X en 128APSK et 256APSK ne sont pas simulés, mais restent
+détectables sur un signal réel.
 
 **Biais DC et transitoire SRRC.** L'entrelaceur convolutif DVB-S démarre
 avec des FIFO vides ; sans précaution, ses premiers octets nuls produisent
@@ -861,10 +861,11 @@ Trois contrôles supplémentaires évitent de publier une mesure fausse :
   SRRC adapté puis prélevés au meilleur des 16 calages temporels (entropie
   minimale de `|s|`, avec un mode Q décalé d'un demi-symbole pour OQPSK).
   Un mélange gaussien 1D à variance partagée compte les anneaux (BIC), puis
-  la distance KS aux gabarits QPSK/8PSK/16QAM/16APSK/32APSK tranche la
-  famille. Pour les APSK, plusieurs variantes de rapports de rayons sont
-  comparées par famille (16APSK 2/3 à 9/10, 32APSK DVB-S2 et 4+8+4+16
-  DVB-S2X 128/180, 132/180, 140/180) ; la variante retenue est publiée
+  la distance KS aux gabarits QPSK/8PSK/8APSK/16QAM/16APSK/32APSK/64APSK
+  tranche la famille. Pour les APSK, plusieurs variantes de rapports de
+  rayons sont comparées par famille (8APSK 2+4+2 100/180 et 104/180,
+  16APSK 2/3 à 9/10, 32APSK DVB-S2 et 4+8+4+16 DVB-S2X 128/180, 132/180,
+  140/180, 64APSK 16+16+16+16, 4+12+20+28 et 8+16+20+20) ; la variante retenue est publiée
   dans `modulation_constellation_variant`, avec
   `modulation_ring_ratios` et `modulation_ring_counts`, ce qui permet à
   `demodulate.py` de reconstruire la constellation exacte du MODCOD.
@@ -924,7 +925,7 @@ avec 16 processus (P4/P7 puis P1/P2/P3).
 filtre au bord d'une voisine, la mesure de contamination, le recouvrement
 irréductible, la conservation de `Rs`/`α` sur bloc borné et l'égalité des
 mesures entre analyse séquentielle et parallèle. `test_p1_p2_p3.py` couvre
-le bruit seul, les six modulations à α = 0,20/0,40 et SNR 4/10/20 dB, le
+le bruit seul, les huit modulations à α = 0,20/0,40 et SNR 4/10/20 dB, le
 rejet d'un fit de constellation incohérent, le verrouillage/saturation/
 troncature du roll-off et le calage DVB.
 
@@ -1185,13 +1186,15 @@ l'identique.
 | QPSK | 2 | Gray sur les signes I/Q |
 | OQPSK | 2 | Même table que QPSK, voie Q retardée d'un demi-symbole |
 | 8PSK | 3 | Gray autour du cercle |
+| 8APSK | 3 | DVB-S2X 2+4+2 (Table 10a), index binaire naturel |
 | 16QAM | 4 | Gray sur chaque voie I et Q |
 | 16APSK | 4 | Index binaire naturel (non Gray), anneaux 4 + 12 |
-| 32APSK | 5 | Index binaire naturel (non Gray), anneaux 4 + 12 + 16 |
+| 32APSK | 5 | Index binaire naturel (non Gray), anneaux 4 + 12 + 16 ou 4+8+4+16 S2X |
+| 64APSK | 6 | DVB-S2X 16+16+16+16, 4+12+20+28 ou 8+16+20+20, index binaire naturel |
 
 L'ordre des bits est **MSB d'abord**. La phase absolue est résolue à une
-symétrie près (π/2 pour QPSK/OQPSK/16QAM/16APSK/32APSK, π/4 pour 8PSK), car le
-signal ne contient pas de préambule connu.
+symétrie près (π/2 pour QPSK/OQPSK/16QAM/16APSK/32APSK et 64APSK, π/4 pour
+8PSK, π/2 pour 8APSK), car le signal ne contient pas de préambule connu.
 
 ---
 
@@ -1277,7 +1280,8 @@ Les sorties générées (`runs/`, `channels/`, `symbols/`, `*.bin`, `*.png`,
   l'en-tête PL de 90 symboles.
 - Les trames VL-SNR DVB-S2X (PLS 129/131) ne sont pas couvertes.
 - La simulation DVB-S2/S2X du transpondeur se limite aux MODCOD dont la
-  modulation est démodulable par la chaîne (QPSK, 8PSK, 16APSK, 32APSK).
+  modulation est démodulable par la chaîne (QPSK, 8PSK, 8APSK, 16APSK,
+  32APSK, 64APSK).
 - Le second recours DVB-S et le repli DVB-DSNG QPSK ne s'appliquent qu'aux
   porteuses classées QPSK après `analyze.py`. Une confusion QPSK/OQPSK en
   amont peut donc empêcher leur déclenchement.

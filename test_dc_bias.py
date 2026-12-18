@@ -159,6 +159,7 @@ def check_dvb2_dc() -> bool:
     ok = True
     for modulation, standard in (
         ("QPSK", "S2"), ("8PSK", "S2"), ("16APSK", "S2X"), ("32APSK", "S2X"),
+        ("8APSK", "S2X"), ("64APSK", "S2X"),
     ):
         for pilots in (0, 1):
             y = _dvb2_carrier(modulation, standard, pilots=pilots)

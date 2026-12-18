@@ -665,7 +665,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--modulations", type=str, default=None,
                         help=(
                             "Liste de modulations séparées par des virgules, "
-                            "parmi QPSK,OQPSK,8PSK,16QAM,16APSK,32APSK "
+                            "parmi QPSK,OQPSK,8PSK,8APSK,16QAM,16APSK,"
+                            "32APSK,64APSK "
                             "(défaut : toutes)."
                         ))
     parser.add_argument("--dvb-share", type=float, default=None,
@@ -939,7 +940,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.modulations:
         log_line(f"Modulations       : {args.modulations}")
     else:
-        log_line("Modulations       : toutes (QPSK, OQPSK, 8PSK, 16QAM, 16APSK, 32APSK)")
+        log_line("Modulations       : toutes (QPSK, OQPSK, 8PSK, 8APSK, 16QAM, 16APSK, 32APSK, 64APSK)")
     if args.dvb_share is None:
         log_line("DVB non QPSK      : valeur par défaut de transponder.py (0.5)")
     else:

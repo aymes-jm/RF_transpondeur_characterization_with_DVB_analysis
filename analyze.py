@@ -105,7 +105,10 @@ ROLLOFF_STEP = 0.002
 
 # Seuils de classification, calibrés sur des simulations bruitées à
 # 8 échantillons/symbole (SNR 2 à 15 dB, rolloffs 0,05 à 0,40).
-MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
+MODULATIONS = (
+    "QPSK", "OQPSK", "8PSK", "8APSK",
+    "16QAM", "16APSK", "32APSK", "64APSK",
+)
 P4_LIKE_THRESHOLD = 0.30      # QPSK/OQPSK/16QAM ont une raie 4f notable
 M4_16QAM_THRESHOLD = 1.38     # sépare PSK (≈1,26) de 16QAM (≈1,50)
 M4_8PSK_MAX = 1.36            # PSK bas, 8PSK
@@ -1007,6 +1010,16 @@ CONSTELLATION_TEMPLATES: Dict[str, List[Dict[str, Any]]] = {
     "8PSK": [
         _constellation_template("single ring", [1.0], [1.0]),
     ],
+    "8APSK": [
+        _constellation_template(
+            "DVB-S2X 2+4+2 100/180",
+            [1.0, 5.32, 6.8], [2, 4, 2], (2, 4, 2)
+        ),
+        _constellation_template(
+            "DVB-S2X 2+4+2 104/180",
+            [1.0, 6.39, 8.0], [2, 4, 2], (2, 4, 2)
+        ),
+    ],
     "16QAM": [
         _constellation_template(
             "square 16QAM",
@@ -1053,6 +1066,28 @@ CONSTELLATION_TEMPLATES: Dict[str, List[Dict[str, Any]]] = {
             [1.0, 2.8, 3.08, 5.6], [4, 8, 4, 16], (4, 8, 4, 16)
         ),
     ],
+    "64APSK": [
+        _constellation_template(
+            "DVB-S2X 16+16+16+16 128/180",
+            [1.0, 1.88, 2.72, 3.95],
+            [16, 16, 16, 16], (16, 16, 16, 16)
+        ),
+        _constellation_template(
+            "DVB-S2X 4+12+20+28 132/180",
+            [1.0, 2.4, 4.3, 7.0],
+            [4, 12, 20, 28], (4, 12, 20, 28)
+        ),
+        _constellation_template(
+            "DVB-S2X 8+16+20+20 7/9-4/5",
+            [1.0, 2.2, 3.6, 5.2],
+            [8, 16, 20, 20], (8, 16, 20, 20)
+        ),
+        _constellation_template(
+            "DVB-S2X 8+16+20+20 5/6",
+            [1.0, 2.2, 3.5, 5.0],
+            [8, 16, 20, 20], (8, 16, 20, 20)
+        ),
+    ],
 }
 
 
@@ -1064,7 +1099,11 @@ def _shared_gmm_1d(
     """Mélange gaussien 1D à variance partagée, pour compter les anneaux.
 
     Une variance commune évite qu'un anneau unique soit artificiellement
-    scindé en deux composantes de largeur quasi nulle à haut SNR.
+    scindé en deux composantes de largeur quasi nulle à haut SNR.  Pour les
+    constellations à anneaux rapprochés (64APSK 4 anneaux), deux
+    initialisations déterministes (quantiles et espacement régulier) sont
+    essayées afin d'éviter les optima locaux qui fusionnent deux anneaux
+    intérieurs.
     """
     x = np.asarray(x, dtype=np.float64)
     n = int(x.size)
@@ -1076,42 +1115,80 @@ def _shared_gmm_1d(
             "sigma": 1.0,
             "loglik": -np.inf,
         }
+    if k == 1:
+        mean = float(np.mean(x))
+        variance = max(float(np.var(x)), CONSTELLATION_SIGMA_FLOOR ** 2)
+        loglik = float(-0.5 * n * np.log(2.0 * np.pi * variance)
+                       - 0.5 * n)
+        return {
+            "weights": np.ones(1),
+            "means": np.asarray([mean]),
+            "sigma": float(np.sqrt(variance)),
+            "loglik": loglik,
+        }
 
-    means = np.quantile(x, (np.arange(k) + 0.5) / k)
-    weights = np.full(k, 1.0 / k)
-    variance = max(float(np.var(x)), CONSTELLATION_SIGMA_FLOOR ** 2)
-    prev = -np.inf
-
-    for _ in range(iterations):
-        log_comp = (
-            np.log(np.maximum(weights, EPS))[None, :]
-            - 0.5 * (x[:, None] - means[None, :]) ** 2 / variance
-            - 0.5 * np.log(variance)
+    def _run_em(init_means: np.ndarray) -> Dict[str, Any]:
+        means = np.asarray(init_means, dtype=np.float64).copy()
+        if means.size != k or not np.all(np.isfinite(means)):
+            means = np.quantile(x, (np.arange(k) + 0.5) / k)
+        weights = np.full(k, 1.0 / k)
+        # Variance initiale : distance quadratique moyenne à la composante
+        # la plus proche ; une variance globale trop large fusionne les
+        # anneaux rapprochés dès la première itération.
+        nearest = np.min(
+            (x[:, None] - means[None, :]) ** 2, axis=1
         )
-        shift = np.max(log_comp, axis=1, keepdims=True)
-        log_sum = shift + np.log(
-            np.sum(np.exp(log_comp - shift), axis=1, keepdims=True)
-        )
-        resp = np.exp(log_comp - log_sum)
-        nk = np.sum(resp, axis=0) + EPS
-        weights = nk / n
-        means = np.sum(resp * x[:, None], axis=0) / nk
         variance = max(
-            float(np.sum(resp * (x[:, None] - means[None, :]) ** 2) / n),
-            CONSTELLATION_SIGMA_FLOOR ** 2,
+            float(np.mean(nearest)), CONSTELLATION_SIGMA_FLOOR ** 2
         )
-        loglik = float(np.sum(log_sum))
-        if abs(loglik - prev) < 1e-7 * n:
-            break
-        prev = loglik
+        prev = -np.inf
+        loglik = -np.inf
+        for _ in range(iterations):
+            log_comp = (
+                np.log(np.maximum(weights, EPS))[None, :]
+                - 0.5 * (x[:, None] - means[None, :]) ** 2 / variance
+                - 0.5 * np.log(variance)
+            )
+            shift = np.max(log_comp, axis=1, keepdims=True)
+            log_sum = shift + np.log(
+                np.sum(np.exp(log_comp - shift), axis=1, keepdims=True)
+            )
+            resp = np.exp(log_comp - log_sum)
+            nk = np.sum(resp, axis=0) + EPS
+            weights = nk / n
+            means = np.sum(resp * x[:, None], axis=0) / nk
+            variance = max(
+                float(np.sum(
+                    resp * (x[:, None] - means[None, :]) ** 2
+                ) / n),
+                CONSTELLATION_SIGMA_FLOOR ** 2,
+            )
+            loglik = float(np.sum(log_sum))
+            if abs(loglik - prev) < 1e-7 * n:
+                break
+            prev = loglik
+        order = np.argsort(means)
+        return {
+            "weights": weights[order],
+            "means": means[order],
+            "sigma": float(np.sqrt(variance)),
+            "loglik": loglik,
+        }
 
-    order = np.argsort(means)
-    return {
-        "weights": weights[order],
-        "means": means[order],
-        "sigma": float(np.sqrt(variance)),
-        "loglik": loglik,
-    }
+    q_sorted = np.sort(x)
+    low = float(q_sorted[int(0.01 * (n - 1))])
+    high = float(q_sorted[int(0.99 * (n - 1))])
+    inits = [
+        np.quantile(x, (np.arange(k) + 0.5) / k),
+        np.linspace(low, high, k),
+    ]
+    best = None
+    for init in inits:
+        fit = _run_em(init)
+        if best is None or fit["loglik"] > best["loglik"]:
+            best = fit
+    assert best is not None
+    return best
 
 
 def _merge_close_rings(
@@ -1420,7 +1497,11 @@ def estimate_phase_noise(
     mod = str(modulation or "").upper().replace("-", "")
     if mod == "8PSK":
         order = 8
-    elif mod in ("QPSK", "OQPSK", "16QAM", "16APSK", "32APSK"):
+    elif mod == "8APSK":
+        order = 2
+    elif mod in (
+        "QPSK", "OQPSK", "16QAM", "16APSK", "32APSK", "64APSK"
+    ):
         order = 4
     else:
         return unavailable
@@ -1933,7 +2014,9 @@ def classify_modulation(
         and np.isfinite(offset_ratio)
         and abs(float(offset_ratio) - 1.0) <= 0.01
     )
-    if best in ("16QAM", "16APSK", "32APSK") and (
+    if best in (
+        "8APSK", "16QAM", "16APSK", "32APSK", "64APSK"
+    ) and (
         legacy["modulation"] == "OQPSK"
         or offset_is_oqpsk
     ):
@@ -2342,7 +2425,9 @@ def analyze_carrier(
             float(mod["confidence"]), WEAK_SIGNAL_CONFIDENCE_CAP
         )
         if (
-            mod.get("modulation") in ("16APSK", "32APSK")
+            mod.get("modulation") in (
+                "8APSK", "16APSK", "32APSK", "64APSK"
+            )
             and float(mod.get("confidence", 0.0)) < 0.5
         ):
             mod.update({
@@ -2876,7 +2961,7 @@ def analyze_carriers(
             "rolloff": "ajustement du gabarit SRRC, recherche fine puis arrondi au jeu",
             "modulation": (
                 "P2 : ajustement radial (GMM 1D + distance KS aux gabarits "
-                "QPSK/8PSK/16QAM/16APSK/32APSK), fusionné avec les moments "
+                "QPSK/8PSK/8APSK/16QAM/16APSK/32APSK/64APSK), fusionné avec les moments "
                 "m4/p4/p8 et les raies I²/Q² pour l'ordre PSK"
             ),
             "signal_kind": (

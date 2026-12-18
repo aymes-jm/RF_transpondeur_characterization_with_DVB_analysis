@@ -107,7 +107,11 @@ from acquisition import DEFAULT_FORMAT, read_iq_file
 try:
     from transponder import (
         constellation_points,
+        dvbs2x_8apsk_2_4_2_points,
         dvbs2x_32apsk_4_8_4_16_points,
+        dvbs2x_64apsk_4_12_20_28_points,
+        dvbs2x_64apsk_8_16_20_20_points,
+        dvbs2x_64apsk_16_16_16_16_points,
         srrc_taps,
     )
 except Exception as exc:  # pragma: no cover
@@ -134,6 +138,8 @@ DEFAULT_SPAN = 16               # demi-longueur du filtre SRRC en symboles
 DEFAULT_CFO_SEARCH_KHZ = 100.0
 APSK_INNER_SIGMA = 0.50         # largeur du masque doux pour l'anneau intérieur 16APSK
 APSK32_INNER_SIGMA = 0.35       # masque plus étroit pour l'anneau intérieur 32APSK
+APSK8_INNER_SIGMA = 0.30        # masque anneau intérieur 8APSK (2+4+2)
+APSK64_INNER_SIGMA = 0.25       # masque anneau intérieur 64APSK
 APSK_CFO_SEARCH_HZ = 5.0e3      # recherche CFO résiduel pour APSK (après correction grossière)
 MIN_INNER_WEIGHT = 64.0
 
@@ -146,14 +152,19 @@ EVM_MAX_SYMBOLS = 4096          # symboles utilisés pour l'EVM de recherche
 EPS = 1e-30
 
 # Ordre M de la puissance utilisée pour retirer la modulation.
-MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
+MODULATIONS = (
+    "QPSK", "OQPSK", "8PSK", "8APSK",
+    "16QAM", "16APSK", "32APSK", "64APSK",
+)
 MOD_ORDER = {
     "QPSK": 4,
     "OQPSK": 4,
     "8PSK": 8,
+    "8APSK": 2,
     "16QAM": 4,
     "16APSK": 4,
     "32APSK": 4,
+    "64APSK": 4,
 }
 
 # Tables de codage. L'indice de la table correspond à l'indice du point
@@ -163,6 +174,9 @@ QPSK_MAPPING_NAME = "gray_iq_sign"
 
 PSK8_BITS = ("000", "001", "011", "010", "110", "111", "101", "100")
 PSK8_MAPPING_NAME = "gray_around_circle"
+
+APSK8_BITS = tuple(format(i, "03b") for i in range(8))
+APSK8_MAPPING_NAME = "dvbs2x_8apsk_2_4_2"
 
 APSK16_BITS = tuple(format(i, "04b") for i in range(16))
 APSK16_MAPPING_NAME = "natural_binary_index_non_gray"
@@ -180,21 +194,28 @@ QAM16_MAPPING_NAME = "gray_16qam"
 APSK32_BITS = tuple(format(i, "05b") for i in range(32))
 APSK32_MAPPING_NAME = "natural_binary_index_non_gray"
 
+APSK64_BITS = tuple(format(i, "06b") for i in range(64))
+APSK64_MAPPING_NAME = "dvbs2x_64apsk"
+
 MAPPING_NAMES = {
     "QPSK": QPSK_MAPPING_NAME,
     "OQPSK": QPSK_MAPPING_NAME,
     "8PSK": PSK8_MAPPING_NAME,
+    "8APSK": APSK8_MAPPING_NAME,
     "16QAM": QAM16_MAPPING_NAME,
     "16APSK": APSK16_MAPPING_NAME,
     "32APSK": APSK32_MAPPING_NAME,
+    "64APSK": APSK64_MAPPING_NAME,
 }
 MAPPING_BITS = {
     "QPSK": QPSK_BITS,
     "OQPSK": QPSK_BITS,
     "8PSK": PSK8_BITS,
+    "8APSK": APSK8_BITS,
     "16QAM": QAM16_BITS,
     "16APSK": APSK16_BITS,
     "32APSK": APSK32_BITS,
+    "64APSK": APSK64_BITS,
 }
 
 
@@ -211,15 +232,57 @@ def resolved_constellation(
     tableau de bits reste celui du standard.
     """
     analysis = analysis or {}
-    if modulation.upper() == "32APSK":
-        variant = str(
-            analysis.get("modulation_constellation_variant") or ""
-        )
-        ratios = analysis.get("modulation_ring_ratios") or []
-        counts = analysis.get("modulation_ring_counts") or []
+    modulation = modulation.upper()
+    variant = str(analysis.get("modulation_constellation_variant") or "")
+    ratios = analysis.get("modulation_ring_ratios") or []
+    counts = list(analysis.get("modulation_ring_counts") or [])
+    if modulation == "8APSK":
+        if len(ratios) >= 3 and counts == [2, 4, 2]:
+            points, bits = dvbs2x_8apsk_2_4_2_points(
+                float(ratios[1]), float(ratios[2])
+            )
+            return {
+                "points": points,
+                "bits": bits,
+                "mapping": APSK8_MAPPING_NAME,
+                "variant": variant or "DVB-S2X 2+4+2",
+            }
+        points, bits = dvbs2x_8apsk_2_4_2_points()
+        return {
+            "points": points,
+            "bits": bits,
+            "mapping": APSK8_MAPPING_NAME,
+            "variant": variant or None,
+        }
+    if modulation == "64APSK":
+        if len(ratios) >= 4 and counts == [16, 16, 16, 16]:
+            points, bits = dvbs2x_64apsk_16_16_16_16_points(
+                float(ratios[1]), float(ratios[2]), float(ratios[3])
+            )
+            name = "dvbs2x_64apsk_16_16_16_16"
+        elif len(ratios) >= 4 and counts == [4, 12, 20, 28]:
+            points, bits = dvbs2x_64apsk_4_12_20_28_points(
+                float(ratios[1]), float(ratios[2]), float(ratios[3])
+            )
+            name = "dvbs2x_64apsk_4_12_20_28"
+        elif len(ratios) >= 4 and counts == [8, 16, 20, 20]:
+            points, bits = dvbs2x_64apsk_8_16_20_20_points(
+                float(ratios[1]), float(ratios[2]), float(ratios[3])
+            )
+            name = "dvbs2x_64apsk_8_16_20_20"
+        else:
+            points, bits = dvbs2x_64apsk_8_16_20_20_points()
+            name = APSK64_MAPPING_NAME
+        return {
+            "points": points,
+            "bits": bits,
+            "mapping": name,
+            "variant": variant or None,
+        }
+    if modulation == "32APSK":
         if (
             "4+8+4+16" in variant
-            and list(counts) == [4, 8, 4, 16]
+            and counts == [4, 8, 4, 16]
             and len(ratios) == 4
         ):
             points, bits = dvbs2x_32apsk_4_8_4_16_points(
@@ -231,7 +294,6 @@ def resolved_constellation(
                 "mapping": "dvbs2x_32apsk_4_8_4_16",
                 "variant": variant,
             }
-    modulation = modulation.upper()
     return {
         "points": constellation_points(modulation),
         "bits": MAPPING_BITS[modulation],
@@ -430,16 +492,142 @@ def matched_filter_and_sample(
 # Estimation fine du CFO et de la phase initiale
 # ---------------------------------------------------------------------------
 
-def _modulation_weights(symbols: np.ndarray, modulation: str) -> np.ndarray:
-    """Poids des symboles pour l'estimation CFO/phase.
+def phase_order_for_constellation(
+    modulation: str,
+    points: Optional[np.ndarray] = None,
+) -> int:
+    """Ordre de symétrie M adapté à la constellation exacte.
 
-    Pour 16APSK, un masque doux privilégie l'anneau intérieur ; pour les
-    modulations PSK, tous les symboles ont le même poids.
+    Pour les APSK à anneaux, le nombre de points de l'anneau intérieur
+    (2 pour 8APSK, 4 pour 16/32APSK et 4+12+20+28, 8 pour 8+16+20+20,
+    16 pour 16+16+16+16) est l'ordre qui maximise la raie M-ième de cet
+    anneau.  Pour QPSK/16QAM/8PSK/16APSK/32APSK on retrouve les ordres
+    historiques 4/4/8/4/4.
     """
     modulation = modulation.upper()
-    if modulation in ("16APSK", "32APSK"):
-        sigma = APSK_INNER_SIGMA if modulation == "16APSK" else APSK32_INNER_SIGMA
-        weights = np.exp(-0.5 * (np.abs(symbols) / sigma) ** 2)
+    if points is None:
+        if modulation not in MAPPING_BITS:
+            return int(MOD_ORDER[modulation])
+        points = constellation_points(modulation)
+    radii = np.abs(np.asarray(points, dtype=np.complex128))
+    if radii.size == 0:
+        return int(MOD_ORDER.get(modulation, 4))
+    r_min = float(np.min(radii))
+    if r_min <= 0.0:
+        return int(MOD_ORDER.get(modulation, 4))
+    count = int(np.sum(np.isclose(
+        radii, r_min, rtol=1e-3, atol=1e-9
+    )))
+    if count <= 0:
+        return int(MOD_ORDER.get(modulation, 4))
+    return count
+
+
+def constellation_symmetry_order(
+    points: np.ndarray,
+    tol: float = 1e-6,
+) -> int:
+    """Plus grand ordre m tel que la constellation soit invariante par 2π/m."""
+    pts = np.asarray(points, dtype=np.complex128).ravel()
+    n = int(pts.size)
+    if n == 0:
+        return 1
+    for m in range(n, 0, -1):
+        rotated = pts * np.exp(1j * 2.0 * np.pi / m)
+        distances = np.min(
+            np.abs(rotated[:, None] - pts[None, :]), axis=1
+        )
+        if float(np.max(distances)) <= tol:
+            return int(m)
+    return 1
+
+
+def disambiguate_carrier_phase(
+    symbols: np.ndarray,
+    symbol_indices: np.ndarray,
+    symbol_rate_hz: float,
+    fine_cfo_hz: float,
+    carrier_phase: float,
+    modulation: str,
+    points: np.ndarray,
+) -> float:
+    """Lève l'ambiguïté de phase résiduelle M-ième.
+
+    L'estimateur par puissance M-ième laisse une ambiguïté de 2π/M.  Quand
+    l'ordre M utilisé (nombre de points de l'anneau intérieur) est
+    supérieur à l'ordre de symétrie de la constellation complète — cas de
+    la 64APSK 8+16+20+20, dont l'anneau intérieur a 8 points mais dont la
+    constellation complète n'est invariante que par π/2 — plusieurs
+    branches de phase ne donnent pas la même constellation.  On choisit
+    celle qui minimise la distance aux points de la constellation exacte.
+    """
+    m_order = phase_order_for_constellation(modulation, points)
+    symmetry = constellation_symmetry_order(points)
+    branches = max(1, int(m_order) // max(1, int(symmetry)))
+    if branches <= 1 or symbols.size < 64:
+        return float(carrier_phase)
+    stride = max(1, int(symbols.size // 2048))
+    sub_symbols = symbols[::stride]
+    sub_idx = symbol_indices[::stride].astype(np.float64)
+    pts = np.asarray(points, dtype=np.complex128)
+    base = sub_symbols * np.exp(
+        -1j * 2.0 * np.pi * fine_cfo_hz * sub_idx / symbol_rate_hz
+    )
+    best_phase = float(carrier_phase)
+    best_metric = np.inf
+    for branch in range(branches):
+        phase = float(
+            carrier_phase + branch * 2.0 * np.pi / float(m_order)
+        )
+        rotated = base * np.exp(-1j * phase)
+        metric = float(np.mean(np.min(
+            np.abs(rotated[:, None] - pts[None, :]) ** 2, axis=1
+        )))
+        if metric < best_metric:
+            best_metric = metric
+            best_phase = phase
+    return best_phase
+
+
+def _modulation_weights(
+    symbols: np.ndarray,
+    modulation: str,
+    points: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Poids des symboles pour l'estimation CFO/phase.
+
+    Pour les APSK, un masque souple privilégie l'anneau intérieur ; pour les
+    modulations PSK, tous les symboles ont le même poids.  Pour 8APSK et
+    64APSK, la largeur du masque suit le rayon de l'anneau intérieur de la
+    constellation exacte afin de rester adaptée aux variantes 4+12+20+28
+    (anneau très serré) et 16+16+16+16 (anneau plus large).
+    """
+    modulation = modulation.upper()
+    if modulation in ("8APSK", "16APSK", "32APSK", "64APSK"):
+        if modulation in ("8APSK", "64APSK") and points is not None:
+            # Masque centré sur le rayon de l'anneau intérieur : un masque
+            # centré sur zéro laisserait fuiter l'anneau suivant, dont
+            # l'amplitude élève à la puissance M écrase l'anneau intérieur.
+            radii = np.unique(np.round(np.abs(points), 9))
+            r_inner = float(radii[0])
+            if radii.size >= 2:
+                gap = float(radii[1]) - r_inner
+                width = max(0.15 * gap, 1e-3)
+            else:
+                width = max(0.25 * r_inner, 1e-3)
+            weights = np.exp(
+                -0.5 * ((np.abs(symbols) - r_inner) / width) ** 2
+            )
+        else:
+            if modulation == "8APSK":
+                sigma = APSK8_INNER_SIGMA
+            elif modulation == "16APSK":
+                sigma = APSK_INNER_SIGMA
+            elif modulation == "32APSK":
+                sigma = APSK32_INNER_SIGMA
+            else:
+                sigma = APSK64_INNER_SIGMA
+            weights = np.exp(-0.5 * (np.abs(symbols) / sigma) ** 2)
         if float(np.sum(weights)) < MIN_INNER_WEIGHT:
             weights = np.ones(symbols.size, dtype=np.float64)
         return weights
@@ -461,12 +649,12 @@ def estimate_phase_for_cfo(
     ``points`` permet d'imposer une constellation de MODCOD (32APSK S2X).
     """
     modulation = modulation.upper()
-    m_order = MOD_ORDER[modulation]
     if points is None:
         points = constellation_points(modulation)
+    m_order = phase_order_for_constellation(modulation, points)
     const_phase = float(np.angle(np.mean(points ** m_order)))
     n = int(symbols.size)
-    weights = _modulation_weights(symbols, modulation)
+    weights = _modulation_weights(symbols, modulation, points=points)
 
     k = np.arange(n, dtype=np.float64)
     symbols_c = symbols * np.exp(
@@ -497,20 +685,20 @@ def estimate_cfo_phase(
     if modulation not in MOD_ORDER:
         raise ValueError(f"Modulation non supportée : {modulation}")
 
-    m_order = MOD_ORDER[modulation]
     if points is None:
         points = constellation_points(modulation)
+    m_order = phase_order_for_constellation(modulation, points)
     const_phase = float(np.angle(np.mean(points ** m_order)))
 
     n = int(symbols.size)
     if n < 16:
         raise ValueError("Pas assez de symboles pour estimer CFO et phase.")
 
-    # Masque doux pour privilégier l'anneau intérieur du 16APSK.  Les
-    # contributions de l'anneau extérieur s'annulent en moyenne sur le
-    # 4e moment, mais elles ajoutent du bruit ; le masque doux améliore
-    # fortement la raie à 4 f sans créer les artefacts d'un seuil dur.
-    weights = _modulation_weights(symbols, modulation)
+    # Masque doux pour privilégier l'anneau intérieur.  Les contributions
+    # des anneaux extérieurs s'annulent en moyenne sur le moment M-ième,
+    # mais elles ajoutent du bruit ; le masque doux améliore fortement la
+    # raie M-ième sans créer les artefacts d'un seuil dur.
+    weights = _modulation_weights(symbols, modulation, points=points)
 
     # Ne pas retirer la moyenne : si le CFO résiduel est proche de zéro,
     # la raie est au voisinage de la fréquence nulle.  La retirer
@@ -526,7 +714,7 @@ def estimate_cfo_phase(
     # grossière reste petit (quelques kHz) ; une recherche plus étroite
     # évite les pics parasites de la modulation.  Pour QPSK/8PSK, la raie
     # est nette et la recherche peut être plus large.
-    if modulation == "16APSK":
+    if modulation in ("8APSK", "16APSK", "64APSK"):
         requested_search = min(float(cfo_search_hz), APSK_CFO_SEARCH_HZ)
     else:
         requested_search = float(cfo_search_hz)
@@ -576,7 +764,11 @@ def estimate_cfo_phase(
         "carrier_phase_rad": carrier_phase,
         "phase_modulus_rad": float(2.0 * np.pi / m_order),
         "cfo_search_half_width_hz": float(half_width),
-        "n_used_inner": int(np.sum(weights > 0.5)) if modulation == "16APSK" else n,
+        "n_used_inner": (
+            int(np.sum(weights > 0.5))
+            if modulation in ("8APSK", "16APSK", "32APSK", "64APSK")
+            else n
+        ),
         "cfo_coherence": coherence,
         "cfo_reliable": cfo_reliable,
     }
@@ -699,11 +891,12 @@ def _block_phase_track(
     """
     if symbols.size < 4 * block_symbols or block_symbols < 64:
         return symbols
-    order = MOD_ORDER.get(modulation.upper())
-    if not order:
+    modulation = modulation.upper()
+    if modulation not in MOD_ORDER:
         return symbols
     if points is None:
         points = constellation_points(modulation)
+    order = phase_order_for_constellation(modulation, points)
     const_phase = float(np.angle(np.mean(points ** order)))
     out = symbols.copy()
     for start in range(0, out.size, block_symbols):
@@ -711,7 +904,7 @@ def _block_phase_track(
         block = out[start:stop]
         if block.size < 64:
             continue
-        weights = _modulation_weights(block, modulation)
+        weights = _modulation_weights(block, modulation, points=points)
         u = (block ** order) * weights
         # On retire le résidu par rapport à la phase du gabarit : sans
         # cela, une QPSK serait tournée de 45° et l'EVM exploserait.
@@ -1176,6 +1369,16 @@ def demodulate_carrier(
             symbols, modulation, 0.0, symbol_rate, points=points
         )
         cfo_fallback = True
+
+    carrier_phase = disambiguate_carrier_phase(
+        symbols=symbols,
+        symbol_indices=symbol_indices,
+        symbol_rate_hz=symbol_rate,
+        fine_cfo_hz=fine_cfo,
+        carrier_phase=carrier_phase,
+        modulation=modulation,
+        points=points,
+    )
 
     # Correction finale des symboles.
     k = symbol_indices.astype(np.float64)

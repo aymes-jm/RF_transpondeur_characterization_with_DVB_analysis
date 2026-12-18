@@ -9,7 +9,8 @@ Simulation du contenu d'un transpondeur satellite de télécommunication.
 Le script génère un signal complexe (I/Q) composé de plusieurs porteuses
 indépendantes, chacune étant :
 
-  * modulée en QPSK, OQPSK, 8PSK, 16QAM, 16APSK ou 32APSK ;
+  * modulée en QPSK, OQPSK, 8PSK, 8APSK, 16QAM, 16APSK, 32APSK ou
+    64APSK ;
   * mise en forme par un filtre en racine de cosinus surélevé (SRRC) ;
     pour OQPSK, la voie Q est retardée d'un demi-symbole ;
   * placée à une fréquence centrale telle que les supports fréquentiels
@@ -127,9 +128,11 @@ MIN_SNR_DB_BY_MODULATION = {
     "QPSK": 2.0,
     "OQPSK": 2.0,
     "8PSK": 6.0,
+    "8APSK": 8.0,
     "16APSK": 10.0,
     "16QAM": 12.0,
     "32APSK": 15.0,
+    "64APSK": 18.0,
 }
 MIN_SNR_DB = min(MIN_SNR_DB_BY_MODULATION.values())
 # La plage de SNR est [SNR_min, SNR_min + SNR_SPAN_DB] pour chaque modulation.
@@ -140,7 +143,10 @@ DEFAULT_SNR_MAX_DB = MAX_SNR_DB
 ROLLOFFS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40)
 # Roll-offs normalisés DVB-S et DVB-S2/S2X (0,35 est le maximum de la norme).
 DVB_ROLLOFFS = (0.20, 0.25, 0.35)
-MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
+MODULATIONS = (
+    "QPSK", "OQPSK", "8PSK", "8APSK",
+    "16QAM", "16APSK", "32APSK", "64APSK",
+)
 
 # Simulation optionnelle de porteuses DVB-S2 / DVB-S2X.  La fraction de
 # porteuses portant un en-tête DVB est réglable ; par défaut, la moitié des
@@ -148,7 +154,9 @@ MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
 # chaîne sait démoduler sont retenues.
 DEFAULT_DVB_SHARE = 0.5
 DVB_STANDARDS = ("S2", "S2X")
-DVB_SUPPORTED_MODULATIONS = ("QPSK", "8PSK", "16APSK", "32APSK")
+DVB_SUPPORTED_MODULATIONS = (
+    "QPSK", "8PSK", "8APSK", "16APSK", "32APSK", "64APSK"
+)
 
 # Répartition imposée pour les porteuses QPSK :
 #   1/2 DVB-S, 1/4 DVB-S2/S2X, 1/4 QPSK non structuré.
@@ -200,9 +208,12 @@ def constellation_points(modulation: str) -> np.ndarray:
     """Retourne les points de la constellation, normalisés à une puissance
     moyenne unitaire.
 
-    Modulations disponibles : QPSK, OQPSK, 8PSK, 16QAM, 16APSK, 32APSK.
-    OQPSK utilise la constellation QPSK ; le décalage d'un demi-symbole
-    entre I et Q est appliqué lors de la mise en forme.
+    Modulations disponibles : QPSK, OQPSK, 8PSK, 8APSK, 16QAM, 16APSK,
+    32APSK, 64APSK.  OQPSK utilise la constellation QPSK ; le décalage d'un
+    demi-symbole entre I et Q est appliqué lors de la mise en forme.
+    Les constellations 8APSK / 64APSK utilisent par défaut respectivement
+    la variante 2+4+2 100/180 et 8+16+20+20 7/9 ; les variantes exactes
+    d'un MODCOD sont obtenues via ``dvb_modcod_constellation``.
     """
     modulation = modulation.upper().replace("-", "")
 
@@ -216,6 +227,14 @@ def constellation_points(modulation: str) -> np.ndarray:
 
     if modulation == "8PSK":
         return np.exp(1j * 2.0 * np.pi * np.arange(8) / 8.0)
+
+    if modulation == "8APSK":
+        points, _bits = dvbs2x_8apsk_2_4_2_points()
+        return points
+
+    if modulation == "64APSK":
+        points, _bits = dvbs2x_64apsk_8_16_20_20_points()
+        return points
 
     if modulation == "16QAM":
         # 16-QAM carré, niveaux I/Q {-3,-1,+1,+3}/sqrt(10), puissance
@@ -308,6 +327,158 @@ def dvbs2x_32apsk_4_8_4_16_points(
     return points, tuple(bit_list)
 
 
+
+#: Constellations 8APSK DVB-S2X (2+4+2, EN 302 307-2 Table 10a).
+_DVBS2X_8APSK_2_4_2_RINGS = (1, 2, 2, 3, 1, 2, 2, 3)
+_DVBS2X_8APSK_2_4_2_ANGLES = (
+    1.0, 1.352, -1.352, 1.0, 0.0, -0.352, 0.352, 0.0,
+)
+
+
+def dvbs2x_8apsk_2_4_2_points(
+    gamma1: float = 5.32,
+    gamma2: float = 6.8,
+) -> tuple:
+    """Constellation 8APSK DVB-S2X 2+4+2 et table de bits (3 bits).
+
+    ``gamma1`` = R2/R1 et ``gamma2`` = R3/R1 (Table 10b de
+    l'EN 302 307-2) : 5,32/6,8 pour 8APSK 5/9-L (100/180) et
+    6,39/8,0 pour 8APSK 26/45-L (104/180).
+    """
+    radii = (1.0, float(gamma1), float(gamma2))
+    points = np.asarray([
+        radii[ring - 1] * np.exp(1j * np.pi * angle)
+        for ring, angle in zip(
+            _DVBS2X_8APSK_2_4_2_RINGS,
+            _DVBS2X_8APSK_2_4_2_ANGLES,
+        )
+    ], dtype=np.complex128)
+    points /= np.sqrt(np.mean(np.abs(points) ** 2))
+    bits = tuple(format(i, "03b") for i in range(8))
+    return points, bits
+
+_DVBS2X_64APSK_16_16_16_16_RINGS = "1111111111111111222222222222222244444444444444443333333333333333"
+_DVBS2X_64APSK_16_16_16_16_ANGLES = (
+    (1, 16), (3, 16), (7, 16), (5, 16), (15, 16), (13, 16), (9, 16), (11, 16),
+    (31, 16), (29, 16), (25, 16), (27, 16), (17, 16), (19, 16), (23, 16), (21, 16),
+    (1, 16), (3, 16), (7, 16), (5, 16), (15, 16), (13, 16), (9, 16), (11, 16),
+    (31, 16), (29, 16), (25, 16), (27, 16), (17, 16), (19, 16), (23, 16), (21, 16),
+    (1, 16), (3, 16), (7, 16), (5, 16), (15, 16), (13, 16), (9, 16), (11, 16),
+    (31, 16), (29, 16), (25, 16), (27, 16), (17, 16), (19, 16), (23, 16), (21, 16),
+    (1, 16), (3, 16), (7, 16), (5, 16), (15, 16), (13, 16), (9, 16), (11, 16),
+    (31, 16), (29, 16), (25, 16), (27, 16), (17, 16), (19, 16), (23, 16), (21, 16),
+)
+
+_DVBS2X_64APSK_8_16_20_20_RINGS = "2423443324234433142314231423142324234433242344331423142314231423"
+_DVBS2X_64APSK_8_16_20_20_ANGLES = (
+    (25, 16), (7, 4), (27, 16), (7, 4), (31, 20), (33, 20), (31, 20), (33, 20),
+    (23, 16), (5, 4), (21, 16), (5, 4), (29, 20), (27, 20), (29, 20), (27, 20),
+    (13, 8), (37, 20), (29, 16), (37, 20), (15, 8), (39, 20), (31, 16), (39, 20),
+    (11, 8), (23, 20), (19, 16), (23, 20), (9, 8), (21, 20), (17, 16), (21, 20),
+    (7, 16), (1, 4), (5, 16), (1, 4), (9, 20), (7, 20), (9, 20), (7, 20),
+    (9, 16), (3, 4), (11, 16), (3, 4), (11, 20), (13, 20), (11, 20), (13, 20),
+    (3, 8), (3, 20), (3, 16), (3, 20), (1, 8), (1, 20), (1, 16), (1, 20),
+    (5, 8), (17, 20), (13, 16), (17, 20), (7, 8), (19, 20), (15, 16), (19, 20),
+)
+
+_DVBS2X_64APSK_4_12_20_28_RINGS = "4444444444441111444444443333222244443333444422223333333333332222"
+_DVBS2X_64APSK_4_12_20_28_ANGLES = (
+    (1, 4), (7, 4), (3, 4), (5, 4), (13, 28), (43, 28), (15, 28), (41, 28),
+    (1, 28), (55, 28), (27, 28), (29, 28), (1, 4), (7, 4), (3, 4), (5, 4),
+    (9, 28), (47, 28), (19, 28), (37, 28), (11, 28), (45, 28), (17, 28), (39, 28),
+    (1, 20), (39, 20), (19, 20), (21, 20), (1, 12), (23, 12), (11, 12), (13, 12),
+    (5, 28), (51, 28), (23, 28), (33, 28), (9, 20), (31, 20), (11, 20), (29, 20),
+    (3, 28), (53, 28), (25, 28), (31, 28), (5, 12), (19, 12), (7, 12), (17, 12),
+    (1, 4), (7, 4), (3, 4), (5, 4), (7, 20), (33, 20), (13, 20), (27, 20),
+    (3, 20), (37, 20), (17, 20), (23, 20), (1, 4), (7, 4), (3, 4), (5, 4),
+)
+
+def _dvbs2x_64apsk_from_tables(
+    radii, ring_codes: str, angles) -> tuple:
+    """Construit une 64APSK normalisée à partir des tables ETSI."""
+    r = np.asarray(radii, dtype=np.float64)
+    points = np.empty(64, dtype=np.complex128)
+    for index, (ring, frac) in enumerate(zip(ring_codes, angles)):
+        points[index] = r[int(ring) - 1] * np.exp(
+            1j * np.pi * frac[0] / frac[1]
+        )
+    points /= np.sqrt(np.mean(np.abs(points) ** 2))
+    bits = tuple(format(i, "06b") for i in range(64))
+    return points, bits
+
+
+def dvbs2x_64apsk_16_16_16_16_points(
+    gamma1: float = 1.88,
+    gamma2: float = 2.72,
+    gamma3: float = 3.95,
+) -> tuple:
+    """64APSK DVB-S2X 16+16+16+16 (Table 13a ; 128/180)."""
+    return _dvbs2x_64apsk_from_tables(
+        (1.0, float(gamma1), float(gamma2), float(gamma3)),
+        _DVBS2X_64APSK_16_16_16_16_RINGS,
+        _DVBS2X_64APSK_16_16_16_16_ANGLES,
+    )
+
+
+def dvbs2x_64apsk_4_12_20_28_points(
+    gamma1: float = 2.4,
+    gamma2: float = 4.3,
+    gamma3: float = 7.0,
+) -> tuple:
+    """64APSK DVB-S2X 4+12+20+28 (Table 13e ; 132/180)."""
+    return _dvbs2x_64apsk_from_tables(
+        (1.0, float(gamma1), float(gamma2), float(gamma3)),
+        _DVBS2X_64APSK_4_12_20_28_RINGS,
+        _DVBS2X_64APSK_4_12_20_28_ANGLES,
+    )
+
+
+def dvbs2x_64apsk_8_16_20_20_points(
+    gamma1: float = 2.2,
+    gamma2: float = 3.6,
+    gamma3: float = 5.2,
+) -> tuple:
+    """64APSK DVB-S2X 8+16+20+20 (Table 13c ; 7/9, 4/5, 5/6)."""
+    return _dvbs2x_64apsk_from_tables(
+        (1.0, float(gamma1), float(gamma2), float(gamma3)),
+        _DVBS2X_64APSK_8_16_20_20_RINGS,
+        _DVBS2X_64APSK_8_16_20_20_ANGLES,
+    )
+
+
+def dvb_modcod_constellation(
+    standard: str, modcod: int,
+) -> Optional[tuple]:
+    """Constellation exacte d'un MODCOD DVB-S2X 8APSK/64APSK.
+
+    Retourne ``(points, bits)`` pour les MODCOD DVB-S2X dont la
+    constellation est définie par une variante précise (8APSK-L,
+    64APSK/64APSK-L), sinon ``None``.
+    """
+    if str(standard).upper() not in ("S2X", "DVB-S2X"):
+        return None
+    key = int(modcod)
+    if key == 138:   # 8APSK 5/9-L  -> 2+4+2APSK 100/180
+        return dvbs2x_8apsk_2_4_2_points(5.32, 6.8)
+    if key == 140:   # 8APSK 26/45-L -> 2+4+2APSK 104/180
+        return dvbs2x_8apsk_2_4_2_points(6.39, 8.0)
+    if key == 184:   # 64APSK 32/45-L -> 16+16+16+16APSK 128/180
+        return dvbs2x_64apsk_16_16_16_16_points(1.88, 2.72, 3.95)
+    if key == 186:   # 64APSK 11/15 -> 4+12+20+28APSK 132/180
+        return dvbs2x_64apsk_4_12_20_28_points(2.4, 4.3, 7.0)
+    if key in (190, 194):  # 64APSK 7/9 et 4/5 -> 8+16+20+20
+        return dvbs2x_64apsk_8_16_20_20_points(2.2, 3.6, 5.2)
+    if key == 198:   # 64APSK 5/6 -> 8+16+20+20
+        return dvbs2x_64apsk_8_16_20_20_points(2.2, 3.5, 5.0)
+    if key == 178:   # 32APSK 32/45 -> 4+8+4+16 128/180
+        return dvbs2x_32apsk_4_8_4_16_points(2.6, 2.99, 5.6)
+    if key == 180:   # 32APSK 11/15 -> 4+8+4+16 132/180
+        return dvbs2x_32apsk_4_8_4_16_points(2.6, 2.86, 5.6)
+    if key == 182:   # 32APSK 7/9 -> 4+8+4+16 140/180
+        return dvbs2x_32apsk_4_8_4_16_points(2.8, 3.08, 5.6)
+    return None
+
+
 def srrc_taps(sps: int, span: int, alpha: float) -> np.ndarray:
     """Filtre SRRC (Root Raised Cosine) normalisé à une énergie unitaire.
 
@@ -370,10 +541,10 @@ def dvb_modcod_candidates(
 ) -> List[Dict[str, Any]]:
     """Liste les MODCOD DVB compatibles avec les modulations démodulables.
 
-    Le projet de caractérisation ne sait démoduler que QPSK, OQPSK, 8PSK,
-    16QAM, 16APSK et 32APSK.  Les MODCOD DVB-S2X en 8APSK, 64APSK,
-    128APSK et 256APSK sont donc volontairement écartés de la simulation,
-    mais restent détectables par ``dvb_detect.py`` sur un signal réel.
+    Le projet sait démoduler QPSK, OQPSK, 8PSK, 8APSK, 16QAM, 16APSK,
+    32APSK et 64APSK.  Les MODCOD DVB-S2X en 128APSK et 256APSK sont donc
+    volontairement écartés de la simulation, mais restent détectables par
+    ``dvb_detect.py`` sur un signal réel.
     """
     allowed = {str(m).upper() for m in allowed_modulations}
     wanted = {str(s).upper() for s in standards}
@@ -426,9 +597,13 @@ def build_dvb_symbol_sequence(
     pilots = int(spec.get("pilots", 0))
     frame_type = str(spec.get("frame_type", "NORMAL"))
     modulation = str(spec.get("modulation", "")).upper()
-    payload_constellation = (
-        constellation_points(modulation) if modulation else None
-    )
+    exact = dvb_modcod_constellation(standard, modcod)
+    if exact is not None:
+        payload_constellation = exact[0]
+    elif modulation:
+        payload_constellation = constellation_points(modulation)
+    else:
+        payload_constellation = None
 
     seed = int(rng.integers(0, 2 ** 31 - 1))
     sim = DVB_Simulator(snr_db=np.inf, seed=seed)
@@ -887,6 +1062,13 @@ def generate_carrier(
 
     h = srrc_taps(sps_gen, span, rolloff)
     points = constellation_points(modulation)
+    if dvb_spec is not None:
+        exact = dvb_modcod_constellation(
+            str(dvb_spec.get("standard", "")),
+            int(dvb_spec.get("modcod", -1)),
+        )
+        if exact is not None:
+            points = exact[0]
 
     # Marge de symboles pour absorber le régime transitoire du filtre.
     n_sym = int(np.ceil(duration * symbol_rate)) + 2 * span

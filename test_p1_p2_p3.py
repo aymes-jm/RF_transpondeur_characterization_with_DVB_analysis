@@ -13,7 +13,7 @@ Objectifs
    une modulation inconnue et une confiance nulle, sans être publié comme
    une modulation d'ordre supérieur.
 2. Vérifier qu'une modulation réelle reste classée ``carrier`` et que les
-   familles QPSK/OQPSK/8PSK/16QAM/16APSK/32APSK sont retrouvées pour
+   familles QPSK/OQPSK/8PSK/8APSK/16QAM/16APSK/32APSK/64APSK sont retrouvées pour
    alpha = 0,20 et 0,40 à SNR 4, 10 et 20 dB.
 3. Vérifier que le fit de constellation signale son rejet (KS trop grand)
    au lieu de forcer une décision.
@@ -45,7 +45,10 @@ import dvb_detect as Dvb
 FS = 4.0e6
 SYMBOL_RATE = 1.0e6
 DURATION = 0.5
-MODULATIONS = ("QPSK", "OQPSK", "8PSK", "16QAM", "16APSK", "32APSK")
+MODULATIONS = (
+    "QPSK", "OQPSK", "8PSK", "8APSK",
+    "16QAM", "16APSK", "32APSK", "64APSK",
+)
 
 
 # ---------------------------------------------------------------------------

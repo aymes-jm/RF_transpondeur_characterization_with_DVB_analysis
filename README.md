@@ -545,6 +545,18 @@ ratio des trames dummy sur le nombre total de trames reçues.
 symbole**, un échantillon par symbole. C'est exactement le format attendu par
 le détecteur DVB d'origine.
 
+Lorsque l'analyse aveugle ne parvient pas à classer la modulation
+(`measured_modulation = "?"`) — typiquement un flux DVB-S2/S2X mêlant des
+trames dummy ou plusieurs MODCOD (VCM/ACM) —, `demodulate.py` utilise une
+modulation de repli pour extraire quand même les symboles synchronisés : la
+constellation candidate de l'analyse, un candidat publié, à défaut QPSK.
+Les champs `demodulation.modulation_fallback` et
+`demodulation.modulation_fallback_source` documentent ce repli. `dvb_detect.py`
+recherche ensuite les motifs SOF+PLS sur ces symboles et remplace la
+modulation publiée par celle du PLS majoritaire (`modulation_source =
+"dvb_pls"`), tout en conservant `modulation_blind` et l'inventaire
+`dvb_modcod_list` / `dvb_modcod_counts`.
+
 ---
 
 ## Utilisation détaillée

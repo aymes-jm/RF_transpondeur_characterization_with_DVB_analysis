@@ -845,6 +845,58 @@ def save_bitstream(
 # Démodulation d'une porteuse
 # ---------------------------------------------------------------------------
 
+def select_demodulation_modulation(
+    carrier: Dict[str, Any],
+) -> Tuple[str, bool, Optional[str], str]:
+    """Choisit la modulation utilisée pour l'extraction des symboles.
+
+    Retourne ``(modulation, fallback, source, modulation_demandee)``.
+
+    Si l'analyse aveugle a échoué (``measured_modulation == "?"``) mais
+    qu'elle a laissé une constellation candidate — cas typique d'un flux
+    DVB-S2/S2X mêlant des trames dummy ou plusieurs MODCOD —, on utilise
+    cette candidate pour produire malgré tout les symboles synchronisés.
+    Cela permet à ``dvb_detect.py`` de rechercher les motifs SOF+PLS et de
+    publier les MODCOD réellement présents.  À défaut, QPSK sert de repli
+    générique (ordre M=4, robuste pour l'estimation CFO/phase).
+    """
+    requested_raw = str(carrier.get("measured_modulation", "") or "").strip()
+    requested = requested_raw.upper().rstrip("?")
+    if requested in MODULATIONS:
+        return requested, False, None, requested_raw
+
+    analysis = carrier.get("analysis") or {}
+
+    def _valid(name: Any) -> Optional[str]:
+        if name is None:
+            return None
+        value = str(name).strip().upper().rstrip("?")
+        return value if value in MODULATIONS else None
+
+    candidate_sources = [
+        (analysis.get("modulation_constellation"),
+         "analysis_constellation"),
+    ]
+    for key in (
+        "modulation", "modulation_blind", "modulation_legacy",
+        "modulation_blind_moments",
+    ):
+        candidate_sources.append((analysis.get(key), f"analysis_{key}"))
+    for item in analysis.get("modulation_candidates") or []:
+        if isinstance(item, dict):
+            value = item.get("modulation")
+        else:
+            value = item
+        candidate_sources.append((value, "analysis_candidates"))
+
+    for candidate, source in candidate_sources:
+        modulation = _valid(candidate)
+        if modulation is not None:
+            return modulation, True, source, requested_raw
+
+    return "QPSK", True, "default_qpsk", requested_raw
+
+
 def demodulate_carrier(
     carrier: Dict[str, Any],
     base_dir: str,
@@ -858,13 +910,16 @@ def demodulate_carrier(
         if field not in carrier:
             raise ValueError(f"Champ {field} absent : exécuter analyze.py d'abord.")
 
-    modulation = str(carrier["measured_modulation"]).upper()
+    analysis = carrier.get("analysis", {})
+    (
+        modulation, modulation_fallback,
+        modulation_fallback_source, modulation_requested,
+    ) = select_demodulation_modulation(carrier)
     symbol_rate = float(carrier["measured_symbol_rate_hz"])
     rolloff = float(carrier["measured_rolloff"])
     timing_offset = float(carrier.get("symbol_timing_offset_s", 0.0) or 0.0)
     center_freq = float(carrier.get("center_freq_hz", 0.0))
 
-    analysis = carrier.get("analysis", {})
     constellation = resolved_constellation(modulation, analysis)
     points = constellation["points"]
     bits_table = constellation["bits"]
@@ -1208,6 +1263,9 @@ def demodulate_carrier(
         "mapping": mapping_name,
         "bit_order": "MSB_first",
         "modulation": modulation,
+        "modulation_requested": modulation_requested,
+        "modulation_fallback": bool(modulation_fallback),
+        "modulation_fallback_source": modulation_fallback_source,
         "constellation_variant": constellation.get("variant"),
         "symbol_rate_hz": symbol_rate,
         "symbol_rate_analysis_hz": float(symbol_rate_analysis),
@@ -1293,6 +1351,7 @@ def demodulate_carriers(
                 cfo_search_hz=cfo_search_hz,
             )
             carrier_out = dict(carrier)
+            carrier_out.pop("demodulation_error", None)
             carrier_out["demodulation"] = result["metadata"]
             carrier_out["_demod_plot"] = result["plot"]
             meta = result["metadata"]

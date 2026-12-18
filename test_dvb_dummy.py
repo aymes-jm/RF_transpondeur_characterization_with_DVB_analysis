@@ -198,6 +198,71 @@ def check_integration() -> bool:
     return ok
 
 
+def check_mixed_modulation_fallback() -> bool:
+    """Démodulation de repli + mise à jour du libellé par les PLS DVB."""
+    import demodulate as Dem
+    import dvb_detect as DV
+
+    cases = [
+        (
+            {"measured_modulation": "16APSK"},
+            ("16APSK", False, None, "16APSK"),
+        ),
+        (
+            {"measured_modulation": "?",
+             "analysis": {"modulation_constellation": "16APSK"}},
+            ("16APSK", True, "analysis_constellation", "?"),
+        ),
+        (
+            {"measured_modulation": "?",
+             "analysis": {"modulation_candidates": [
+                 {"modulation": "8PSK"}
+             ]}},
+            ("8PSK", True, "analysis_candidates", "?"),
+        ),
+        (
+            {"measured_modulation": "?", "analysis": {}},
+            ("QPSK", True, "default_qpsk", "?"),
+        ),
+    ]
+    fallback_ok = all(
+        Dem.select_demodulation_modulation(carrier) == expected
+        for carrier, expected in cases
+    )
+
+    carrier = {
+        "measured_modulation": "?",
+        "modulation_label": "?",
+        "analysis": {
+            "modulation": "?",
+            "modulation_label": "?",
+            "modulation_blind": "?",
+            "modulation_source": "rejected",
+            "rolloff_raw": 0.20,
+        },
+    }
+    result = {
+        "detected": True,
+        "standard": "DVB-S2",
+        "modulation": "16APSK",
+        "dummy": False,
+    }
+    DV._reconcile_dvb_with_analysis(carrier, result, True)
+    label_ok = (
+        carrier.get("measured_modulation") == "16APSK"
+        and carrier.get("modulation_label") == "16APSK"
+        and carrier.get("modulation_source") == "dvb_pls"
+        and carrier.get("analysis", {}).get("modulation_label") == "16APSK"
+        and carrier.get("analysis", {}).get("modulation_blind") == "?"
+    )
+    ok = fallback_ok and label_ok
+    print(
+        f"  {'OK' if ok else 'ÉCHEC'}    repli modulation={fallback_ok} "
+        f"(constellation/candidats/QPSK), libellé PLS={label_ok}"
+    )
+    return ok
+
+
 def main() -> int:
     print("=" * 74)
     print("test_dvb_dummy.py — trames dummy DVB-S2")
@@ -207,6 +272,7 @@ def main() -> int:
         ("QPSK 1/4 normale", check_normal_qpsk14_not_dummy()),
         ("champs detect_one", check_detect_one_fields()),
         ("intégration", check_integration()),
+        ("repli modulation mixte", check_mixed_modulation_fallback()),
     ]
     failures = [name for name, ok in checks if not ok]
     print("\n" + "=" * 74)

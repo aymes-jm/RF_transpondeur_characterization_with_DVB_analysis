@@ -340,6 +340,8 @@ def _reconcile_dvb_with_analysis(
                     blind and blind != "?" and blind != dvb_modulation
                 )
                 carrier_out["measured_modulation"] = dvb_modulation
+                carrier_out["modulation_label"] = dvb_modulation
+                analysis["modulation_label"] = dvb_modulation
                 carrier_out["modulation_source"] = source
                 carrier_out["modulation_blind"] = blind
                 carrier_out["modulation_conflict"] = bool(
